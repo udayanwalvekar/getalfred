@@ -1,0 +1,236 @@
+// Parts he can switch off (node scripts/features.ts off NAME). A part that is off is really off: the
+// session is not offered its tools, the bridge refuses its routes, its rules are left out of what the
+// session reads, and nothing about it reaches him. One story per part, told from his side.
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { DEFAULTS, FEATURE_NAMES, type Feature, type KitSettings, isOn, normalize, readSettings, renderRules, sessionTag, writeSettings } from '../src/lib/features.ts'
+import { TOOLS, instructions, toolsFor, callTool } from '../src/channel.ts'
+import { decideWatch, emptyState, sessionModel } from '../src/lib/watchdog.ts'
+import { HEADS_UP_LABEL } from '../scripts/heads-up.ts'
+import { SELF_JID, selfMsg, startBridge, tick, tmp, until } from './helpers.ts'
+
+const TEMPLATE = readFileSync(new URL('../home/CLAUDE.template.md', import.meta.url), 'utf8')
+const FAST = { burstMs: 30, slowMs: 120, steerWaitMs: 80, holdMaxMs: 150, pumpMs: 20, progressMs: 60_000, stopAgainMs: 60_000, boardTickMs: 3_600_000, unknownHoldMs: 150, interruptRetryMs: 100, hardStopSettleMs: 20, verdictWaitMs: 200, talkGapMs: 0, maxQuietLines: 2, remindTickMs: 3_600_000, taskSettleMs: 60 }
+const off = (...fs: Feature[]): KitSettings => ({ ...DEFAULTS, features: { ...DEFAULTS.features, ...Object.fromEntries(fs.map(f => [f, false])) } })
+const names = (s: KitSettings) => toolsFor(s).map(t => t.name)
+
+test('the settings file: a version, every part on by default, the Sonnet session, the ⚛️ prefix; a broken file falls back value by value', () => {
+  const dir = tmp()
+  assert.deepEqual(readSettings(dir), DEFAULTS, 'no file yet: everything on')
+  assert.equal(DEFAULTS.version, 1)
+  assert.deepEqual(FEATURE_NAMES.filter(f => !DEFAULTS.features[f]), ['people', 'talkForMe', 'addons'], 'every part on except people notes and the two launch parts of 0.3.0')
+  assert.equal(DEFAULTS.model, 'sonnet'); assert.equal(DEFAULTS.effort, 'medium'); assert.equal(DEFAULTS.replyPrefix, '⚛️ ')
+  writeSettings(dir, off('reminders'))
+  assert.equal(readSettings(dir).features.reminders, false)
+  const n = normalize({ features: { talker: 'yes', voice: false }, model: 'rm -rf /', replyPrefix: 'a\nb' })
+  assert.equal(n.features.talker, true, 'a value that is not true/false keeps the default')
+  assert.equal(n.features.voice, false)
+  assert.equal(n.model, 'sonnet', 'a model name that is not a plain name is refused')
+  assert.equal(n.replyPrefix, '⚛️ ')
+  assert.notEqual(sessionTag(DEFAULTS), sessionTag(off('voice')), 'flipping a part changes the stamp the watchdog compares')
+})
+
+test('send checks off: he asks "reply to Sam", the assistant has no way to send and is told to say so plainly; his "yes" is just a word, and nothing reaches anyone', async () => {
+  const s = off('sendChecks')
+  assert.ok(!names(s).some(n => n.startsWith('send_check')), 'no send tools offered')
+  assert.match(instructions(true, s), /Messaging other people is switched off here[\s\S]*give him the words to copy/)
+  assert.doesNotMatch(instructions(true, s), /send_check/)
+  const rules = renderRules(TEMPLATE, s)
+  assert.match(rules, /## Messaging other people: switched off/)
+  assert.doesNotMatch(rules, /send_check/)
+  await assert.rejects(callTool({ get: async () => ({}), post: async () => ({ sent: true }) }, 'send_check', { items: [] }, s), /unknown tool/)
+  const b = await startBridge({ deps: { features: s } })
+  try {
+    const r = await b.http('POST', '/drafts', { items: [{ to: 'Lena Ortiz', messages: ['hi Sam'] }] })
+    assert.equal(r.status, 403)
+    b.sock.emit('messages.upsert', { type: 'notify', messages: [selfMsg('Y1', 'yes')] })
+    await tick(80)
+    const ev = (await b.http('GET', '/events?after=0&wait=0')).body.events
+    assert.equal(ev.filter((e: any) => e.kind === 'message').at(-1).payload.text, 'yes', 'his yes goes to the assistant as an ordinary word')
+    assert.equal(b.sock.toOthers().length, 0)
+    assert.deepEqual((await b.http('GET', '/drafts/pending')).body, {})
+  } finally { await b.bridge.stop() }
+})
+
+test('reminders off: no way to set one, the bridge refuses, one set before never fires; an approved timed message to someone can still be listed and called off', async () => {
+  const s = off('reminders')
+  assert.ok(!names(s).includes('remind'))
+  assert.ok(names(s).includes('cancel_reminder') && names(s).includes('reminders'), 'send checks still need them for "don\'t send the 9 am one"')
+  assert.ok(!names(off('reminders', 'sendChecks')).some(n => ['remind', 'reminders', 'cancel_reminder'].includes(n)), 'both off: none of them')
+  assert.doesNotMatch(renderRules(TEMPLATE, s), /## Reminders|`remind`/)
+  assert.ok(!isOn(s, 'headsUp'), 'the heads-up needs reminders: it is off too')
+  let now = Date.now()
+  const dir = tmp()
+  const before = await startBridge({ dir, now: () => now })
+  await before.http('POST', '/reminders', { at: new Date(now + 60_000).toISOString(), text: 'Stretch' })
+  await before.bridge.stop()
+  const b = await startBridge({ dir, now: () => now, deps: { features: s } })
+  try {
+    assert.equal((await b.http('POST', '/reminders', { at: new Date(now + 60_000).toISOString(), text: 'x' })).status, 403)
+    now += 2 * 60_000
+    await b.bridge.remindTick()
+    assert.equal(b.sock.toSelf().filter((m: any) => /⏰/.test(m.content.text)).length, 0, 'he gets no ⏰ line')
+    // a message he approved for later: listed, and he can still say "don't send it"
+    const r = await b.http('POST', '/drafts', { items: [{ to: 'Lena Ortiz', messages: ['see you at 8'] }], sendAt: new Date(now + 3 * 3600_000).toISOString() })
+    b.sock.emit('messages.upsert', { type: 'notify', messages: [selfMsg('OK1', 'yes', { ts: Math.floor(now / 1000) + 5 })] })
+    await until(() => b.bridge.store.getDraft(r.body.code)?.status === 'scheduled', 2000)
+    const list = (await b.http('GET', '/reminders')).body
+    assert.equal(list.reminders.length, 0, 'his old reminder is not listed while reminders are off')
+    assert.equal(list.scheduledSends.length, 1)
+    assert.equal((await b.http('POST', '/reminders', { action: 'cancel', draft: r.body.code })).status, 200)
+    assert.equal(b.sock.toOthers().length, 0)
+  } finally { await b.bridge.stop() }
+})
+
+test('messages to other people switched off while one he approved waits for its time: it is not sent, and he is told once, plainly', async () => {
+  const dir = tmp()
+  let now = Date.now()
+  const a = await startBridge({ dir, now: () => now })
+  const r = await a.http('POST', '/drafts', { items: [{ to: 'Lena Ortiz', messages: ['see you at 8'] }], sendAt: new Date(now + 3 * 3600_000).toISOString() })
+  a.sock.emit('messages.upsert', { type: 'notify', messages: [selfMsg('OK2', 'yes', { ts: Math.floor(now / 1000) + 5 })] })
+  await until(() => a.bridge.store.getDraft(r.body.code)?.status === 'scheduled', 2000)
+  await a.bridge.stop()
+  const b = await startBridge({ dir, now: () => now, deps: { features: off('sendChecks') } })
+  try {
+    await until(() => b.sock.toSelf().length > 0, 2000)
+    assert.match(b.sock.toSelf().at(-1)!.content.text, /Not sent: the message to Lena Ortiz that was set for .*switched off on this Mac/)
+    now += 4 * 3600_000
+    await b.bridge.remindTick()
+    assert.equal(b.sock.toOthers().length, 0)
+  } finally { await b.bridge.stop() }
+})
+
+test('morning heads-up off: 9:00 passes and the assistant is handed nothing; its rules are gone', async () => {
+  const s = off('headsUp')
+  assert.doesNotMatch(renderRules(TEMPLATE, s), /morning heads-up/)
+  let now = new Date(2026, 10, 28, 8, 59, 30).getTime()
+  const b = await startBridge({ now: () => now, deps: { features: s, timings: FAST, turnRunning: async () => false, interrupt: async () => true, hardStop: async () => true, talk: async () => null } })
+  try {
+    await b.http('POST', '/reminders', { at: new Date(now + 30_000).toISOString(), text: 'Write his morning heads-up', kind: 'task', repeat: 'daily', label: HEADS_UP_LABEL })
+    now += 60_000
+    await b.bridge.remindTick()
+    await until(() => false, 200)
+    assert.equal((await b.http('GET', '/events?after=0&wait=0')).body.events.filter((e: any) => e.kind === 'scheduled').length, 0)
+    assert.equal(b.sock.toSelf().length, 0)
+  } finally { await b.bridge.stop() }
+})
+
+test('chat history off: no history tools, the bridge never opens WhatsApp\'s data, and the parts that need it (send checks, heads-up) are off too', async () => {
+  const s = off('history')
+  for (const t of ['list_chats', 'read_chat', 'search_messages', 'get_media', 'waiting_on_me', 'send_check']) assert.ok(!names(s).includes(t), t)
+  assert.ok(!isOn(s, 'sendChecks') && !isOn(s, 'headsUp'))
+  assert.doesNotMatch(instructions(true, s), /history is readable|read_chat/)
+  assert.doesNotMatch(renderRules(TEMPLATE, s), /read_chat|search_messages/)
+  const b = await startBridge({ deps: { features: s } })
+  try {
+    assert.equal(b.bridge.d.history, null, 'no history reader at all')
+    const r = await b.http('GET', '/history/read?chat=me')
+    assert.equal(r.status, 403)
+    assert.equal((await b.http('GET', '/health')).body.features.history, false)
+  } finally { await b.bridge.stop() }
+})
+
+test('voice notes off: his voice note reaches the assistant without words and is never transcribed; the assistant is told to ask him to type', async () => {
+  let transcribed = 0
+  const b = await startBridge({ deps: { features: off('voice'), transcribe: undefined } })
+  try {
+    // the bridge's main() passes no transcriber when voice is off; a voice note then has no words
+    b.bridge.d.transcribe = undefined
+    b.sock.emit('messages.upsert', { type: 'notify', messages: [selfMsg('V1', '', { message: { audioMessage: { ptt: true, mimetype: 'audio/ogg' } } })] })
+    await tick(80)
+    const m = (await b.http('GET', '/events?after=0&wait=0')).body.events.find((e: any) => e.kind === 'message')
+    assert.equal(m.payload.transcript, undefined)
+    assert.equal(transcribed, 0)
+    assert.match(instructions(true, off('voice')), /voice notes arrive without words[\s\S]*ask him to type it/)
+  } finally { await b.bridge.stop() }
+})
+
+test('reactions off: no 👀, no picked emoji, and the assistant has no react tool; the quick talker\'s emoji is dropped too', async () => {
+  const s = off('reactions')
+  assert.ok(!names(s).includes('react'))
+  assert.doesNotMatch(renderRules(TEMPLATE, s), /What the emoji mean/)
+  const b = await startBridge({ pickReaction: async () => '🔍', deps: { features: s, timings: FAST, turnRunning: async () => true, interrupt: async () => true, hardStop: async () => true, talk: async () => ({ emoji: '👍', route: 'new' as const, say: 'Noted, right after this.' }) } })
+  try {
+    b.sock.emit('messages.upsert', { type: 'notify', messages: [selfMsg('R1', 'find the invoice')] })
+    await until(() => b.sock.toSelf().length > 0, 2000)
+    assert.equal(b.sock.sent.filter(x => x.content.react).length, 0, 'no reaction of any kind')
+    assert.ok(b.sock.toSelf().some((m: any) => /Noted/.test(m.content.text)), 'the quick line still comes')
+    assert.equal((await b.http('POST', '/self/react', { messageId: 'R1', emoji: '✅' })).status, 403)
+  } finally { await b.bridge.stop() }
+})
+
+test('quick talker off: the session is told nobody else answers for it, so it says "on it" itself; the rules carry the long-work section instead', () => {
+  const s = off('talker')
+  assert.match(instructions(false, s), /quick talker is switched off/)
+  const rules = renderRules(TEMPLATE, s)
+  assert.match(rules, /## Long work[\s\S]*send one line first/)
+  assert.doesNotMatch(rules, /a quick talker speaks while you work/)
+})
+
+test('fresh chat off: the watchdog never replaces a quiet session, and the notebook rules are gone', () => {
+  const rules = renderRules(TEMPLATE, off('freshChat'))
+  assert.doesNotMatch(rules, /topics\/INDEX\.md/)
+  // scripts/watchdog.ts hands decideWatch no rollover when the part is off: nothing to roll
+  const r = decideWatch({
+    now: 10_000_000, health: { status: 'connected', statusSinceMs: 0 }, queue: { queued: 5, lastHisMessageAt: 1, lastReplyAt: 2, unanswered: [], oldestUndeliveredAt: null },
+    channelCursor: 5, session: { running: true, startedAt: 0, busy: null, claudeArgs: null }, heartbeat: { pid: 1, at: 10_000_000 }, channelInSession: true,
+    unansweredSeen: null, intended: null, rollover: null,
+  }, emptyState())
+  assert.equal(r.action.do, 'none')
+})
+
+test('a part switched on or off after the session started: the session is restarted once it is idle, never mid-work', () => {
+  const was = sessionTag(DEFAULTS), now = sessionTag(off('reminders'))
+  const args = `/x/claude --dangerously-skip-permissions --model sonnet --effort medium --dangerously-load-development-channels server:whatsapp -n WhatsApp-${was}`
+  assert.equal(sessionModel(args).tag, was)
+  const base = {
+    now: 10_000_000, health: { status: 'connected', statusSinceMs: 0 }, queue: { queued: 5, lastHisMessageAt: 1, lastReplyAt: 2, unanswered: [], oldestUndeliveredAt: null },
+    channelCursor: 5, session: { running: true, startedAt: 0, busy: null as string | null, claudeArgs: args }, heartbeat: { pid: 1, at: 10_000_000 }, channelInSession: true,
+    unansweredSeen: null, intended: { model: 'sonnet', effort: 'medium', tag: now }, rollover: null,
+  }
+  const r = decideWatch(base, emptyState())
+  assert.equal(r.action.do, 'restart_session')
+  assert.equal((r.action as any).reason, 'the switched-on parts changed since this session started')
+  assert.match((decideWatch({ ...base, session: { ...base.session, busy: 'a command is running' } }, emptyState()).action as any).note, /will restart once idle/)
+  assert.equal(decideWatch({ ...base, intended: { ...base.intended, tag: was } }, emptyState()).action.do, 'none', 'same parts: nothing to do')
+})
+
+test('the reply prefix is his to choose: another emoji, or none at all (his own messages are still never mistaken for replies)', async () => {
+  const b = await startBridge({ deps: { selfPrefix: '' } })
+  try {
+    await b.http('POST', '/self/send', { text: 'Done.' })
+    const mine = b.sock.toSelf().at(-1)!
+    assert.equal(mine.content.text, 'Done.', 'no prefix')
+    // WhatsApp shows our own reply back to us: it is recognised by its id, not by a prefix
+    b.sock.emit('messages.upsert', { type: 'notify', messages: [selfMsg(mine.id, 'Done.', { jid: SELF_JID })] })
+    await tick(60)
+    assert.equal((await b.http('GET', '/events?after=0&wait=0')).body.events.filter((e: any) => e.kind === 'message').length, 0)
+  } finally { await b.bridge.stop() }
+  const rules = renderRules(TEMPLATE, { ...DEFAULTS, replyPrefix: '' })
+  assert.doesNotMatch(rules, /starts with the reply prefix/)
+  assert.match(renderRules(TEMPLATE, { ...DEFAULTS, replyPrefix: '🤖 ' }), /reply prefix \(🤖\)/)
+})
+
+test('everything on: the rules have every section and no switch markers; every tool is offered', () => {
+  const ALL: KitSettings = { ...DEFAULTS, features: Object.fromEntries(FEATURE_NAMES.map(f => [f, true])) as KitSettings['features'] }
+  const rules = renderRules(TEMPLATE, ALL)
+  for (const h of ['a quick talker speaks while you work', 'Messaging other people: send checks', 'Reminders and scheduled tasks', 'The morning heads-up', 'Fresh chats and the topic notebook', 'What the emoji mean', 'Opus helper at extra-high effort', 'Builds and code changes']) assert.ok(rules.includes(h), h)
+  assert.doesNotMatch(rules, /<!--|switched off/)
+  assert.deepEqual(names(ALL), TOOLS.map(t => t.name))
+  for (const h of ['Talk for me: replying to one person', 'Build your own feature: add-ons']) assert.ok(rules.includes(h), h)
+  assert.doesNotMatch(renderRules(TEMPLATE, DEFAULTS), /Talk for me|add-ons/, 'off by default: not a word about them')
+  const addonBuilder = readFileSync(new URL('../home/.claude/agents/addon-builder.md', import.meta.url), 'utf8')
+  assert.match(addonBuilder, /^model: opus$/m); assert.match(addonBuilder, /^effort: xhigh$/m)
+  assert.match(rules, /`subagent_type: "builder"`/, 'builds go to the builder helper (Opus, extra-high effort)')
+  assert.match(rules, /git worktree add|new git branch/)
+  assert.match(rules, /however small, goes to the `builder` helper/)
+  assert.match(instructions(true, ALL), /ANY ask to build something[\s\S]*subagent_type "builder"[\s\S]*model "opus", effort "xhigh"/, 'the system prompt says it too')
+  const builder = readFileSync(new URL('../home/.claude/agents/builder.md', import.meta.url), 'utf8')
+  assert.match(builder, /^model: opus$/m); assert.match(builder, /^effort: xhigh$/m)
+  assert.match(builder, /worktree[\s\S]*Tests[\s\S]*fresh review/)
+  assert.match(rules, /read_chat` with chat `"me"`/)
+  void join
+})

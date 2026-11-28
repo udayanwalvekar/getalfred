@@ -1,0 +1,18 @@
+node_modules/
+state/
+*.log
+.DS_Store
+/bin/wa-history-copy*
+config.env
+launchd/
+home/settings.json
+home/mcp-whatsapp.json
+home/.claude/*
+!home/.claude/agents/
+# the topic notebook is his: everything in it except the empty INDEX that ships
+home/topics/*
+!home/topics/INDEX.md
+home/CLAUDE.md
+home/session.conf
+dist/
+*.tar.gz

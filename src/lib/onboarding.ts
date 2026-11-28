@@ -1,0 +1,94 @@
+// What the assistant says by itself, without any model: the welcome on his first message after linking, the
+// settings list, and the line after he switches a part on or off. Every bullet fits on ONE line of a phone
+// (about 35 characters with the bullet and the box; checked at 390 px, test/onboarding.test.ts).
+// The words are the first user's (27 Nov 2026, round 4 of the product scope); the bridge adds the reply prefix (⚛️).
+
+import { CHAT_LABELS, type Feature, type KitSettings, NEEDS, isOn, needsAll } from './features.ts'
+
+/** "Sam Rivera" -> "Sam"; anything that is not a plain name -> null (then: "Hi!"). */
+/** "A and B", "A, B and C": parts named in one sentence */
+const andList = (acc: string, x: string, i: number, all: string[]) => (i === 0 ? x : i === all.length - 1 ? `${acc} and ${x}` : `${acc}, ${x}`)
+
+export function firstName(pushName: unknown): string | null {
+  if (typeof pushName !== 'string') return null
+  const w = pushName.trim().split(/\s+/)[0] ?? ''
+  const clean = w.replace(/[^\p{L}\p{M}'-]/gu, '')
+  return clean.length >= 2 && clean.length <= 20 ? clean : null
+}
+
+/** The welcome: one short message with what it can do, then one more. Only what is switched on is promised. */
+export function welcomeMessages(name: string | null, s: KitSettings): string[] {
+  const can: string[] = ['Work on your laptop for you']
+  if (isOn(s, 'browser')) can.push('Use your browser')
+  if (isOn(s, 'sendChecks')) can.push('Message people for you')
+  if (isOn(s, 'headsUp')) can.push('Send you a brief every morning')
+  if (isOn(s, 'agents')) can.push('Talk to your Claude or Codex agents')
+  return [
+    `Hi${name ? ` ${name}` : ''}! I run on your laptop, but you can talk to me here. I can:\n\n${can.map(c => `• ${c}`).join('\n')}`,
+    `You can send me ${isOn(s, 'voice') ? 'voice notes, photos, anything' : 'messages, photos, anything'}.`
+      // message from your Claude: one plain line, and that it changed their Claude Code (two small hooks)
+      + (isOn(s, 'fromClaude') ? '\n\nIn any Claude chat on this laptop, you can also ask Claude to WhatsApp someone. You say yes in that chat, or here from the Claude app. For that I added two small hooks to your Claude Code.' : ''),
+  ]
+}
+
+/**
+ * "settings": every part with ✅ (working) or ⬜, then, in one line, what switched-on parts still wait for, then how
+ * to change one (the example is a part that is on, so the words always fit what he sees).
+ */
+export function settingsText(s: KitSettings, briefAt?: string, o: { historyReady?: boolean; product?: string } = {}): string {
+  const historyWaits = s.features.history && o.historyReady === false
+  const working = (f: Feature) => isOn(s, f) && !(historyWaits && (f === 'history' || needsAll(f).includes('history')))
+  const rows = CHAT_LABELS.map(([f, label]) => {
+    const text = f === 'headsUp' && briefAt ? label.replace(/at 9$/, `at ${briefAt}`) : label
+    return `• ${working(f) ? '✅' : '⬜'} ${text}`
+  })
+  const waiting = working('history') ? [] : CHAT_LABELS.map(([f]) => f).filter(f => f !== 'history' && s.features[f] && !working(f) && needsAll(f).includes('history') && needsAll(f).every(n => n === 'history' || s.features[n]))
+  const notes: string[] = []
+  if (historyWaits) notes.push(`Read your old chats needs one switch on your laptop: open Terminal and type ${o.product ?? 'npx getalfred'} history.`)
+  else if (waiting.length) notes.push(`${waiting.map(labelOf).reduce(andList, '')} ${waiting.length > 1 ? 'need' : 'needs'} old chats: say 'turn on old chats'.`)
+  const example = CHAT_LABELS.find(([f]) => working(f))
+  const how = !example ? `Say 'turn on reminders' to change one.` : example[0] === 'headsUp' ? `Say 'turn off morning brief' to change one.` : `Say 'turn off ${example[1].toLowerCase()}' to change one.`
+  return [`Here's what's on:`, '', ...rows, '', ...notes, ...(notes.length ? [''] : []), how].join('\n')
+}
+
+/** What he types to switch a part: its name in the chat, or the short form people say ("old chats"). */
+const sayName = (f: Feature) => f === 'history' ? 'old chats' : labelOf(f).toLowerCase()
+
+export function labelOf(f: Feature): string {
+  return CHAT_LABELS.find(([x]) => x === f)?.[1].replace(/ at 9$/, '') ?? f
+}
+
+/** The line after "turn off the brief": what is now true, in his words, plus what else it needs, if anything. */
+export function switchedText(f: Feature, on: boolean, before: KitSettings, after: KitSettings, o: { product: string; historyReady?: boolean } = { product: 'npx getalfred' }): string {
+  const name = labelOf(f)
+  // old chats switched on but the laptop switch not done yet: whatever needs them waits for that, and says so
+  if (on && o.historyReady === false && after.features.history && (f === 'history' || needsAll(f).includes('history'))
+    && needsAll(f).every(n => n === 'history' || isOn(after, n))) {
+    const alsoOn = f === 'history' ? CHAT_LABELS.map(([g]) => g).filter(g => g !== f && !isOn(before, g) && isOn(after, g)) : []
+    const then = alsoOn.length ? ` Then ${alsoOn.map(labelOf).reduce(andList, '')} ${alsoOn.length > 1 ? 'work' : 'works'} too.` : ''
+    return `${name} is on. It needs one switch on your laptop first: open Terminal and type ${o.product} history.${then}`
+  }
+  if (before.features[f] === on && isOn(before, f) === isOn(after, f)) {
+    const waitsFor = on ? (NEEDS[f] ?? []).filter(n => !isOn(after, n)) : []
+    if (waitsFor.length) return `${name} is on, but it needs ${waitsFor.map(labelOf).reduce(andList, '')} too. Say 'turn on ${sayName(waitsFor[0]!)}'.`
+    return `${name} is already ${on ? 'on' : 'off'}.`
+  }
+  if (!on) {
+    const alsoOff = CHAT_LABELS.map(([g]) => g).filter(g => g !== f && isOn(before, g) && !isOn(after, g))
+    return `${name} is off.${alsoOff.length ? ` So ${alsoOff.length > 1 ? 'are' : 'is'} ${alsoOff.map(labelOf).reduce(andList, '')}, since ${alsoOff.length > 1 ? 'they need' : 'it needs'} it.` : ''}`
+  }
+  const missing = (NEEDS[f] ?? []).filter(n => !isOn(after, n))
+  const alsoOn = CHAT_LABELS.map(([g]) => g).filter(g => g !== f && !isOn(before, g) && isOn(after, g))
+  const also = alsoOn.length ? ` So ${alsoOn.length > 1 ? 'are' : 'is'} ${alsoOn.map(labelOf).reduce(andList, '')}.` : ''
+  if (missing.length) return `${name} is on, but it needs ${missing.map(labelOf).reduce(andList, '')} too. Say 'turn on ${sayName(missing[0]!)}'.`
+  if (f === 'history' && o.historyReady === false) {
+    const then = alsoOn.length ? ` Then ${alsoOn.map(labelOf).reduce(andList, '')} ${alsoOn.length > 1 ? 'work' : 'works'} too.` : ''
+    return `${name} is on. It needs one switch on your laptop first: open Terminal and type ${o.product} history.${then}`
+  }
+  return `${name} is on.${also}`
+}
+
+/** A plain greeting: after the welcome, nothing more needs saying. */
+export function isGreeting(text: string): boolean {
+  return /^(hi+|hey+|hello+|helo|hiya|yo|hola|namaste|hii+|heya|sup|good (morning|afternoon|evening))[\s!.,🙂👋😊]*$/i.test(text.trim())
+}

@@ -1,0 +1,27 @@
+{
+  "name": "assistant-kit",
+  "version": "0.4.2",
+  "private": true,
+  "type": "module",
+  "description": "Claude Code in your WhatsApp: a linked-device bridge, a Claude Code channel, a quick talker, send checks, reminders, chat history, your agents.",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "bridge": "node src/bridge.ts",
+    "channel": "node src/channel.ts",
+    "pair": "node src/bridge.ts --pair",
+    "test": "CLAUDE_WA_NO_CONFIG=1 node --test --test-concurrency=1 'test/**/*.test.ts'"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.20.0",
+    "@playwright/mcp": "0.0.85",
+    "@whiskeysockets/baileys": "7.0.0-rc13",
+    "pino": "^9.0.0",
+    "qrcode": "^1.5.4",
+    "zod": "^3.25.0"
+  },
+  "overrides": {
+    "protobufjs": "^7.5.5"
+  }
+}

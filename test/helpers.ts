@@ -1,0 +1,143 @@
+import { DatabaseSync } from 'node:sqlite'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Bridge, type BridgeDeps, type SockLike } from '../src/bridge.ts'
+import { History } from '../src/lib/history.ts'
+import type { Picker } from '../src/lib/reactpick.ts'
+
+export const ME_PHONE = '15550100001'
+export const ME_LID = '5550100999'
+export const SELF_JID = `${ME_PHONE}@s.whatsapp.net`
+export const SELF_LID_JID = `${ME_LID}@lid`
+export const APPLE = 978307200
+
+export function tmp(): string {
+  return mkdtempSync(join(tmpdir(), 'cwa-'))
+}
+
+export function selfMsg(id: string, text: string, opts: { ts?: number; jid?: string; fromMe?: boolean; quotedId?: string; forwarded?: boolean; message?: any } = {}) {
+  const ctx: any = {}
+  if (opts.quotedId) { ctx.stanzaId = opts.quotedId; ctx.quotedMessage = { conversation: 'earlier' } }
+  if (opts.forwarded) ctx.isForwarded = true
+  const message = opts.message ?? (Object.keys(ctx).length
+    ? { extendedTextMessage: { text, contextInfo: ctx } }
+    : { conversation: text })
+  return {
+    key: { remoteJid: opts.jid ?? SELF_LID_JID, fromMe: opts.fromMe ?? true, id },
+    messageTimestamp: opts.ts ?? Math.floor(Date.now() / 1000),
+    message,
+  }
+}
+
+export class FakeSock implements SockLike {
+  user = { id: `${ME_PHONE}:7@s.whatsapp.net`, lid: `${ME_LID}:7@lid` }
+  handlers: Record<string, ((a: any) => void)[]> = {}
+  sent: { jid: string; content: any; opts?: any; id: string }[] = []
+  presence: string[] = []
+  failFor = new Set<string>()
+  inFlight = 0
+  maxInFlight = 0
+  delayMs = 0
+  private n = 0
+  ev = { on: (e: string, f: (a: any) => void) => { (this.handlers[e] ??= []).push(f) } }
+  emit(e: string, a: any) { for (const f of this.handlers[e] ?? []) f(a) }
+  async sendMessage(jid: string, content: any, opts?: any) {
+    this.inFlight++
+    this.maxInFlight = Math.max(this.maxInFlight, this.inFlight)
+    try {
+      if (this.delayMs) await new Promise(r => setTimeout(r, this.delayMs))
+      if (this.failFor.has(jid)) throw new Error('boom')
+      const id = `OUT${++this.n}`
+      this.sent.push({ jid, content, opts, id })
+      return { key: { id, remoteJid: jid, fromMe: true } }
+    } finally {
+      this.inFlight--
+    }
+  }
+  async sendPresenceUpdate(t: string, jid?: string) { this.presence.push(`${t}:${jid}`) }
+  /** mark-read calls: read receipts and chat-level "read" syncs */
+  reads: { keys: any[] }[] = []
+  chatMods: { jid: string; mod: any }[] = []
+  async readMessages(keys: any[]) { this.reads.push({ keys }) }
+  async chatModify(mod: any, jid: string) { this.chatMods.push({ jid, mod }) }
+  end() {}
+  /** what reached people other than him */
+  toOthers() { return this.sent.filter(s => s.jid !== SELF_JID && !s.content.react) }
+  toSelf() { return this.sent.filter(s => s.jid === SELF_JID && s.content.text) }
+}
+
+/** A tiny ChatStorage.sqlite with WhatsApp Desktop's real column names. */
+export function makeChatStorage(dir: string): string {
+  const path = join(dir, 'ChatStorage.sqlite')
+  const db = new DatabaseSync(path)
+  db.exec(`
+    CREATE TABLE ZWACHATSESSION (Z_PK INTEGER PRIMARY KEY, ZSESSIONTYPE INTEGER, ZREMOVED INTEGER, ZARCHIVED INTEGER,
+      ZUNREADCOUNT INTEGER, ZLASTMESSAGEDATE TIMESTAMP, ZCONTACTJID VARCHAR, ZLASTMESSAGETEXT VARCHAR, ZPARTNERNAME VARCHAR, ZLASTMESSAGE INTEGER);
+    CREATE TABLE ZWAMESSAGE (Z_PK INTEGER PRIMARY KEY, ZISFROMME INTEGER, ZMESSAGETYPE INTEGER, ZCHATSESSION INTEGER,
+      ZGROUPMEMBER INTEGER, ZMEDIAITEM INTEGER, ZMESSAGEDATE TIMESTAMP, ZFROMJID VARCHAR, ZPUSHNAME VARCHAR, ZSTANZAID VARCHAR, ZTEXT VARCHAR);
+    CREATE TABLE ZWAGROUPMEMBER (Z_PK INTEGER PRIMARY KEY, ZCHATSESSION INTEGER, ZCONTACTNAME VARCHAR, ZFIRSTNAME VARCHAR, ZMEMBERJID VARCHAR);
+    CREATE TABLE ZWAPROFILEPUSHNAME (Z_PK INTEGER PRIMARY KEY, ZJID VARCHAR, ZPUSHNAME VARCHAR);
+    CREATE TABLE ZWAMEDIAITEM (Z_PK INTEGER PRIMARY KEY, ZMESSAGE INTEGER, ZMEDIALOCALPATH VARCHAR, ZTITLE VARCHAR);
+  `)
+  const now = Date.now() / 1000 - APPLE
+  const chat = db.prepare('INSERT INTO ZWACHATSESSION VALUES (?,?,?,?,?,?,?,?,?,?)')
+  chat.run(1, 0, 0, 0, 1, now - 60, '15550100002@s.whatsapp.net', 'Happy Diwali!!', 'Lena Ortiz', 3)
+  chat.run(2, 0, 0, 0, 0, now - 7200, '777000111@lid', 'see you', 'Felix', 8)
+  chat.run(3, 0, 0, 0, 0, now - 9000, '777000222@lid', 'hi', 'Felix', null) // same name twice
+  chat.run(4, 1, 0, 0, 3, now - 300, '120363000000001@g.us', 'anyone used an ORM agency?', 'Book Club', 6)
+  chat.run(5, 3, 0, 0, 0, now - 10, '1@status', 'status', 'Status', null) // excluded type
+  chat.run(6, 0, 1, 0, 0, now - 10, '15550100009@s.whatsapp.net', 'x', 'Removed Person', null) // removed
+  chat.run(7, 0, 0, 0, 0, now - 400000, '15550100003@s.whatsapp.net', 'old', 'Hugo', null)
+  db.prepare('INSERT INTO ZWAGROUPMEMBER VALUES (?,?,?,?,?)').run(1, 4, 'Jonas', 'Jonas', '555000111@lid')
+  db.prepare('INSERT INTO ZWAGROUPMEMBER VALUES (?,?,?,?,?)').run(2, 4, null, null, '555000222@lid')
+  db.prepare('INSERT INTO ZWAPROFILEPUSHNAME VALUES (?,?,?)').run(1, '555000222@lid', 'Ines')
+  db.prepare('INSERT INTO ZWAMEDIAITEM VALUES (?,?,?,?)').run(1, 6, 'Media/doc.pdf', 'Invoice.pdf')
+  const m = db.prepare('INSERT INTO ZWAMESSAGE VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+  m.run(1, 0, 0, 1, null, null, now - 100, '15550100002@s.whatsapp.net', null, 'IN-1', 'Happy Diwali to you and family')
+  m.run(2, 1, 0, 1, null, null, now - 90, null, null, 'OUT-1', 'thank you!')
+  m.run(3, 0, 0, 1, null, null, now - 60, '15550100002@s.whatsapp.net', null, 'IN-2', 'Happy Diwali!!')
+  m.run(4, 0, 0, 4, 1, null, now - 400, '120363000000001@g.us', null, 'G-1', 'anyone used an ORM agency for reddit?')
+  m.run(5, 0, 0, 4, 2, null, now - 300, '120363000000001@g.us', null, 'G-2', 'We used a review agency for ORM, recommend')
+  m.run(6, 0, 8, 4, 2, 1, now - 200, '120363000000001@g.us', null, 'G-3', null)
+  m.run(7, 0, 10, 4, null, null, now - 100, null, null, 'SYS-1', null)
+  m.run(8, 0, 0, 2, null, null, now - 7200, '777000111@lid', null, 'R-1', 'see you')
+  db.close()
+  return path
+}
+
+export async function startBridge(opts: { history?: boolean | History; dir?: string; port?: number; now?: () => number; pickReaction?: Picker | null; deps?: Partial<BridgeDeps> } = {}) {
+  const dir = opts.dir ?? tmp()
+  const sock = new FakeSock()
+  const history = opts.history === false ? null
+    : opts.history instanceof History ? opts.history
+      : new History({ source: makeChatStorage(tmp()), workDir: join(dir, 'hc'), maxAgeMs: 0 })
+  const bridge = new Bridge({
+    stateDir: dir, port: opts.port ?? 0, token: 'test-token', makeSocket: async () => sock, history,
+    downloadMedia: async () => Buffer.from('fake-bytes'), transcribe: async () => 'kal ka plan confirm karo', reconnect: true,
+    bubbleGapMs: 0, // no real pause between two bubbles to one person
+    now: opts.now, pickReaction: opts.pickReaction, ...(opts.deps ?? {}),
+  })
+  await bridge.listen()
+  await bridge.connect()
+  sock.emit('connection.update', { connection: 'open' })
+  const port = (bridge.server!.address() as any).port as number
+  const base = `http://127.0.0.1:${port}`
+  const http = async (method: string, path: string, body?: any, headers: Record<string, string> = {}) => {
+    const r = await fetch(base + path, {
+      method, body: body ? JSON.stringify(body) : undefined,
+      // x-wa-channel 2 = a channel that knows send_check (pass { 'x-wa-channel': '1' } to play a session started before 26 Nov 2026)
+      headers: { authorization: 'Bearer test-token', 'content-type': 'application/json', 'x-wa-channel': '2', ...headers },
+    })
+    return { status: r.status, body: await r.json() as any }
+  }
+  return { bridge, sock, dir, base, port, http }
+}
+
+export const tick = (ms = 0) => new Promise(r => setTimeout(r, ms))
+
+/** Wait until cond() is true (history copies run in a child process now, so a fixed tick is too short). */
+export async function until(cond: () => boolean, ms = 3000): Promise<void> {
+  const end = Date.now() + ms
+  while (!cond() && Date.now() < end) await tick(20)
+}

@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# @@TITLE@@ installer: fetches the newest release, checks it, and hands over to the program's own setup
+# (a short first run in this terminal: your Mac, WhatsApp, one optional switch).
+#
+#   gh release download -R @@REPO@@ -p install.sh -O - | bash
+#
+# Made by scripts/release.sh from installer/install.sh.in (the name comes from product.json).
+# Keys are read from the terminal itself, never from standard input (which is this script).
+# With no terminal (an agent runs it) the setup prints plain lines and asks nothing.
+set -euo pipefail
+NAME="@@NAME@@"
+REPO="@@REPO@@"
+HOMEVAR="$(printf '%s' "$NAME" | tr 'a-z-' 'A-Z_')_HOME"
+APP="${!HOMEVAR:-$HOME/.$NAME}"
+say() { printf '%s\n' "$*"; }
+fail() { printf '%s install: %s\n' "$NAME" "$*" >&2; exit 1; }
+
+[ "$(uname -s)" = Darwin ] || fail "it runs on a Mac only"
+command -v gh >/dev/null || fail "the GitHub command is missing: brew install gh, then gh auth login"
+VERVAR="$(printf '%s' "$NAME" | tr 'a-z-' 'A-Z_')_VERSION"
+WANT="${!VERVAR:-}"
+if [ -n "$WANT" ]; then TAG="v${WANT#v}"
+else TAG="$(gh api "repos/$REPO/releases?per_page=20" --jq '[.[] | select(.draft == false and .prerelease == false)] | .[0].tag_name' 2>/dev/null || true)"; fi
+[ -n "$TAG" ] && [ "$TAG" != null ] || fail "no release found in $REPO (or no access to it: ask for an invite)"
+STATUS="$(gh api "repos/$REPO/compare/$TAG...main" --jq .status 2>/dev/null || true)"
+[ "$STATUS" = ahead ] || [ "$STATUS" = identical ] || fail "release $TAG was not built from main; not installing it"
+V="${TAG#v}"
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+say "Fetching ${NAME} ${V}..."
+gh release download "$TAG" -R "$REPO" -D "$TMP" -p "$NAME-$V.tar.gz" -p "$NAME-$V.tar.gz.sha256" >/dev/null || fail "download failed"
+EXPECT="$(cut -d' ' -f1 < "$TMP/$NAME-$V.tar.gz.sha256")"
+GOT="$(shasum -a 256 "$TMP/$NAME-$V.tar.gz" | cut -d' ' -f1)"
+[ "$EXPECT" = "$GOT" ] || fail "the download does not match its published checksum; nothing installed"
+if tar -tzf "$TMP/$NAME-$V.tar.gz" | grep -qE '(^/|(^|/)\.\.(/|$))'; then fail "the release has an unsafe path; nothing installed"; fi
+# The name and the folder must be ours to use, before anything is written: another program may be called the same
+# (Alfred is also a Mac launcher app) or keep its own ~/.<name> folder. Never replace or touch those.
+SBVAR="$(printf '%s' "$NAME" | tr 'a-z-' 'A-Z_')_SANDBOX"
+if p="$(command -v "$NAME" 2>/dev/null)" && [ -n "$p" ]; then
+  case "$(readlink "$p" 2>/dev/null || true)" in
+    "$APP"/*) ;;
+    *) if [ -z "${!SBVAR:-}" ] || case "$p" in "${!SBVAR}"/*) true ;; *) false ;; esac; then
+         fail "this Mac already has a command called $NAME ($p). It is not replaced: rename or remove it, then run this again"; fi ;;
+  esac
+fi
+if [ -e "$APP" ] && [ ! -e "$APP/install-state.json" ] && ! ls "$APP"/versions/*/.release-sha256 >/dev/null 2>&1; then
+  fail "$APP already exists and is not from an earlier install of $NAME; it is left as it is (move it, then run this again)"
+fi
+mkdir -p "$APP/versions"
+if [ -f "$APP/versions/$V/.release-sha256" ] && [ "$(cat "$APP/versions/$V/.release-sha256")" = "$GOT" ]; then
+  say "${NAME} ${V} is already here; checking the rest of the setup."   # never replaces the version that is running
+else
+  STAGE="$APP/versions/.stage-$V"; rm -rf "$STAGE"; mkdir -p "$STAGE"
+  tar -xzf "$TMP/$NAME-$V.tar.gz" -C "$STAGE"
+  [ -d "$STAGE/$NAME-$V" ] || fail "the release has no $NAME-$V folder"
+  rm -rf "$APP/versions/$V"; mv "$STAGE/$NAME-$V" "$APP/versions/$V"; rm -rf "$STAGE"
+  printf '%s\n' "$GOT" > "$APP/versions/$V/.release-sha256"
+fi
+code=0
+if { : </dev/tty; } 2>/dev/null; then
+  /bin/zsh "$APP/versions/$V/bin/cli" install </dev/tty || code=$?
+else
+  /bin/zsh "$APP/versions/$V/bin/cli" install </dev/null || code=$?
+fi
+if [ "$code" -ge 128 ] && [ -e /dev/tty ]; then
+  stty sane </dev/tty 2>/dev/null || true
+  printf '\033[?25h\033[0m' >/dev/tty 2>/dev/null || true
+fi
+exit "$code"

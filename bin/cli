@@ -1,0 +1,1041 @@
+#!/bin/zsh
+# The command people type (named in product.json). Installed at ~/.<name>/current/bin/cli and linked into a folder on PATH.
+#
+#   <name>                  what is running (same as status)
+#   <name> install          first run: checks the Mac, links WhatsApp, one optional switch, starts it (the install line runs this)
+#   <name> status           is it running? WhatsApp linked? which parts are on? which version?
+#   <name> update           get the newest release now (it also checks by itself at login and twice a day)
+#   <name> rollback         go back to the version before
+#   <name> uninstall        stop it, unlink WhatsApp, remove everything it put on this Mac
+#   <name> link             link WhatsApp again (a QR code right here)
+#   <name> history          the one switch for reading old chats (Full Disk Access)
+#   <name> settings | on X | off X    which parts are on (the same as typing "settings" in the chat)
+#   <name> message '<json>' | chats NAME   what Claude runs in his Claude Code chats to WhatsApp someone after his yes
+#   <name> start | stop | restart | logs | version | help
+#
+# With no terminal (an agent runs it, or <NAME>_PLAIN=1) it prints plain lines and asks nothing.
+# Keys are read from the terminal itself (/dev/tty), never from standard input: under `... | bash` that is the script.
+
+emulate -L zsh
+setopt pipe_fail extended_glob
+zmodload zsh/datetime 2>/dev/null
+
+SELF=${0:A}
+ROOT=${SELF:h:h}                                       # this version's folder
+ORIG_PATH=$PATH                                        # what this terminal had before setup added anything
+NAME=$(/usr/bin/plutil -extract name raw -o - $ROOT/product.json 2>/dev/null) || NAME=alfred
+TITLE=$(/usr/bin/plutil -extract title raw -o - $ROOT/product.json 2>/dev/null) || TITLE=$NAME
+REPO=$(/usr/bin/plutil -extract repo raw -o - $ROOT/product.json 2>/dev/null)
+NPM_PKG=$(/usr/bin/plutil -extract npm raw -o - $ROOT/product.json 2>/dev/null)   # the public npm package: npx installs it, updates come from it
+RUN="npx $NPM_PKG"   # what people type, always (his words: "cant it work without them typing alfred"); the <name> command is an extra
+DEF_PORT=$(/usr/bin/plutil -extract port raw -o - $ROOT/product.json 2>/dev/null) || DEF_PORT=4517
+VERSION=$(/usr/bin/plutil -extract version raw -o - $ROOT/package.json 2>/dev/null) || VERSION=0.0.0
+FORMER=(${=$(/usr/bin/plutil -extract formerly raw -o - $ROOT/product.json 2>/dev/null)})   # names it had before (product.json)
+UPNAME=${(U)NAME//-/_}
+HOMEVAR=${UPNAME}_HOME
+APP=${(P)HOMEVAR:-$HOME/.$NAME}                        # <NAME>_HOME overrides (the sandbox uses it)
+CONF=$APP/config.env
+STATE=$APP/state
+ISTATE=$APP/install-state.json
+LOG=$APP/logs/$NAME.log
+PREFIX_VAR=${UPNAME}_LABEL_PREFIX
+LABEL_PREFIX=${(P)PREFIX_VAR:-local.$NAME}
+PORT_VAR=${UPNAME}_PORT
+PORT=${(P)PORT_VAR:-$DEF_PORT}
+TMUXNAME_VAR=${UPNAME}_TMUX
+TMUXNAME=${(P)TMUXNAME_VAR:-$NAME}
+DOMAIN=gui/$(id -u)
+LFG_LINE='curl -fsSL https://raw.githubusercontent.com/udayanwalvekar/lfg/main/lfg.sh | bash'
+LFG_CMD_VAR=${UPNAME}_LFG_CMD
+LFG_CMD=${(P)LFG_CMD_VAR:-$LFG_LINE}
+PLAIN_VAR=${UPNAME}_PLAIN
+STANDIN_VAR=${UPNAME}_STANDIN
+SANDBOX_VAR=${UPNAME}_SANDBOX
+REL_VAR=${UPNAME}_RELEASES                                  # dir:PATH = releases from a folder (tests)
+RELEASES=${(P)REL_VAR}
+BROWSER_VAR=${UPNAME}_BROWSER                               # headless (default) | window | off
+SELFTEST_VAR=${UPNAME}_SELFTEST_CMD                         # tests only: a quick stand-in for the full self-test
+PREPARE_VAR=${UPNAME}_PREPARE_CMD                           # tests only: instead of npm ci (no download in a test)
+ACCEPT_VAR=${UPNAME}_ACCEPT_PROMPTS_OFF                      # no terminal: 1 = the person said yes to permission prompts off
+
+[[ -n ${(P)STANDIN_VAR} ]] && export CLAUDE_WA_STANDIN=1   # a stand-in WhatsApp for every process this starts
+[[ -L $APP/current ]] && mkdir -p $APP/logs 2>/dev/null       # an install of ours: its log folder (never made before the name check)
+log() { [[ -d $APP/logs ]] && print -r -- "$(date -u +%FT%TZ) $*" >> $LOG 2>/dev/null }
+
+# A sandbox run must never touch the real install: refuse unless everything points inside the sandbox.
+if [[ -n ${(P)SANDBOX_VAR} ]]; then
+  SB=${(P)SANDBOX_VAR}
+  [[ $APP == $SB/* && $HOME == $SB/* && $LABEL_PREFIX == *sbx* && $PORT != $DEF_PORT && $TMUXNAME == *sbx* && -n ${(P)STANDIN_VAR} && ( -z $CLAUDE_CONFIG_DIR || $CLAUDE_CONFIG_DIR == $SB/* ) ]] \
+    || { print -u2 "$NAME: sandbox settings not loaded (APP, HOME, labels, port, tmux name, the Claude Code folder and the stand-in WhatsApp must all be the sandbox's); refusing"; exit 90 }
+fi
+
+# ------------------------------------------------------------------------------------------ the look
+# Claude Code's first run is the benchmark; the colours are ccdm's (teal, sky, violet, pink, rose; amber to fix).
+FANCY=0
+if [[ -z ${(P)PLAIN_VAR} && -t 1 ]] && { : </dev/tty } 2>/dev/null; then FANCY=1; fi
+TRUE=0; [[ $COLORTERM == (truecolor|24bit) ]] && TRUE=1
+c() {  # c R G B 256  -> an SGR colour
+  (( FANCY )) || return 0
+  [[ -n $NO_COLOR ]] && return 0
+  if (( TRUE )); then print -n "\e[38;2;$1;$2;$3m"; else print -n "\e[38;5;$4m"; fi
+}
+R=$'\e[0m'; B=$'\e[1m'; D=$'\e[2m'
+if (( ! FANCY )) || [[ -n $NO_COLOR ]]; then R= B= D=; fi
+TEAL=$(c 45 212 191 43); SKY=$(c 56 189 248 39); VIOLET=$(c 167 139 250 141); PINK=$(c 244 114 182 205); ROSE=$(c 251 113 133 204); AMBER=$(c 251 191 36 214)
+
+say()   { print -r -- "$*" }
+ok()    { (( FANCY )) && print -r -- "  ${TEAL}✓${R}  $1${2:+  ${D}$2${R}}" || print -r -- "  ok: $1${2:+ ($2)}" }
+warn()  { (( FANCY )) && print -r -- "  ${AMBER}!${R}  $1${2:+  ${D}$2${R}}" || print -r -- "  note: $1${2:+ ($2)}" }
+skip()  { (( FANCY )) && print -r -- "  ${D}·  $1${2:+  $2}${R}" || print -r -- "  skipped: $1${2:+ ($2)}" }
+fail()  { (( FANCY )) && print -r -- "  ${ROSE}✗${R}  $1" || print -r -- "  error: $1"; [[ -n $2 ]] && say "     $2"; log "FAIL $1"; exit 1 }
+rule()  { (( FANCY )) && print -r -- "  ${VIOLET}${D}$(printf '%.0s·' {1..60})${R}" }
+clear_screen() { (( FANCY )) && print -n "\e[2J\e[H" }
+
+# The welcome's pictures (assets/alfred.txt, assets/alfred-word.txt): the owner's own design for Alfred. Text that may
+# carry colour as 24-bit escape codes (ESC[38;2;R;G;Bm, ESC[48;2;R;G;Bm). Printed as it is on a full-colour terminal;
+# elsewhere each colour becomes the nearest of the 256; with NO_COLOR the colours go and the characters stay. Its common
+# indent is taken off and it is centred to the window. It is shown only when it and the other lines on the screen
+# (passed in, counted as they wrap at this width) fit the window: a cut picture, or one scrolled off the top, reads as
+# broken. No terminal: none.
+art_256() {  # art_256 R G B -> REPLY = the nearest of the 256 colours (xterm's 6x6x6 cube or its grey ramp)
+  integer r=$1 g=$2 b=$3 ci cr cg cb gi gv dc dg
+  local -a lv=(0 95 135 175 215 255)
+  local c; local -a ix
+  for c in $r $g $b; do (( c < 48 ? (ci = 0) : c < 115 ? (ci = 1) : (ci = (c - 35) / 40) )); ix+=$ci; done
+  (( cr = lv[ix[1] + 1], cg = lv[ix[2] + 1], cb = lv[ix[3] + 1] ))
+  (( gi = ((r + g + b) / 3 - 3) / 10, gi < 0 && (gi = 0), gi > 23 && (gi = 23), gv = 8 + 10 * gi ))
+  (( dc = (r - cr) ** 2 + (g - cg) ** 2 + (b - cb) ** 2, dg = (r - gv) ** 2 + (g - gv) ** 2 + (b - gv) ** 2 ))
+  if (( dg < dc )); then REPLY=$(( 232 + gi )); else REPLY=$(( 16 + 36 * ix[1] + 6 * ix[2] + ix[3] )); fi
+}
+art_colours() {  # art_colours LINE -> REPLY = LINE with every 24-bit colour turned into the nearest of the 256
+  local rest=$1 out= E=$'\e' seq
+  local -a ps mapped
+  integer i
+  while [[ $rest == (#b)([^$E]#)$E\[([0-9\;]#)m(*) ]]; do
+    out+=$match[1]; ps=(${(s:;:)match[2]}); rest=$match[3]; mapped=()
+    for (( i = 1; i <= ${#ps}; i++ )); do
+      if [[ ( $ps[i] == 38 || $ps[i] == 48 ) && $ps[i+1] == 2 && -n $ps[i+4] ]]; then
+        art_256 $ps[i+2] $ps[i+3] $ps[i+4]; mapped+=($ps[i] 5 $REPLY); (( i += 4 ))
+      else mapped+=($ps[i]); fi
+    done
+    out+="${E}[${(j:;:)mapped}m"
+  done
+  REPLY=$out$rest
+}
+picture() {  # picture FILE [OTHER_LINE...] -> the picture's lines, centred; 1 = no picture shown
+  (( FANCY )) && [[ -r $1 ]] || return 1
+  local LC_ALL=en_US.UTF-8                 # widths in characters (a block is one column), not bytes
+  local -a lines; lines=("${(@f)$(<$1)}")
+  shift
+  local l v size head E=$'\e' Z=$'\e[0m'
+  integer cut=-1 w=0 n rows=0 cols=0 pad need k
+  for l in "${lines[@]}"; do
+    v=${l//$E\[[0-9;]#m}                   # what shows: the line without its colour codes
+    [[ -z ${v// } ]] && continue
+    n=${#${(M)v##[ ]#}}
+    (( cut < 0 || n < cut )) && cut=$n
+  done
+  (( cut < 0 )) && return 1
+  for l in "${lines[@]}"; do v=${l//$E\[[0-9;]#m}; (( ${#v} - cut > w )) && (( w = ${#v} - cut )); done
+  size=$(stty size </dev/tty 2>/dev/null)
+  rows=${size%% *} cols=${size##* }
+  (( cols > 0 )) || cols=${COLUMNS:-80}
+  (( rows > 0 )) || rows=${LINES:-24}
+  need=${#lines}
+  for l in "$@"; do
+    l=${l//$E\[[0-9;]#m}
+    (( need += ${#l} > cols ? (${#l} + cols - 1) / cols : 1 ))
+  done
+  (( w <= cols && need <= rows )) || return 1
+  (( pad = (cols - w) / 2 ))
+  for l in "${lines[@]}"; do
+    v=${l//$E\[[0-9;]#m}
+    if [[ -z ${v// } ]]; then print -r -- ""; continue; fi
+    # take the common indent off: that many spaces from the front, keeping any colour codes met on the way
+    head= k=$cut
+    while (( k > 0 )); do
+      if [[ $l == (#b)($E\[[0-9\;]#m)(*) ]]; then head+=$match[1]; l=$match[2]
+      elif [[ $l == ' '* ]]; then l=${l# }; (( k-- ))
+      else break; fi
+    done
+    l=$head$l
+    if [[ $l == *$E* ]]; then
+      if [[ -n $NO_COLOR ]]; then l=${l//$E\[[0-9;]#m}
+      elif (( ! TRUE )); then art_colours $l; l=$REPLY$Z
+      else l+=$Z; fi
+    fi
+    print -r -- "${(l:pad:: :)}$l"
+  done
+}
+
+
+DONE=()   # what is done so far: shown under the mark on every screen of the first run
+done_add() { DONE+=("$1"); (( FANCY )) || print -r -- "$1" }   # no terminal: say it at once
+header() {  # the compact mark on top of every screen after the welcome, then what is done so far
+  (( FANCY )) || return 0
+  print -r -- ""
+  print -r -- "  ${PINK}✦${R} ${B}${TITLE}${R} ${D}v${VERSION}${R}"
+  print -r -- ""
+  local l; for l in $DONE; do print -r -- "$l"; done
+  (( ${#DONE} )) && print -r -- ""
+}
+okline() { (( FANCY )) && print -r -- "  ${TEAL}✓${R}  $1${2:+  ${D}$2${R}}" || print -r -- "  ok: $1${2:+ ($2)}" }
+skipline() { (( FANCY )) && print -r -- "  ${D}·  $1${2:+  $2}${R}" || print -r -- "  skipped: $1${2:+ ($2)}" }
+
+# One question, the way Claude Code asks: bold question, a dim line, a ❯ list, a key hint under it.
+# ask "Question" "dim line" "Label|note" "Label|note" ...   -> REPLY = 1-based pick, 0 = Esc / Ctrl-C (skip)
+ask() {
+  local q=$1 sub=$2; shift 2
+  local -a opts=("$@")
+  REPLY=0
+  if (( ! FANCY )); then REPLY=${ASK_DEFAULT:-0}; return; fi
+  local sel=1 n=${#opts} key k2 k3 i label note old
+  old=$(stty -g </dev/tty 2>/dev/null)
+  trap 'stty $old </dev/tty 2>/dev/null; print -n "\e[?25h" >/dev/tty' EXIT INT
+  stty -echo -icanon min 1 time 0 </dev/tty 2>/dev/null
+  print -n "\e[?25l" >/dev/tty
+  # drop keys typed before the list showed
+  while read -t 0 -rsk1 key </dev/tty 2>/dev/null; do :; done
+  local first=1
+  while true; do
+    (( first )) || print -n "\e[$(( n + 4 ))A" >/dev/tty
+    first=0
+    print -r -- "  ${B}${q}${R}"$'\e[K'
+    print -r -- "  ${D}${sub}${R}"$'\e[K'
+    for (( i = 1; i <= n; i++ )); do
+      label=${opts[i]%%|*} note=${opts[i]#*|}; [[ $note == ${opts[i]} ]] && note=
+      if (( i == sel )); then print -r -- "  ${TEAL}${B}❯${R} ${TEAL}${i}. ${label}${R}${note:+  ${D}· ${note}${R}}"$'\e[K'
+      else print -r -- "    ${D}${i}.${R} ${label}${note:+  ${D}· ${note}${R}}"$'\e[K'; fi
+    done
+    print -r -- ""$'\e[K'
+    print -r -- "  ${D}Enter to confirm · Esc to skip${R}"$'\e[K'
+    read -rsk1 key </dev/tty || { REPLY=0; break }
+    case $key in
+      $'\e')
+        if read -t 0.05 -rsk1 k2 </dev/tty && [[ $k2 == '[' || $k2 == O ]]; then
+          read -rsk1 k3 </dev/tty
+          [[ $k3 == A ]] && (( sel = sel > 1 ? sel - 1 : n ))
+          [[ $k3 == B ]] && (( sel = sel < n ? sel + 1 : 1 ))
+        else REPLY=0; break; fi ;;
+      k) (( sel = sel > 1 ? sel - 1 : n )) ;;
+      j) (( sel = sel < n ? sel + 1 : 1 )) ;;
+      [1-9]) (( key <= n )) && { REPLY=$key; break } ;;
+      $'\n'|$'\r') REPLY=$sel; break ;;
+      $'\x03') REPLY=0; break ;;
+    esac
+  done
+  stty $old </dev/tty 2>/dev/null; print -n "\e[?25h" >/dev/tty
+  trap - EXIT INT
+}
+
+# Enter to go on, Esc to leave (the welcome).
+press_enter() {
+  (( FANCY )) || return 0
+  local key old; old=$(stty -g </dev/tty 2>/dev/null)
+  trap 'stty $old </dev/tty 2>/dev/null; print ""; print "  Nothing was changed. Run $RUN again any time."; exit 0' INT
+  stty -echo -icanon min 1 time 0 </dev/tty 2>/dev/null
+  while read -t 0 -rsk1 key </dev/tty 2>/dev/null; do :; done
+  print -rn -- "  ${D}$1${R}"
+  while read -rsk1 key </dev/tty; do
+    [[ $key == $'\n' || $key == $'\r' ]] && break
+    [[ $key == $'\e' || $key == $'\x03' ]] && { stty $old </dev/tty; say ""; say "  Nothing was changed. Run $RUN again any time."; exit 0 }
+  done
+  stty $old </dev/tty 2>/dev/null
+  trap - INT
+}
+
+# A step that takes time: "  ⠋ Installing tmux…", then the ✓ line in its place.
+step() {  # step "Label" command args...  -> runs it, output to the log
+  local label=$1; shift
+  (( FANCY )) && print -n "  ${SKY}…${R}  ${label}"
+  (( FANCY )) || say "  $label..."
+  "$@" >>$LOG 2>&1
+  local rc=$?
+  (( FANCY )) && print -n "\r\e[K"
+  return $rc
+}
+
+# ------------------------------------------------------------------------------------------ helpers
+find_node() {
+  local n
+  for n in ${NODE_BIN:-} /opt/homebrew/opt/node@24/bin/node /usr/local/opt/node@24/bin/node /opt/homebrew/opt/node/bin/node /usr/local/opt/node/bin/node $(command -v node 2>/dev/null); do
+    [[ -n $n && -x $n ]] && (( $($n -p 'Number(process.versions.node.split(".")[0])' 2>/dev/null || echo 0) >= 24 )) && { print -r -- $n; return 0 }
+  done
+  return 1
+}
+find_brew() { local b; for b in /opt/homebrew/bin/brew /usr/local/bin/brew; do [[ -x $b ]] && { print -r -- $b; return 0 }; done; return 1 }
+find_claude() { local p; for p in $HOME/.local/bin/claude /opt/homebrew/bin/claude /usr/local/bin/claude $(command -v claude 2>/dev/null); do [[ -x $p ]] && { print -r -- $p; return 0 }; done; return 1 }
+load_conf() {
+  [[ -r $CONF ]] && source $CONF
+  NODE=${NODE_BIN:-$(find_node)}
+  PORT=${CLAUDE_WA_PORT:-$PORT}; TMUXNAME=${CLAUDE_WA_TMUX_NAME:-$TMUXNAME}   # what setup wrote wins over the defaults
+}
+kit() { CLAUDE_WA_CONFIG=$CONF CLAUDE_WA_APP_DIR=$APP $NODE "$@" }          # run one of the kit's scripts with this Mac's settings
+# The bridge's token goes to curl on standard input, never on its command line (any program can read those).
+auth_header() { [[ -r $STATE/token ]] && print -r -- "header = \"authorization: Bearer $(<$STATE/token)\"" }
+bridge_get() { auth_header | curl -fsS -m 5 -K - http://127.0.0.1:$PORT$1 2>/dev/null }
+loaded() { launchctl print $DOMAIN/$1 >/dev/null 2>&1 }
+istate_get() { [[ -r $ISTATE ]] && /usr/bin/plutil -extract $1 raw -o - $ISTATE 2>/dev/null }
+istate_set() {  # istate_set key value   (a tiny JSON object, written whole)
+  ${NODE:-$(find_node)} -e 'const fs=require("fs"),[p,k,v]=process.argv.slice(1);let j={};try{j=JSON.parse(fs.readFileSync(p,"utf8"))}catch{};j[k]=v;fs.writeFileSync(p+".tmp",JSON.stringify(j,null,1)+"\n");fs.renameSync(p+".tmp",p)' $ISTATE $1 "$2"
+}
+vcmp() {  # vcmp a b -> 0 if a > b
+  local -a x=(${(s:.:)1}) y=(${(s:.:)2}); local i
+  for i in 1 2 3; do (( ${x[i]:-0} > ${y[i]:-0} )) && return 0; (( ${x[i]:-0} < ${y[i]:-0} )) && return 1; done; return 1
+}
+
+# A command of the same name that is not ours (anything on PATH that does not lead into $APP).
+# Looks on PATH and in the two Homebrew folders (where the command may be linked before PATH knows them).
+ours() { [[ $(readlink $1 2>/dev/null) == $APP/* || ${1:A} == $APP/* ]] || launcher $1 }
+# The npm package's own command (bin/alfred): npx runs it from its cache, `npm install -g` links it. Ours too.
+launcher() {
+  local f=${1:A}
+  [[ -f $f && $(/usr/bin/head -n 2 $f 2>/dev/null) == *'# This file is the npm launcher.'* ]] || return 1
+  [[ $(/usr/bin/plutil -extract name raw -o - ${f:h:h}/product.json 2>/dev/null) == $NAME ]]
+}
+foreign_command() {
+  local p d
+  local -a found
+  found=(${(f)"$(whence -ap $NAME 2>/dev/null)"})
+  for d in /opt/homebrew/bin /usr/local/bin; do [[ -e $d/$NAME || -L $d/$NAME ]] && found+=$d/$NAME; done
+  for p in $found; do
+    [[ -z $p ]] && continue
+    [[ -n ${(P)SANDBOX_VAR} && ${p:A} != ${(P)SANDBOX_VAR}/* && $p != ${(P)SANDBOX_VAR}/* ]] && continue   # a sandbox looks only inside itself
+    ours $p && continue
+    print -r -- $p; return 0
+  done
+  return 1
+}
+
+# Before anything is installed: an install from before the product was renamed would hold the same port and the same
+# WhatsApp link. Another program called $NAME is never replaced: the setup then leaves out our own command (an extra
+# nobody needs; everything goes through `npx <package>` and WhatsApp).
+FOREIGN=
+name_check() {
+  local former
+  FOREIGN=$(foreign_command)
+  [[ -n $FOREIGN ]] && log "another program is called $NAME ($FOREIGN): our command is not linked"
+  for former in $FORMER; do
+    [[ -e $HOME/.$former/install-state.json || -L $HOME/.$former/current ]] && [[ -z ${(P)SANDBOX_VAR} || $HOME/.$former == ${(P)SANDBOX_VAR}/* ]] \
+      && fail "an earlier install, from when this was called $former, is on this Mac ($HOME/.$former)" "Remove it first: $former uninstall (or delete that folder), then run $RUN again."
+  done
+  return 0
+}
+
+# The <name> command, an extra: in a folder already on this terminal's PATH (never a step for them to type, never a
+# change to their shell's settings). Nothing tells anyone to type it.
+link_command() {
+  local d target=$APP/current/bin/cli
+  [[ -n ${FOREIGN:-$(foreign_command)} ]] && return 2   # another program has the name: leave it the only one
+  # `npm install -g <package>` already put the command on PATH (it hands over to $APP/current): leave it as it is.
+  # npx's copy lives in npx's cache and goes away with it, so it never counts as the command.
+  local first; first=$(whence -p $NAME 2>/dev/null)
+  if [[ -n $first && ${first:A} != */_npx/* ]] && launcher $first; then print -r -- "npm:$first" > $APP/command-link; return 0; fi
+  local -a dirs=(/opt/homebrew/bin /usr/local/bin $HOME/.local/bin $HOME/bin)
+  [[ -n ${(P)SANDBOX_VAR} ]] && dirs=($HOME/.local/bin)          # a sandbox never writes outside itself
+  for d in $dirs; do
+    [[ :$ORIG_PATH: == *:$d:* && -d $d && -w $d ]] || continue   # not a folder the setup itself just added (Homebrew's)
+    if [[ -e $d/$NAME || -L $d/$NAME ]] && { ! ours $d/$NAME || launcher $d/$NAME }; then continue; fi   # never replace anyone else's (or npm's)
+    ln -sfn $target $d/$NAME && { print -r -- $d/$NAME > $APP/command-link; return 0 }
+  done
+  local last=$HOME/.local/bin/$NAME
+  if [[ -e $last || -L $last ]] && ! ours $last; then log "not linking $last: something else is called $NAME there"; return 2; fi
+  mkdir -p $HOME/.local/bin && ln -sfn $target $last && print -r -- $last > $APP/command-link
+  return 1
+}
+
+# ------------------------------------------------------------------------------------------ versions
+# versions/<v>/ = one release, unpacked and checked. current -> the one in use, previous -> the one before.
+prepare_version() {  # prepare_version DIR : its packages (tried twice: one network hiccup must not cost a release)
+  local dir=$1 i
+  [[ -d $dir/node_modules/@whiskeysockets/baileys ]] && return 0
+  [[ -n ${(P)PREPARE_VAR} ]] && { (cd $dir && eval ${(P)PREPARE_VAR}) >>$LOG 2>&1; return }
+  for i in 1 2; do
+    (cd $dir && PATH=${NODE:h}:$PATH npm ci --omit=dev --no-audit --no-fund --loglevel=error) >>$LOG 2>&1 && return 0
+    sleep 5
+  done
+  return 1
+}
+link_config() { ln -sfn $CONF $1/config.env }   # every version reads this Mac's one settings file (after its self-test)
+
+write_config() {  # this Mac's settings, kept across versions in $APP/config.env
+  local -a extra
+  [[ -n ${(P)STANDIN_VAR} ]] && extra+=(--standin 1)
+  [[ -n ${(P)BROWSER_VAR} ]] && extra+=(--browser ${(P)BROWSER_VAR})
+  # the person's own Claude Code folder ("Message from your Claude" adds two hooks to its settings.json); once set, kept
+  [[ -r $CONF ]] && grep -q '^CLAUDE_CONFIG_DIR=' $CONF || extra+=(--claude-config ${CLAUDE_CONFIG_DIR:-$HOME/.claude})
+  CLAUDE_WA_CONFIG=$CONF $NODE $APP/current/scripts/kit-config.ts write --kit $APP/current --app-dir $APP --state $STATE \
+    --port $PORT --tmux $TMUXNAME --label-prefix $LABEL_PREFIX $extra >>$LOG 2>&1 || return 1
+  source $CONF
+  CLAUDE_WA_CONFIG=$CONF $NODE $APP/current/scripts/kit-config.ts files >>$LOG 2>&1
+}
+
+update_plist() {
+  local p=$APP/launchd/$LABEL_PREFIX.update.plist
+  mkdir -p $APP/launchd
+  cat > $p <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- $TITLE: looks for a new release at login and twice a day; tests it before switching; goes back by itself if it fails. -->
+<plist version="1.0"><dict>
+  <key>Label</key><string>$LABEL_PREFIX.update</string>
+  <key>ProgramArguments</key><array><string>/bin/zsh</string><string>$APP/current/bin/cli</string><string>update</string><string>--auto</string></array>
+  <key>EnvironmentVariables</key><dict><key>HOME</key><string>$HOME</string><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>$( [[ -n ${(P)HOMEVAR} ]] && print -r -- "<key>$HOMEVAR</key><string>$APP</string>" )$( [[ -n ${(P)PREFIX_VAR} ]] && print -r -- "<key>$PREFIX_VAR</key><string>$LABEL_PREFIX</string>" )$( [[ -n ${(P)PORT_VAR} ]] && print -r -- "<key>$PORT_VAR</key><string>$PORT</string>" )$( [[ -n ${(P)TMUXNAME_VAR} ]] && print -r -- "<key>$TMUXNAME_VAR</key><string>$TMUXNAME</string>" )$( [[ -n ${(P)SANDBOX_VAR} ]] && print -r -- "<key>$SANDBOX_VAR</key><string>${(P)SANDBOX_VAR}</string><key>$STANDIN_VAR</key><string>1</string>" )$( [[ -n $RELEASES ]] && print -r -- "<key>$REL_VAR</key><string>$RELEASES</string>" )</dict>
+  <key>RunAtLoad</key><true/>
+  <key>StartCalendarInterval</key><array><dict><key>Hour</key><integer>11</integer><key>Minute</key><integer>17</integer></dict><dict><key>Hour</key><integer>23</integer><key>Minute</key><integer>17</integer></dict></array>
+  <key>StandardOutPath</key><string>$APP/logs/update.log</string><key>StandardErrorPath</key><string>$APP/logs/update.log</string>
+  <key>ProcessType</key><string>Background</string>
+</dict></plist>
+EOF
+  print -r -- $p
+}
+
+load_service() {  # load_service LABEL  (from $APP/launchd, the made files)
+  local src=$APP/launchd/$1.plist dst=$HOME/Library/LaunchAgents/$1.plist
+  [[ -r $src ]] || return 1
+  mkdir -p ${dst:h}
+  cp $src $dst || return 1
+  launchctl bootout $DOMAIN/$1 2>/dev/null
+  local i
+  for i in {1..20}; do loaded $1 || break; sleep 0.25; done   # bootout finishes in the background
+  for i in 1 2 3; do launchctl bootstrap $DOMAIN $dst 2>>$LOG && return 0; sleep 1; done
+  return 1
+}
+
+start_services() {
+  if [[ ! -e $STATE/permissions-off-accepted ]]; then
+    if (( FANCY )) || [[ -n ${(P)ACCEPT_VAR} ]]; then
+      print -r -- "$(date -u +%FT%TZ) yes to permission prompts off ($( (( FANCY )) && print 'shown on the welcome screen' || print "$ACCEPT_VAR=1, no terminal"))" > $STATE/permissions-off-accepted
+    else
+      return 2   # no terminal and no yes: nothing starts (the person never saw how it runs)
+    fi
+  fi
+  load_service $LABEL_PREFIX.bridge && load_service $LABEL_PREFIX.session || return 1
+  load_service $LABEL_PREFIX.people || log "the people notes job did not load"   # nightly; does nothing while the part is off
+  local i; for i in {1..30}; do bridge_get /ping >/dev/null && break; sleep 1; done
+  bridge_get /ping >/dev/null || return 1
+  # the 9:00 morning brief, once, and only when it is really on (it needs old chats; a later run never brings back
+  # one he cancelled; switching it on later from WhatsApp sets it then)
+  kit $APP/current/scripts/features.ts list 2>/dev/null | grep -q '^  on   headsUp' && kit $APP/current/scripts/heads-up.ts seed >>$LOG 2>&1
+  return 0
+}
+
+stop_services() {
+  local l
+  for l in $LABEL_PREFIX.session $LABEL_PREFIX.bridge $LABEL_PREFIX.people; do launchctl bootout $DOMAIN/$l 2>/dev/null; done
+  ${TMUX_BIN:-tmux} kill-session -t "=$TMUXNAME" 2>/dev/null
+  return 0
+}
+
+# ------------------------------------------------------------------------------------------ install
+cmd_install() {
+  local t0=$EPOCHSECONDS
+  [[ $(uname) == Darwin ]] || fail "$TITLE runs on a Mac only."
+  name_check || exit 1                    # before anything is written: the name and the folder must be ours to use
+  mkdir -p $APP/versions $APP/logs $STATE && chmod 700 $APP $STATE
+  # 1. Welcome
+  clear_screen
+  if (( FANCY )); then
+    # The title, the picture, what it is, three lines on how it runs (the yes to permission prompts off is given here)
+    # and the key line. The picture is the owner's design: the atom beside the word (assets/alfred.txt, 89 columns)
+    # in a window wide and tall enough for it and everything under it; the word alone (assets/alfred-word.txt, 45
+    # columns) in a default 80 x 24 window; none in a smaller one.
+    local -a top=("" "  ${B}Welcome to ${PINK}${TITLE}${R} ${D}v${VERSION}${R}" "") rest=(
+      "  ${B}Claude Code in your WhatsApp.${R} ${D}Message yourself; this laptop does the work.${R}"
+      ""
+      "  ${D}·${R} Claude Code runs with permission prompts off, so it works while you're away."
+      "  ${D}·${R} It links WhatsApp the way WhatsApp Web does (unofficial, a small risk)."
+      "  ${D}·${R} What it reads goes to Claude. Nothing goes to anyone without your yes."
+      ""
+    )
+    local keys="Press Enter to set it up · Esc to leave"
+    print -rl -- "${top[@]}"
+    if picture $ROOT/assets/alfred.txt "${top[@]}" "" "${rest[@]}" "  $keys" \
+      || picture $ROOT/assets/alfred-word.txt "${top[@]}" "" "${rest[@]}" "  $keys"; then say ""; fi
+    print -rl -- "${rest[@]}"
+    press_enter $keys
+  else
+    say "$TITLE $VERSION: Claude Code in your WhatsApp. Setting it up on this Mac."
+    say "It runs Claude Code with permission prompts off, links WhatsApp like WhatsApp Web (unofficial), works while the Mac is awake."
+  fi
+  log "install $VERSION start (fancy=$FANCY)"
+
+  # 2. The Mac
+  clear_screen; header
+  (( FANCY )) && say "  ${B}Checking your Mac${R}" && say ""
+  ok "macOS $(sw_vers -productVersion)"
+  local brew; brew=$(find_brew)
+  if [[ -z $brew ]]; then
+    warn "Homebrew is missing" "it installs the tools below"
+    say "     macOS asks for your Mac password once, for Homebrew only. ${D}(Nothing else needs it.)${R}"
+    if (( FANCY )); then
+      /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" </dev/tty || fail "Homebrew did not install" "See https://brew.sh, then run $RUN again."
+    else
+      fail "Homebrew is missing" "Install it from https://brew.sh (it asks for the Mac password), then run this again."
+    fi
+    brew=$(find_brew) || fail "Homebrew did not install"
+  fi
+  eval "$($brew shellenv)" 2>/dev/null
+  ok "Homebrew"
+  NODE=$(find_node)
+  if [[ -z $NODE ]]; then
+    step "Installing Node 24" $brew install node@24 || fail "Node 24 did not install" "Try: brew install node@24, then run $RUN again."
+    NODE=$(find_node) || fail "Node 24 did not install"
+  fi
+  ok "Node $($NODE -p process.versions.node)"
+  if ! command -v tmux >/dev/null && [[ ! -x /opt/homebrew/bin/tmux && ! -x /usr/local/bin/tmux ]]; then
+    step "Installing tmux" $brew install tmux || fail "tmux did not install"
+  fi
+  ok "tmux"
+  local claude; claude=$(find_claude) || fail "Claude Code is not on this Mac" "$TITLE runs on Claude Code. Install it and sign in once (https://claude.com/claude-code), then run $RUN again."
+  ok "Claude Code $($claude --version 2>/dev/null | head -1 | cut -d' ' -f1)" "uses the login you already have"
+  # this version, its packages, this Mac's settings
+  local here=${ROOT:t}
+  [[ $ROOT == $APP/versions/* ]] || fail "run $RUN (it unpacks into $APP/versions)"
+  # its packages first: a newer version set up over an older one becomes the one in use only once it has them
+  step "Getting $TITLE's packages" prepare_version $ROOT || fail "the packages did not install" "Nothing changed. See $LOG"
+  [[ -e $APP/current ]] || ln -sfn versions/$here $APP/current
+  if [[ ${$(readlink $APP/current):t} != $here ]]; then
+    [[ -e $APP/current ]] && ln -sfn $(readlink $APP/current) $APP/previous
+    ln -sfn versions/$here $APP/current
+  fi
+  link_config $ROOT
+  write_config || fail "could not write this Mac's settings" "See $LOG"
+  ok "$TITLE $VERSION" "${APP/#$HOME/~}"
+  link_command; log "the $NAME command: $( case $? in 0) print linked ;; 1) print 'linked, not on PATH' ;; *) print 'not linked' ;; esac )"   # an extra, never mentioned
+  # voice notes: their tools and the 550 MB voice model download in the background
+  if [[ -z ${(P)STANDIN_VAR} ]]; then
+    ( nohup zsh $SELF voice-setup >>$APP/logs/voice-setup.log 2>&1 & ) >/dev/null 2>&1
+    skip "Voice notes" "getting ready in the background (a 550 MB download)"
+  fi
+  # the Claude login, tried the way the background will use it
+  if ! env -i HOME=$HOME USER=${USER:-$(id -un)} LOGNAME=${USER:-$(id -un)} PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+      CLAUDE_WA_STATE=$STATE CLAUDE_WA_PORT=$PORT CLAUDE_WA_CLAUDE_BIN=$claude CLAUDE_WA_CONFIG=$CONF $NODE $APP/current/scripts/try-talker.ts >>$LOG 2>&1; then
+    claude_fallback || fail "Claude could not be reached from the background" "See $LOG, then run: $RUN"
+  fi
+  ok "Claude answers from the background"
+  done_add "$(okline 'Your Mac is ready' "Node, tmux, Claude Code")"
+  sleep 0.6
+
+  # 3. WhatsApp
+  if [[ -s $STATE/session/creds.json ]]; then
+    done_add "$(okline 'WhatsApp is linked' "to link again: $RUN link")"
+  elif link_whatsapp; then done_add "$(okline 'WhatsApp linked' 'this laptop is under Linked devices on your phone')"
+  else done_add "$(skipline 'WhatsApp not linked yet' "$RUN link when you have your phone")"
+  fi
+
+  # 4. Old chats: one Full Disk Access switch, set up for them (skippable)
+  history_screen
+
+  # 5. Start it
+  clear_screen; header
+  start_services; local started=$?
+  if (( started == 0 )); then done_add "$(okline "$TITLE is running" 'in the background, and after a restart')"
+  elif (( started == 2 )); then done_add "$(warn "$TITLE is set up but not started" "tell the person: Claude Code will run with permission prompts off, so it can work while they're away; WhatsApp links like WhatsApp Web (unofficial); it works while the laptop is awake. After their yes: $ACCEPT_VAR=1 $RUN start")"
+  else done_add "$(warn "$TITLE did not start" "see $STATE/bridge.log")"; fi
+  load_service $(update_plist >/dev/null; print $LABEL_PREFIX.update) && done_add "$(okline 'Updates' 'it checks at login and twice a day')"
+  local was=$(istate_get installed)
+  istate_set installed $VERSION; istate_set installed_at "$(date -u +%FT%TZ)"
+  [[ -n $was && $was != $VERSION ]] && vcmp $VERSION $was && { istate_set previous $was; tell_whats_new $VERSION }
+  log "install $VERSION done in $(( EPOCHSECONDS - t0 )) s"
+
+  # 6. Awake
+  lfg_screen
+
+  # 7. What to do now
+  finish_screen
+}
+
+claude_fallback() {
+  # The login works in Terminal but not from the background (rare): a long-lived token from Claude Code itself.
+  (( FANCY )) || return 1
+  clear_screen; header
+  warn "Claude Code's login can't be used from the background on this Mac"
+  say ""
+  say "  One more step, once: in a new Terminal tab run ${SKY}claude setup-token${R}"
+  say "  ${D}A browser opens: approve it. It prints a long token starting with sk-ant-.${R}"
+  say ""
+  print -n "  Paste the token here (nothing shows), then press Enter: "
+  local t; read -rs t </dev/tty; say ""
+  t=${t//[[:space:]]/}
+  [[ $t =~ '^sk-ant-[A-Za-z0-9_-]{20,}$' ]] || { warn "that does not look like a token"; return 1 }
+  (umask 077; print -rn -- $t > $STATE/claude-token.tmp && mv $STATE/claude-token.tmp $STATE/claude-token)
+  print -r -- "$(date -u +%FT%TZ) a token from claude setup-token is in use: the login could not be used from the background" >> $STATE/account-note
+  env -i HOME=$HOME USER=${USER:-$(id -un)} PATH=/usr/bin:/bin CLAUDE_WA_STATE=$STATE CLAUDE_WA_CONFIG=$CONF CLAUDE_WA_CLAUDE_BIN=$(find_claude) $NODE $APP/current/scripts/try-talker.ts >>$LOG 2>&1
+}
+
+link_whatsapp() {
+  clear_screen
+  local rc
+  if (( FANCY )); then
+    trap 'print -n ""' INT          # Ctrl-C at the code = skip this step, not end the whole setup
+    $NODE $APP/current/src/bridge.ts --pair --terminal </dev/tty >/dev/tty 2>>$LOG
+    rc=$?
+    trap - INT
+    print -n "\e[0m"
+    clear_screen; header
+    if (( rc == 0 )); then return 0; fi
+    if (( rc != 3 )); then return 1; fi
+    say "  ${D}This window is too small for the code: showing it in your browser instead.${R}"
+  fi
+  # the self-refreshing page (no terminal, or a window too small for the code)
+  : > $STATE/pair.log
+  $NODE $APP/current/src/bridge.ts --pair > $STATE/pair.log 2>>$LOG &
+  local pid=$! i
+  for i in {1..30}; do [[ -s $STATE/pair.html ]] && break; sleep 0.5; done
+  [[ -z ${(P)STANDIN_VAR} ]] && open $STATE/pair.html 2>/dev/null
+  say "  Link WhatsApp: on your phone, WhatsApp > Settings > Linked devices > Link a device,"
+  say "  then point it at the code on the page that just opened ($STATE/pair.html)."
+  local wait=300; (( FANCY )) || wait=600   # no terminal (Claude runs it from a chat): ten minutes for the scan
+  for (( i = 1; i <= wait; i++ )); do
+    grep -q '^LINKED' $STATE/pair.log && break
+    kill -0 $pid 2>/dev/null || break
+    sleep 1
+  done
+  kill $pid 2>/dev/null
+  grep -q '^LINKED' $STATE/pair.log && return 0   # the caller says it
+  return 1
+}
+
+history_screen() {
+  clear_screen; header
+  if [[ ! -d /Applications/WhatsApp.app ]]; then
+    kit $APP/current/scripts/features.ts off history >/dev/null 2>&1
+    done_add "$(skipline 'Old chats' "needs WhatsApp for Mac; then: $RUN history")"
+    return 0
+  fi
+  if zsh $APP/current/scripts/history-helper.sh status 2>/dev/null | grep -q 'Full Disk Access: ON'; then done_add "$(okline 'Old chats' 'readable')"; return 0; fi
+  ASK_DEFAULT=2 ask "Let me read your old chats?" "To find things and see who's waiting on you. One switch in Settings." \
+    "Set it up|opens Settings and shows you the file" "Skip for now|$RUN history any time"
+  if (( REPLY != 1 )); then
+    kit $APP/current/scripts/features.ts off history >/dev/null 2>&1
+    done_add "$(skipline 'Old chats skipped' "$RUN history any time")"
+    return 0
+  fi
+  history_setup && done_add "$(okline 'Old chats' 'readable')" || done_add "$(skipline 'Old chats' 'waiting for the switch; it starts by itself once it is on')"
+}
+
+history_setup() {
+  if [[ -n ${(P)SANDBOX_VAR} ]]; then warn "sandbox: System Settings is not opened and no helper is installed"; return 1; fi
+  zsh $APP/current/scripts/history-helper.sh install >>$LOG 2>&1
+  local bin=${HELPER_BIN:-$APP/bin/wa-history-copy}
+  if [[ ! -x $bin ]]; then
+    warn "the small helper could not be built" "it needs Apple's command line tools: xcode-select --install, then $RUN history"
+    return 1
+  fi
+  kit $APP/current/scripts/features.ts on history >/dev/null 2>&1
+  open "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles" 2>/dev/null
+  sleep 1
+  open -R $bin 2>/dev/null
+  clear_screen; header
+  say "  ${B}One switch: Full Disk Access${R}"
+  say "  ${D}System Settings is open, and a Finder window shows a file called ${R}wa-history-copy${D}.${R}"
+  say ""
+  say "  1. Drag that file into the list in System Settings."
+  say "  2. Make sure its switch is on (blue). macOS may ask for your password or fingerprint."
+  say ""
+  say "  ${D}It is the only thing that reads WhatsApp's data. Nothing else gets this switch.${R}"
+  say "  ${D}Waiting for the switch… (Enter to skip; $RUN history any time)${R}"
+  local i key
+  for i in {1..90}; do
+    if zsh $APP/current/scripts/history-helper.sh status 2>/dev/null | grep -q 'Full Disk Access: ON'; then return 0; fi
+    if (( FANCY )); then read -t 2 -rsk1 key </dev/tty && [[ $key == $'\n' || $key == $'\r' || $key == $'\e' ]] && break; else sleep 2; fi
+  done
+  return 1
+}
+
+lfg_screen() {
+  clear_screen; header
+  if command -v lfg >/dev/null; then done_add "$(okline 'lfg is installed' 'type lfg to keep the laptop awake')"; return 0; fi
+  say "  ${D}It works while this laptop is awake. Asleep or lid shut: no replies.${R}"
+  say ""
+  ASK_DEFAULT=2 ask "Keep it awake with the lid shut?" "lfg is a small free tool: type lfg and the laptop stays awake for hours." \
+    "Install lfg|asks for your Mac password only when you run it" "Not now"
+  if (( REPLY == 1 )); then
+    if /bin/bash -c "$LFG_CMD" >>$LOG 2>&1 </dev/null; then done_add "$(okline 'lfg installed' 'type lfg when you leave the laptop')"; else done_add "$(skipline 'lfg did not install' 'later: see github.com/udayanwalvekar/lfg')"; fi
+  else
+    done_add "$(skipline 'lfg not installed' 'later: github.com/udayanwalvekar/lfg')"
+  fi
+}
+
+hooked() { CLAUDE_WA_CONFIG=$CONF $NODE $APP/current/scripts/kit-config.ts hooked >/dev/null 2>&1 }   # the two Claude Code hooks are in
+skilled() { CLAUDE_WA_CONFIG=$CONF $NODE $APP/current/scripts/kit-config.ts skilled >/dev/null 2>&1 }  # the Claude Code skill is in
+
+finish_screen() {
+  clear_screen; header
+  if (( ! FANCY )); then
+    say ""
+    say "Done. Now: open WhatsApp on your phone, search your own name to find Message yourself, and pin it."
+    say "Replies there won't buzz your phone: they come from your own number. Say hi. Type settings any time."
+    hooked && say "Any Claude chat on this Mac can now WhatsApp someone after the person's yes (typed in a Claude Code chat in Terminal; on WhatsApp from the Claude app): it added two small hooks to their Claude Code settings."
+    skilled && say "Every Claude Code chat on this Mac now knows $TITLE: it added a small skill to their Claude Code."
+    say "Everything else happens in WhatsApp: settings, turning things off, asking if it's there. It starts by itself at login and updates itself."
+    say "To see how it is, link WhatsApp again or remove it: $RUN"
+    return 0
+  fi
+  rule
+  say ""
+  say "  ${TEAL}${B}✓${R}  ${B}You're set up.${R} ${D}Now, on your phone:${R}"
+  say ""
+  say "  1. Open WhatsApp and search your own name: that's ${B}Message yourself${R}."
+  say "  2. Pin it, so it stays on top."
+  say "     ${D}Replies there won't buzz your phone: they come from your own number.${R}"
+  say "  3. Say ${B}hi${R}."
+  say ""
+  say "  ${D}Type ${R}settings${D} there any time to turn things on or off.${R}"
+  hooked && say "  ${D}Any Claude Code chat here can now WhatsApp someone after your yes: it added two small hooks to your Claude Code.${R}"
+  skilled && say "  ${D}Every Claude Code chat here now knows $TITLE: it added a small skill to your Claude Code.${R}"
+  say ""
+  say "  ${D}It starts by itself at login and updates itself. Run ${R}${SKY}$RUN${R}${D} again any time to see how it is,${R}"
+  say "  ${D}link WhatsApp again, or remove it.${R}"
+  say ""
+}
+
+# Voice notes: tools and the model, in the background (never part of the two minutes).
+cmd_voice_setup() {
+  load_conf
+  local brew; brew=$(find_brew) || return 1
+  local -a want
+  [[ -x ${WHISPER_BIN:-/nonexistent} ]] || command -v whisper-cli >/dev/null || want+=whisper-cpp
+  [[ -x ${FFMPEG_BIN:-/nonexistent} ]] || command -v ffmpeg >/dev/null || want+=ffmpeg
+  (( $#want )) && $brew install $want
+  local model=${WHISPER_MODEL:-$HOME/models/whisper/ggml-large-v3-turbo-q5_0.bin}
+  if [[ ! -s $model ]]; then
+    mkdir -p ${model:h}
+    curl -fL --retry 3 -o $model.part https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin && mv $model.part $model
+  fi
+  # Playwright's own browser, only when there is no Google Chrome to use
+  [[ -d "/Applications/Google Chrome.app" ]] || $NODE $APP/current/node_modules/playwright/cli.js install chromium
+  write_config && loaded $LABEL_PREFIX.bridge && launchctl kickstart -k $DOMAIN/$LABEL_PREFIX.bridge
+  log "voice setup done"
+}
+
+# ------------------------------------------------------------------------------------------ status
+cmd_status() {
+  load_conf
+  [[ -e $APP/current ]] || { say "$TITLE is not installed."; return 1 }
+  if (( FANCY )); then header; else say "$TITLE $VERSION"; fi
+  local h; h=$(bridge_get /health)
+  if [[ -n $h ]]; then
+    local st=$(print -r -- $h | /usr/bin/plutil -extract status raw -o - - 2>/dev/null)
+    local linked=$(print -r -- $h | /usr/bin/plutil -extract linked raw -o - - 2>/dev/null)
+    [[ $st == connected ]] && ok "WhatsApp connected" || warn "WhatsApp: $st" "$( [[ $linked == true ]] || print "not linked: $RUN link" )"
+  else
+    warn "not running" "$RUN start"
+  fi
+  if ${TMUX_BIN:-tmux} has-session -t "=$TMUXNAME" 2>/dev/null; then ok "Claude Code session running" "peek: tmux attach -t $TMUXNAME"
+  else warn "no Claude Code session yet" "it starts within 20 s of $RUN start"; fi
+  grep -h PROBLEM $STATE/session.log 2>/dev/null | tail -1 | sed 's/^/  ✗ /'
+  local fda; fda=$(zsh $APP/current/scripts/history-helper.sh status 2>/dev/null | head -1)
+  [[ $fda == *"Full Disk Access: ON"* ]] && ok "Old chats" "readable" || skip "Old chats" "$RUN history"
+  ok "Version $VERSION" "last update check: $(istate_get last_check || print never)"
+  local bad=$(istate_get bad_versions); [[ -n $bad ]] && warn "skipped after failing their checks: $bad"
+  say ""
+  say "  ${D}What is on (type settings in WhatsApp to change it):${R}"
+  kit $APP/current/scripts/features.ts chat 2>/dev/null
+}
+
+# ------------------------------------------------------------------------------------------ updates
+# Releases come from the public npm package (product.json "npm"), with no account or access: `npm view` says the newest
+# version, its tarball and the tarball's integrity (sha512); the tarball is fetched and checked against it. npm's own
+# settings apply (a person's registry, or npm_config_registry in a sandbox). <NAME>_RELEASES=dir:PATH = releases from a
+# folder (tests): releases.json [{"version": "0.1.1"}] next to <name>-<v>.tar.gz and its .sha256.
+releases_source() { print -r -- ${RELEASES:-npm:$NPM_PKG} }
+npm_cmd() { local n=${NODE:h}/npm; [[ -x $n ]] || n=$(command -v npm 2>/dev/null) || n=npm; PATH=${NODE:h}:$PATH $n "$@" }
+
+latest_release() {  # latest_release [VERSION] -> "VERSION WHERE CHECK" of the newest release (or of that one)
+  local src=$(releases_source)
+  if [[ $src == dir:* ]]; then
+    [[ -n $1 ]] && { print -r -- "$1 v$1 -"; return 0 }
+    $NODE -e 'const r=require(process.argv[1]+"/releases.json").map(x=>x.version).sort((a,b)=>{const p=s=>s.split(".").map(Number);const[x,y]=[p(a),p(b)];for(let i=0;i<3;i++)if(x[i]!==y[i])return y[i]-x[i];return 0});console.log(r[0]? r[0]+" v"+r[0]+" -" : "")' ${src#dir:}
+  else
+    local spec=${src#npm:}${1:+@$1} j
+    j=$(npm_cmd view $spec version dist.tarball dist.integrity --json 2>>$LOG) || return 0
+    print -r -- $j | $NODE -e 'let j={};try{j=JSON.parse(require("fs").readFileSync(0,"utf8"))}catch{};if(Array.isArray(j))j=j[j.length-1]||{};const t=j["dist.tarball"],i=j["dist.integrity"];if(/^\d+\.\d+\.\d+$/.test(j.version||"")&&/^(https?):\/\/\S+$/.test(t||"")&&/^sha512-[A-Za-z0-9+\/]+=*$/.test(i||""))console.log(j.version+" "+t+" "+i)' 2>>$LOG
+  fi
+}
+
+fetch_release() {  # fetch_release VERSION WHERE CHECK DEST -> DEST/<name>-V.tar.gz, checked
+  local v=$1 where=$2 check=$3 dest=$4 src=$(releases_source) f=$NAME-$1.tar.gz
+  mkdir -p $dest
+  if [[ $src == dir:* ]]; then
+    cp ${src#dir:}/$f ${src#dir:}/$f.sha256 $dest/ || return 1
+    local want=$(cut -d' ' -f1 < $dest/$f.sha256) got=$(shasum -a 256 $dest/$f | cut -d' ' -f1)
+    [[ -n $want && $want == $got ]] || { log "release $v does not match its checksum; refusing it"; rm -f $dest/$f; return 1 }
+    return 0
+  fi
+  rm -f $dest/$f
+  # npm fetches it, with the person's own npm settings (a company registry, its login, a proxy, certificates)
+  local got_file; got_file=$(cd $dest && npm_cmd pack "${src#npm:}@$v" --pack-destination $dest --json 2>>$LOG | $NODE -e 'try{const j=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log((Array.isArray(j)?j[0]:j).filename||"")}catch{}' 2>>$LOG)
+  [[ -n $got_file && -f $dest/${got_file:t} ]] && mv -f $dest/${got_file:t} $dest/$f || { log "could not download $NPM_PKG@$v"; rm -f $dest/$f; return 1 }
+  # the integrity npm published for this version: sha512, base64 (what npm itself checks)
+  local got; got=$($NODE -e 'const c=require("crypto").createHash("sha512");c.update(require("fs").readFileSync(process.argv[1]));console.log("sha512-"+c.digest("base64"))' $dest/$f)
+  [[ -n $check && $got == $check ]] || { log "release $v does not match the integrity npm published for it; refusing it"; rm -f $dest/$f; return 1 }
+}
+
+unpack_release() {  # unpack_release TARBALL VERSION -> $APP/versions/VERSION (checked)
+  local tar=$1 v=$2 stage=$APP/versions/.stage-$v top
+  rm -rf $stage && mkdir -p $stage
+  tar -tzf $tar | grep -qE '(^/|(^|/)\.\.(/|$))' && { log "unsafe path in $tar"; return 1 }
+  tar -xzf $tar -C $stage || return 1
+  # an npm package unpacks into package/, a GitHub release into <name>-<v>/
+  for top in $NAME-$v package; do [[ -d $stage/$top ]] && break; done
+  [[ -d $stage/$top ]] || { log "no $NAME-$v/ or package/ in the release"; return 1 }
+  # an npm package names no dependencies itself: what the program runs with is in runtime/, put in place for npm ci
+  if [[ -f $stage/$top/runtime/package.json && -f $stage/$top/runtime/package-lock.json ]]; then
+    cp $stage/$top/runtime/package.json $stage/$top/package.json && cp $stage/$top/runtime/package-lock.json $stage/$top/package-lock.json || return 1
+  fi
+  [[ $(/usr/bin/plutil -extract version raw -o - $stage/$top/package.json) == $v ]] || { log "release says another version"; return 1 }
+  [[ -f $stage/$top/bin/cli && $(/usr/bin/plutil -extract name raw -o - $stage/$top/product.json 2>/dev/null) == $NAME ]] || { log "the release is not $NAME"; return 1 }
+  rm -rf $APP/versions/$v && mv $stage/$top $APP/versions/$v && rm -rf $stage
+  shasum -a 256 $tar | cut -d' ' -f1 > $APP/versions/$v/.release-sha256
+}
+
+# The new version runs its own tests (a stand-in WhatsApp, nothing real touched) before anything switches.
+selftest_version() {
+  local dir=$1
+  if [[ -n ${(P)SELFTEST_VAR} ]]; then (cd $dir && eval ${(P)SELFTEST_VAR}) >$APP/logs/selftest-${dir:t}.log 2>&1; return; fi
+  # at most 15 minutes; never the "install developer tools" pop-up (the helper's build tests need a compiler)
+  local nocc=; xcode-select -p >/dev/null 2>&1 || nocc=1
+  (cd $dir && CLAUDE_WA_NO_CONFIG=1 CLAUDE_WA_NO_CC=$nocc PATH=${NODE:h}:/usr/bin:/bin:/usr/sbin:/sbin \
+    $NODE --test --test-concurrency=1 --test-timeout=600000 'test/**/*.test.ts') >$APP/logs/selftest-${dir:t}.log 2>&1 &
+  local pid=$! i
+  for (( i = 0; i < 900; i++ )); do kill -0 $pid 2>/dev/null || break; sleep 1; done
+  kill -0 $pid 2>/dev/null && { kill $pid; log "self-test of ${dir:t} ran over 15 minutes"; return 1 }
+  wait $pid
+}
+
+activate() {  # activate VERSION [1 = the services ran before: always start them] -> current, settings, services; health checked
+  local v=$1 force=${2:-0}
+  # a version from before "Message from your Claude" knows nothing of its hooks: take them out before going back to it
+  if [[ ! -f $APP/versions/$v/scripts/terminal-hook.sh && -f $APP/current/scripts/kit-config.ts ]]; then
+    CLAUDE_WA_CONFIG=$CONF $NODE $APP/current/scripts/kit-config.ts unhook >>$LOG 2>&1
+  fi
+  # and one from before the Claude Code skill (0.4.1) would leave it behind, even after its own uninstall
+  if [[ ! -f $APP/versions/$v/home/claude-skill.md && -f $APP/current/home/claude-skill.md ]]; then
+    CLAUDE_WA_CONFIG=$CONF $NODE $APP/current/scripts/kit-config.ts unskill >>$LOG 2>&1
+  fi
+  [[ -e $APP/current ]] && [[ ${$(readlink $APP/current):t} != $v ]] && ln -sfn $(readlink $APP/current) $APP/previous
+  link_config $APP/versions/$v
+  ln -sfn versions/$v $APP/current
+  write_config || return 1
+  # the command stays where setup put it (an update runs with launchd's PATH, which is not the person's)
+  local cl=$(<$APP/command-link 2>/dev/null)
+  [[ $cl == npm:* || ( -n $cl && -L $cl && $(readlink $cl) == $APP/* ) ]] || link_command >/dev/null
+  if (( force )) || loaded $LABEL_PREFIX.bridge; then
+    load_service $LABEL_PREFIX.bridge && load_service $LABEL_PREFIX.session || return 1
+    load_service $LABEL_PREFIX.people || log "the people notes job did not load"   # an update from a version without it loads it here
+    local i; for i in {1..40}; do bridge_get /ping >/dev/null && break; sleep 1; done
+    bridge_get /ping >/dev/null || { log "after switching to $v the bridge does not answer"; return 1 }
+    # the bridge stays up (not a crash loop started by launchd)
+    sleep 5; bridge_get /ping >/dev/null || { log "after switching to $v the bridge stopped answering"; return 1 }
+  fi
+  update_plist >/dev/null
+  CLAUDE_WA_CONFIG=$CONF $NODE $APP/current/scripts/features.ts list >/dev/null 2>&1 || { log "after switching to $v its settings do not read"; return 1 }
+  return 0
+}
+
+mark_bad() { local b=$(istate_get bad_versions); istate_set bad_versions "${b:+$b,}$1" }
+
+cmd_update() {
+  load_conf
+  [[ -e $APP/current ]] || { say "$TITLE is not installed yet."; return 1 }
+  local lock=$APP/.update-lock
+  if ! mkdir $lock 2>/dev/null; then
+    # a lock left by an update that was killed (logout, shutdown) must not stop updates for good
+    local holder=$(<$lock/pid 2>/dev/null) age=$(( EPOCHSECONDS - $(stat -f %m $lock 2>/dev/null || print 0) ))
+    if [[ -n $holder ]] && kill -0 $holder 2>/dev/null && (( age < 3600 )); then [[ $1 == --auto ]] || say "An update is already running."; return 0; fi
+    rm -rf -- $lock; mkdir $lock || return 1
+  fi
+  print -r -- $$ > $lock/pid
+  trap 'rm -rf -- "$APP/.update-lock"' EXIT
+  trap 'rm -rf -- "$APP/.update-lock"; exit 143' TERM HUP INT
+  local cur=$VERSION line v where check
+  line=$(latest_release $UPDATE_TO)
+  local -a w=(${=line}); v=$w[1] where=$w[2] check=$w[3]
+  if [[ -z $v ]]; then log "update check: no release found (offline, or npm could not reach $(releases_source))"; istate_set last_result "could not check for updates (offline?)"; [[ $1 == --auto ]] || say "Could not reach the releases; nothing changed."; return 0; fi
+  istate_set last_check "$(date -u +%FT%TZ)"
+  if ! vcmp $v $cur; then [[ $1 == --auto ]] || say "$TITLE $cur is the latest."; istate_set last_result "up to date ($cur)"; return 0; fi
+  if [[ ,$(istate_get bad_versions), == *,$v,* ]]; then log "update: $v failed before; skipping it"; [[ $1 == --auto ]] || say "$v failed its checks before; staying on $cur."; return 0; fi
+  [[ $1 == --auto ]] || say "Updating $TITLE $cur -> $v…"
+  log "update: $cur -> $v"
+  local dl=$APP/downloads
+  if ! fetch_release $v $where $check $dl || ! unpack_release $dl/$NAME-$v.tar.gz $v; then
+    log "update: could not get $v; still on $cur"; [[ $1 == --auto ]] || say "Could not get $v; still on $cur (see $LOG)."; return 1
+  fi
+  if ! prepare_version $APP/versions/$v || ! { selftest_version $APP/versions/$v || selftest_version $APP/versions/$v }; then
+    mark_bad $v; rm -rf $APP/versions/$v
+    istate_set last_result "$v failed its checks and was not installed; still on $cur"
+    log "update: $v failed its own tests (logs/selftest-$v.log); not switched, still on $cur"
+    [[ $1 == --auto ]] || say "$v failed its checks, so nothing changed: still on $cur."
+    return 1
+  fi
+  local prev_before=$(readlink $APP/previous 2>/dev/null) had=0
+  loaded $LABEL_PREFIX.bridge && had=1
+  if ! activate $v $had; then
+    log "update: $v did not run after switching; going back to $cur"
+    mark_bad $v
+    activate $cur $had || log "update: going back to $cur failed too"
+    [[ -n $prev_before ]] && ln -sfn $prev_before $APP/previous || rm -f $APP/previous
+    istate_set last_result "$v failed after switching and was rolled back to $cur"
+    [[ $1 == --auto ]] || say "$v did not run here, so it went back to $cur by itself."
+    return 1
+  fi
+  istate_set installed $v; istate_set previous $cur; istate_set last_result "updated $cur -> $v"
+  tell_whats_new $v
+  # keep the newest three
+  local -a old=($APP/versions/[0-9]*(N/nOn)); local d keep=($v $cur)
+  for d in ${old[4,-1]}; do [[ ${keep[(I)${d:t}]} -gt 0 ]] || rm -rf $d; done
+  log "update: now on $v"
+  [[ $1 == --auto ]] || say "Updated to $v."
+}
+
+# One line on WhatsApp about what is new in version V (the bridge sends it once, when it is connected): after an
+# update, and after the setup of a newer version over an older one (npx with a newer package).
+tell_whats_new() {
+  local v=$1
+  local news=$($NODE -e 'try{const t=require("fs").readFileSync(process.argv[1],"utf8");const m=t.split(/\n(?=## )/).find(s=>s.startsWith("## "+process.argv[2]));console.log(m?m.split("\n").slice(1).filter(l=>l.trim()).map(l=>l.replace(/^[-*] /,"• ")).slice(0,4).join("\n"):"")}catch{}' $APP/versions/$v/WHATSNEW.md $v)
+  [[ -n $news ]] || return 0
+  $NODE -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({version: process.argv[2], text: process.argv[3]}))' $STATE/whats-new.json $v "Updated to $v. What's new:
+$news"
+  bridge_get /ping >/dev/null && loaded $LABEL_PREFIX.bridge && launchctl kickstart -k $DOMAIN/$LABEL_PREFIX.bridge 2>/dev/null
+  return 0
+}
+
+cmd_rollback() {
+  load_conf
+  local prev=$(readlink $APP/previous 2>/dev/null); prev=${prev:t}
+  [[ -n $prev && -d $APP/versions/$prev ]] || { say "There is no earlier version to go back to."; return 1 }
+  local cur=$VERSION
+  activate $prev || { say "Going back to $prev failed (see $LOG)."; return 1 }
+  mark_bad $cur; istate_set installed $prev; istate_set last_result "rolled back $cur -> $prev"
+  say "Went back: $cur -> $prev. $cur will be skipped by updates."
+}
+
+# ------------------------------------------------------------------------------------------ uninstall
+cmd_uninstall() {
+  load_conf
+  [[ -e $APP ]] || { say "$TITLE is not installed."; return 0 }
+  if [[ $1 != --yes ]]; then
+    (( FANCY )) || { say "Run: $RUN uninstall --yes  (stops it, unlinks WhatsApp, removes $APP)"; return 1 }
+    header
+    ask "Remove $TITLE from this laptop?" "It stops, leaves Linked devices, and deletes ${APP/#$HOME/~} (notes too)." \
+      "Keep it" "Remove it all"
+    (( REPLY == 2 )) || { say "  Nothing was changed."; return 0 }
+  fi
+  # 1. WhatsApp: this laptop leaves the phone's Linked devices
+  local unlinked=0
+  if [[ -s $STATE/session/creds.json ]]; then
+    # the bridge stops first; then one short connection with the saved login tells WhatsApp to drop this laptop
+    launchctl bootout $DOMAIN/$LABEL_PREFIX.session 2>/dev/null; launchctl bootout $DOMAIN/$LABEL_PREFIX.bridge 2>/dev/null; sleep 1
+    CLAUDE_WA_CONFIG=$CONF CLAUDE_WA_STATE=$STATE $NODE $APP/current/src/bridge.ts --unlink 2>>$LOG | grep -q '^UNLINKED' && unlinked=1
+  else unlinked=2; fi
+  (( unlinked == 1 )) && ok "WhatsApp unlinked" "this laptop is gone from Linked devices"
+  (( unlinked == 0 )) && warn "WhatsApp did not confirm the unlink" "on the phone: Settings > Linked devices > $TITLE > Log out"
+  # 2. the background services, first: nothing running may re-make the hooks or the skill after they are taken out
+  local l
+  for l in update session bridge history people; do
+    launchctl bootout $DOMAIN/$LABEL_PREFIX.$l 2>/dev/null
+    rm -f $HOME/Library/LaunchAgents/$LABEL_PREFIX.$l.plist
+  done
+  ${TMUX_BIN:-tmux} kill-session -t "=$TMUXNAME" 2>/dev/null
+  ok "background services removed"
+  # 3. the two Claude Code hooks ("Message from your Claude") and the skill: only ours, the rest stays as it was
+  local hk; hk=$(CLAUDE_WA_CONFIG=$CONF $NODE $APP/current/scripts/kit-config.ts unhook 2>>$LOG)
+  case $hk in removed*) ok "the two Claude Code hooks removed" "the rest of your Claude Code settings is untouched" ;; *"not plain JSON"*) warn "your Claude Code settings are not plain JSON" "take out the two hooks that mention ${APP/#$HOME/~} by hand" ;; esac
+  [[ $(CLAUDE_WA_CONFIG=$CONF $NODE $APP/current/scripts/kit-config.ts unskill 2>>$LOG) == removed* ]] && ok "the Claude Code skill removed" "a skill of yours is never touched"
+  # npx's cached copy of the package (only a cache folder that holds nothing but it), in npm's cache
+  local npxd c
+  local -a caches=(${npm_config_cache:-} $(npm_cmd config get cache 2>/dev/null) $HOME/.npm); caches=(${(u)caches})
+  for c in $caches; do
+    for npxd in $c/_npx/*(N/); do
+      [[ -e $npxd/node_modules/$NPM_PKG/bin/alfred ]] || continue
+      $NODE -e 'const j=require(process.argv[1]+"/package.json");const d=Object.keys(j.dependencies||{});process.exit(d.length===1&&d[0]===process.argv[2]?0:1)' $npxd $NPM_PKG 2>/dev/null && rm -rf -- $npxd
+    done
+  done
+  # 4. the command and the folder
+  local link=$(<$APP/command-link 2>/dev/null)
+  [[ -n $link && -L $link && $(readlink $link) == $APP/* ]] && rm -f $link
+  [[ $link == npm:* ]] && skip "the $NAME command from npm install -g stays" "npm uninstall -g $NPM_PKG removes it"
+  # the assistant's own conversations, which Claude Code keeps under the folder it ran in
+  local slug=${${HOME_DIR:-$APP/home}//[^A-Za-z0-9]/-}
+  [[ ${#slug} -gt 10 ]] && rm -rf -- $HOME/.claude/projects/$slug $HOME/Library/Caches/claude-cli-nodejs/$slug
+  local app=$APP
+  [[ $app == $HOME/.$NAME || -n ${(P)SANDBOX_VAR} ]] && [[ ${#app} -gt 8 ]] && rm -rf $app
+  ok "${app/#$HOME/~} removed" "the voice model in ~/models/whisper stays"
+}
+
+# ------------------------------------------------------------------------------------------ the rest
+cmd_help() {
+  local c=${SKY:-} r=${R:-} d=${D:-}
+  say "$TITLE: Claude Code in your WhatsApp. You talk to it in Message yourself:"
+  say "settings, turning things off and asking if it's there all happen in WhatsApp."
+  say ""
+  say "  ${c}$RUN${r}             ${d}how it is: repair, link WhatsApp again, remove${r}"
+  say "  ${c}$RUN uninstall${r}   ${d}remove it all, and unlink WhatsApp${r}"
+  say "  ${c}$RUN history${r}     ${d}let it read your old chats (one Mac switch)${r}"
+  say "  ${c}$RUN link${r}        ${d}link WhatsApp again (a code to scan)${r}"
+  say "  ${c}$RUN update${r}      ${d}the newest version now (it updates itself)${r}"
+  say ""
+  say "  ${d}Also: status, repair, settings, restart, rollback, start, stop, logs, version.${r}"
+}
+
+# `npx <package>` on a Mac where it is set up: how it is, then what to do (repair, link WhatsApp again, remove).
+cmd_again() {
+  load_conf
+  cmd_status
+  say ""
+  if (( ! FANCY )); then
+    say "It runs by itself; nothing here is needed day to day."
+    say "Repair: $RUN repair · link WhatsApp again: $RUN link · remove it: $RUN uninstall"
+    return 0
+  fi
+  ask "What now?" "It runs by itself; nothing here is needed day to day." \
+    "Leave it as it is" "Repair it|run the setup again" "Link WhatsApp again|a new code to scan" "Remove it|and unlink WhatsApp"
+  case $REPLY in
+    2) exec /bin/zsh $APP/current/bin/cli install ;;
+    3) cmd_link ;;
+    4) cmd_uninstall ;;
+    *) say "  ${D}Nothing changed.${R}" ;;
+  esac
+}
+
+cmd_link() {
+  # link WhatsApp again = a new code: the old link is logged out first (so the phone keeps no stale entry), then gone
+  load_conf; launchctl bootout $DOMAIN/$LABEL_PREFIX.bridge 2>/dev/null
+  if [[ -s $STATE/session/creds.json ]]; then
+    CLAUDE_WA_CONFIG=$CONF CLAUDE_WA_STATE=$STATE $NODE $APP/current/src/bridge.ts --unlink >>$LOG 2>&1
+    rm -rf $STATE/session
+  fi
+  if link_whatsapp; then ok "WhatsApp linked" "say hi in Message yourself"; else warn "WhatsApp is not linked" "$RUN link again when you have your phone"; fi
+  load_service $LABEL_PREFIX.bridge
+}
+
+cmd_logs() { load_conf; tail -n 40 $STATE/bridge.log $STATE/session.log $LOG 2>/dev/null }
+
+cmd=${1:-status}; shift 2>/dev/null
+case $cmd in
+  install) cmd_install "$@" ;;
+  status) cmd_status ;;
+  update) [[ $1 == --to ]] && { UPDATE_TO=$2; shift 2 }; cmd_update "$@" ;;
+  rollback) cmd_rollback ;;
+  uninstall) cmd_uninstall "$@" ;;
+  link) cmd_link "$@" ;;
+  again) cmd_again ;;
+  repair) cmd_install "$@" ;;
+  history) load_conf; history_setup ;;
+  settings) load_conf; kit $APP/current/scripts/features.ts chat; say "  ${D:-}Change one: type it in WhatsApp (turn off morning brief), or: $RUN off <part>${R:-}" ;;
+  on|off) load_conf; kit $APP/current/scripts/features.ts $cmd "$@" ;;
+  message) load_conf; kit $ROOT/scripts/message.ts message "$@" ;;
+  chats) load_conf; kit $ROOT/scripts/message.ts chats "$@" ;;
+  start) load_conf; start_services; case $? in 0) ok "started" ;; 2) warn "not started" "run it in Terminal, or after the person's yes: $ACCEPT_VAR=1 $RUN start"; exit 1 ;; *) warn "did not start" "see $STATE/bridge.log"; exit 1 ;; esac ;;
+  stop) load_conf; stop_services; ok "stopped" ;;
+  restart) load_conf; stop_services; start_services && ok "restarted" ;;
+  logs) cmd_logs ;;
+  voice-setup) cmd_voice_setup ;;
+  check-name) name_check || exit 1
+              [[ -z $FOREIGN ]] && say "the name $NAME is free on this Mac" || { say "another program is called $NAME ($FOREIGN): $TITLE leaves it alone and works without a command of its own"; exit 1 } ;;
+  version|--version|-v) say "$TITLE $VERSION" ;;
+  help|--help|-h) cmd_help ;;
+  *) say "Unknown command: $cmd"; cmd_help; exit 2 ;;
+esac

@@ -1,0 +1,1115 @@
+// Send checks: messages, reactions and "mark read" for OTHER people's chats.
+//
+// The session can only put words in front of him. The bridge shows him the exact words in his own chat
+// ("To Maya: ... Say yes to send.") and sends them only when HE says yes. The session never holds a
+// "send" button: every yes is checked here, on messages that provably came from his phone, so a prompt
+// injection or a confused model cannot approve anything.
+//
+// "You see it once, you say yes once" (his words, 26 Nov 2026). What that means here:
+//  - his yes belongs to the words he saw, not to "the preview being the last message": with one message
+//    waiting, his first clear yes sends it whatever the session, the quick talker or a reminder said in
+//    between (decide);
+//  - several wordings go up as numbered options in ONE check, and "2" sends the second;
+//  - a check may carry a send time: approved once, it waits on disk and goes at that time by itself;
+//  - a yes the bridge could not use is never dropped silently: the session is told what it was, and if
+//    the session then puts up words he had ALREADY seen before that yes, they go at once (claimNew), or
+//    it points at the waiting message he meant (claimWaiting). No second ask either way.
+//
+// (The stored object and its table are still called "draft"; "send check" is what the feature is called
+// everywhere a person or the session reads about it.)
+
+import { type Pick, type Strength, type Verdict, type When, classify, nearYes, newCode, normalize } from './approval.ts'
+import { sayWhen } from './reminders.ts'
+import type { ResolvedChat } from './history.ts'
+import type { Draft, DraftItem, FileInfo, Store } from './store.ts'
+
+/** A send check nobody answered is let go after this long (measured from when it was last shown). */
+export const WAIT_MS = 6 * 3600_000
+/** kept for callers written against the old name */
+export const DRAFT_TTL_MS = WAIT_MS
+/** A yes the bridge could not use stays usable by the session this long. */
+export const CLAIM_MS = 15 * 60_000
+/** Words count as "he saw them" if the session put them in his chat within this long before his yes. */
+export const SEEN_MS = 60 * 60_000
+/** His answer to the bridge's "which one?" is read as an answer this long. */
+export const WHICH_MS = 10 * 60_000
+/** A yes that comes this long after the time a message was set for does not send it late (a 9 am wish at 2 pm is worse than asking). */
+export const LATE_MS = 2 * 3600_000
+/** a send time must be at least this far ahead when drafted (sooner = just send it on his yes) */
+export const MIN_SCHEDULE_AHEAD_MS = 2 * 60 * 1000
+export const MAX_SCHEDULE_AHEAD_MS = 366 * 24 * 3600 * 1000
+export const MAX_WAITING = 4
+const MAX_ITEMS = 60
+const MAX_MESSAGES_PER_PERSON = 6
+const MAX_MESSAGE_CHARS = 2000
+const MAX_OPTIONS = 5
+
+export type DraftRequestItem = {
+  to: string // exact chat name or c-ref
+  messages?: string[]
+  /** with messages: the first bubble quote-replies this message (m-ref) of the same chat */
+  reply_to?: string
+  react?: { message: string; emoji: string } // message = m-ref
+  read?: boolean // mark the chat's unread messages read (blue ticks are visible to them, so it's gated too)
+  /** a file on this Mac (its full path), with an optional caption */
+  file?: string
+  caption?: string
+  /** forward this message (m-ref, from any chat) to `to` */
+  forward?: string
+}
+
+/** What the bridge looked up before building (files and media are read off the main thread, with a deadline). */
+export type Prepared = {
+  files?: Map<string, FileInfo>
+  /** m-ref -> the local copy of that message's photo or document (a forward of media) */
+  media?: Map<string, FileInfo>
+  /** quote-replies and forwards (the chat tidy-up switch) */
+  tidy?: boolean
+}
+
+export type Resolver = {
+  resolveChat(nameOrRef: string): ResolvedChat
+  messageKey(ref: string): { chat: ResolvedChat; key: { remoteJid: string; id: string; fromMe: boolean; participant?: string }; text: string; media?: string }
+  unreadKeys(nameOrRef: string): { chat: ResolvedChat; unread: number; keys: { remoteJid: string; id: string; fromMe: boolean; participant?: string }[]; lastTs: number }
+}
+
+export type Sender = {
+  /** returns WhatsApp message id; `quote` = quote-reply that message */
+  sendText(jid: string, text: string, quote?: { key: { remoteJid: string; id: string; fromMe: boolean; participant?: string }; text: string }): Promise<string | null>
+  /** a file as approved; throws if it changed since the check was shown. `forwarded`: shows as forwarded */
+  sendFile?(jid: string, file: FileInfo, caption?: string, forwarded?: boolean): Promise<string | null>
+  /** a text message forwarded (WhatsApp shows "Forwarded" on it) */
+  forward?(jid: string, key: { remoteJid: string; id: string; fromMe: boolean; participant?: string }, text: string): Promise<string | null>
+  react(key: { remoteJid: string; id: string; fromMe: boolean; participant?: string }, emoji: string): Promise<string | null>
+  /** Read receipts for exactly these messages + the chat-level "read" sync. Returns a warning if only part worked. */
+  markRead(jid: string, keys: { remoteJid: string; id: string; fromMe: boolean; participant?: string }[], lastTs: number, chatRef: string): Promise<string | null>
+}
+
+export class DraftError extends Error {}
+
+type TextItem = Extract<DraftItem, { kind: 'text' }>
+type ReactItem = Extract<DraftItem, { kind: 'react' }>
+type ReadItem = Extract<DraftItem, { kind: 'read' }>
+type FileItem = Extract<DraftItem, { kind: 'file' }>
+type ForwardItem = Extract<DraftItem, { kind: 'forward' }>
+const MAX_CAPTION_CHARS = 1000
+
+function cleanMessages(messages: unknown): string[] {
+  const msgs = (Array.isArray(messages) ? messages : []).map(m => String(m).trim()).filter(Boolean)
+  if (!msgs.length) throw new DraftError('messages are empty')
+  if (msgs.length > MAX_MESSAGES_PER_PERSON) throw new DraftError(`at most ${MAX_MESSAGES_PER_PERSON} messages per person`)
+  if (msgs.some(m => m.length > MAX_MESSAGE_CHARS)) throw new DraftError(`a message is over ${MAX_MESSAGE_CHARS} characters`)
+  return msgs
+}
+
+export function buildItems(req: DraftRequestItem[], r: Resolver, pre: Prepared = {}): DraftItem[] {
+  if (!Array.isArray(req) || !req.length) throw new DraftError('Nothing to send')
+  if (req.length > MAX_ITEMS) throw new DraftError(`At most ${MAX_ITEMS} items in one send check`)
+  const errors: string[] = []
+  const items: DraftItem[] = []
+  req.forEach((it, i) => {
+    try {
+      const hasMsgs = Array.isArray(it.messages) && it.messages.length > 0
+      if ([hasMsgs, !!it.react, it.read === true, !!it.file, !!it.forward].filter(Boolean).length !== 1) {
+        throw new DraftError('give exactly one of messages, react, read: true, file or forward')
+      }
+      if (it.reply_to && !hasMsgs) throw new DraftError('reply_to goes with messages (the first one quote-replies it)')
+      if (it.caption != null && !it.file) throw new DraftError('caption goes with file')
+      if ((it.reply_to || it.forward) && !pre.tidy) throw new DraftError('quote-replies and forwards are switched off on this Mac (he can type "turn on tidy your chats")')
+      if (it.file) {
+        const f = pre.files?.get(String(it.file))
+        if (!f) throw new DraftError(`file not found or not readable: ${String(it.file).slice(0, 200)}`)
+        const caption = it.caption == null ? undefined : String(it.caption).trim()
+        if (caption && caption.length > MAX_CAPTION_CHARS) throw new DraftError(`the caption is over ${MAX_CAPTION_CHARS} characters`)
+        const c = r.resolveChat(it.to)
+        items.push({ kind: 'file', to: it.to, chatRef: c.ref, jid: c.jid, name: c.name, isGroup: c.isGroup, file: f, ...(caption ? { caption } : {}) })
+      } else if (it.forward) {
+        const ref = String(it.forward)
+        const mk = r.messageKey(ref)
+        const c = r.resolveChat(it.to)
+        if (c.ref === mk.chat.ref) throw new DraftError('a forward goes to another chat than the one the message is in')
+        const media = pre.media?.get(ref)
+        // a photo, video or document goes as its file or not at all (its caption alone would be a different message)
+        if (mk.media && !media) throw new DraftError(`message ${ref} is a ${mk.media}, and WhatsApp on this Mac does not have its file (he can open it in WhatsApp on the Mac first)`)
+        if (!mk.media && !mk.text.trim()) throw new DraftError(`message ${ref} has no words to forward`)
+        items.push({
+          kind: 'forward', to: it.to, chatRef: c.ref, jid: c.jid, name: c.name, isGroup: c.isGroup,
+          fromRef: ref, fromName: mk.chat.name, key: mk.key, ...(media ? { file: media } : { text: mk.text }),
+        })
+      } else if (it.read === true) {
+        const u = r.unreadKeys(it.to)
+        items.push({ kind: 'read', to: it.to, chatRef: u.chat.ref, jid: u.chat.jid, name: u.chat.name, isGroup: u.chat.isGroup, keys: u.keys, lastTs: u.lastTs })
+      } else if (hasMsgs) {
+        const msgs = cleanMessages(it.messages)
+        const c = r.resolveChat(it.to)
+        let quote: TextItem['quote']
+        if (it.reply_to) {
+          const mk = r.messageKey(String(it.reply_to))
+          if (mk.chat.ref !== c.ref) throw new DraftError(`message ${it.reply_to} is not in chat "${it.to}"`)
+          quote = { ref: String(it.reply_to), key: mk.key, text: mk.text.slice(0, 300), fromName: mk.key.fromMe ? 'you' : c.isGroup ? 'them' : c.name }
+        }
+        items.push({ kind: 'text', to: it.to, chatRef: c.ref, jid: c.jid, name: c.name, isGroup: c.isGroup, messages: msgs, ...(quote ? { quote } : {}) })
+      } else {
+        const emoji = String(it.react!.emoji ?? '').trim()
+        if (!emoji || emoji.length > 8 || /[\p{L}\p{N}]/u.test(emoji)) throw new DraftError('react.emoji must be a single emoji')
+        const mk = r.messageKey(it.react!.message)
+        const c = it.to ? r.resolveChat(it.to) : mk.chat
+        if (c.ref !== mk.chat.ref) throw new DraftError(`message ${it.react!.message} is not in chat "${it.to}"`)
+        items.push({
+          kind: 'react', to: it.to, chatRef: c.ref, jid: c.jid, name: c.name, isGroup: c.isGroup,
+          emoji, messageRef: it.react!.message, key: mk.key, quotedText: mk.text.slice(0, 80),
+        })
+      }
+    } catch (e) {
+      errors.push(`item ${i + 1} (${it?.to ?? '?'}): ${(e as Error).message}`)
+    }
+  })
+  if (errors.length) throw new DraftError(errors.join('\n'))
+  return items
+}
+
+/**
+ * Other wordings for the same person: option 1 is the item itself, the alternatives follow in order.
+ * Only for one message item to one chat (anything else has nothing to pick between).
+ */
+export function buildOptions(items: DraftItem[], alternatives: unknown): DraftItem[][] | null {
+  if (alternatives == null || (Array.isArray(alternatives) && !alternatives.length)) return null
+  if (!Array.isArray(alternatives)) throw new DraftError('alternatives must be a list like [{messages: ["..."]}]')
+  const first = items[0]
+  if (items.length !== 1 || first?.kind !== 'text') throw new DraftError('alternatives only work with exactly one item that has messages (other wordings for the same person)')
+  if (alternatives.length + 1 > MAX_OPTIONS) throw new DraftError(`at most ${MAX_OPTIONS} options in one send check`)
+  const options: DraftItem[][] = [[first]]
+  alternatives.forEach((a, i) => {
+    let msgs: string[]
+    try { msgs = cleanMessages(Array.isArray(a) ? a : (a as any)?.messages) } catch (e) { throw new DraftError(`alternative ${i + 1}: ${(e as Error).message}`) }
+    options.push([{ ...first, messages: msgs }])
+  })
+  return options
+}
+
+/** Names and quotes come from other people: no markup, no line breaks. */
+export function plain(s: string, max = 80): string {
+  const t = s.replace(/[\r\n\t]+/g, ' ').replace(/[*_~`>]/g, '').replace(/\s+/g, ' ').trim()
+  return t.length > max ? t.slice(0, max - 1) + '…' : t
+}
+
+/** Every line of a message sits inside the quote, so a message can't fake a header or a second person. */
+function quote(m: string): string {
+  return m.split(/\r?\n/).map(l => `> ${l}`).join('\n')
+}
+/** one quote block per message bubble */
+const bubbles = (msgs: string[]) => msgs.map(quote).join('\n\n')
+const who = (i: { name: string; isGroup: boolean }) => (i.isGroup ? `the group ${plain(i.name, 60)}` : plain(i.name, 60))
+const count = (n: number, one: string, many = one + 's') => `${n} ${n === 1 ? one : many}`
+export const namesOf = (d: Draft) => [...new Set(d.items.map(i => plain(i.name, 40)))]
+function list(names: string[]): string {
+  const u = [...new Set(names)]
+  return u.length <= 6 ? u.join(', ') : `${u.length} chats`
+}
+
+/** Only the bridge may start a line with these; the session's own text has them stripped. */
+export const SEND_MARK = '📤'
+export const BRIDGE_MARK = '🛡'
+
+function textSection(t: TextItem): string {
+  return `*To ${who(t)}*${t.messages.length > 1 ? ` (${t.messages.length} messages)` : ''}${replying(t)}\n${bubbles(t.messages)}`
+}
+/** "replying to her "are you coming?"" under the name: what the quote-reply points at */
+function replying(t: TextItem): string {
+  if (!t.quote) return ''
+  const whose = t.quote.key.fromMe ? 'your' : t.isGroup ? 'the' : 'their'
+  return `\n_replying to ${whose} message "${plain(t.quote.text, 60) || '…'}"_`
+}
+/** a file by its name and size, the way he would recognise it */
+export function fileLine(f: FileInfo): string {
+  const kb = f.size / 1024
+  const size = kb < 1 ? '1 KB' : kb < 1024 ? `${Math.round(kb)} KB` : `${(kb / 1024).toFixed(1)} MB`
+  return `📎 ${plain(f.name, 80)} (${size})${f.from ? ` · from ${plain(f.from, 60)}` : ''}`
+}
+function fileSection(f: FileItem): string {
+  return `*To ${who(f)}*\n${fileLine(f.file)}${f.caption ? `\n${bubbles([f.caption])}` : ''}`
+}
+function forwardSection(f: ForwardItem): string {
+  return `*Forward to ${who(f)}* · from ${f.fromName === f.name ? 'that chat' : plain(f.fromName, 40)}\n${f.file ? fileLine(f.file) : bubbles([f.text ?? ''])}`
+}
+
+/**
+ * What he reads and says yes to. Plain words, no codes. `now`: for saying the send time.
+ * `alsoGoing`: approved messages still waiting for their time, so a corrected one can't quietly go out
+ * next to the one it was meant to replace (only those to the same people are mentioned).
+ */
+export function renderPreview(d: Draft, now = Date.now(), alsoGoing: Draft[] = []): string {
+  const texts = d.items.filter(i => i.kind === 'text') as TextItem[]
+  const reacts = d.items.filter(i => i.kind === 'react') as ReactItem[]
+  const reads = d.items.filter(i => i.kind === 'read') as ReadItem[]
+  const files = d.items.filter(i => i.kind === 'file') as FileItem[]
+  const fwds = d.items.filter(i => i.kind === 'forward') as ForwardItem[]
+  const when = d.sendAt ? sayWhen(d.sendAt, now) : ''
+  const goes = when ? ` · goes ${when}` : ''
+  const parts: string[] = []
+  let ask: string
+  if (d.options?.length) {
+    const n = d.options.length
+    const first = d.options[0]![0] as TextItem
+    parts.push(`${SEND_MARK} *To ${who(first)}* · ${n} options${goes}${replying(first)}`)
+    if (d.note) parts.push(`_${plain(d.note, 240)}_`)
+    d.options.forEach((opt, i) => parts.push(`\n*${i + 1}*\n${bubbles((opt[0] as TextItem).messages)}`))
+    const nums = n === 2 ? '*1* or *2*' : `${Array.from({ length: n - 1 }, (_, i) => `*${i + 1}*`).join(', ')} or *${n}*`
+    ask = when ? `Say ${nums} and that one goes ${when} by itself (*yes* picks 1).` : `Say ${nums} to send that one (*yes* sends 1).`
+  } else if (d.items.length === 1 && texts.length === 1) {
+    const t = texts[0]!
+    parts.push(`${SEND_MARK} *To ${who(t)}*${t.messages.length > 1 ? ` (${t.messages.length} messages)` : ''}${goes}${replying(t)}`)
+    if (d.note) parts.push(`_${plain(d.note, 240)}_`)
+    parts.push(bubbles(t.messages))
+    ask = when ? `Say *yes* and it goes ${when} by itself.` : 'Say *yes* to send.'
+  } else if (d.items.length === 1 && files.length === 1) {
+    const f = files[0]!
+    parts.push(`${SEND_MARK} *To ${who(f)}* · a file${goes}`)
+    if (d.note) parts.push(`_${plain(d.note, 240)}_`)
+    parts.push(fileLine(f.file))
+    if (f.caption) parts.push(bubbles([f.caption]))
+    ask = when ? `Say *yes* and it goes ${when} by itself.` : 'Say *yes* to send it.'
+  } else if (d.items.length === 1 && fwds.length === 1) {
+    const f = fwds[0]!
+    parts.push(`${SEND_MARK} *Forward to ${who(f)}*${goes}`)
+    if (d.note) parts.push(`_${plain(d.note, 240)}_`)
+    parts.push(`_from ${f.fromName === f.name ? 'that chat' : plain(f.fromName, 40)}; it shows as forwarded_`)
+    parts.push(f.file ? fileLine(f.file) : bubbles([f.text ?? '']))
+    ask = when ? `Say *yes* and it goes ${when} by itself.` : 'Say *yes* to forward it.'
+  } else if (reads.length === d.items.length) {
+    parts.push(`${SEND_MARK} *Mark ${count(reads.length, 'chat')} read*`)
+    if (d.note) parts.push(`_${plain(d.note, 240)}_`)
+    for (const r of reads) parts.push(`• ${who(r)} · ${r.keys.length} unread`)
+    parts.push('_No message goes out. They see blue ticks if your read receipts are on._')
+    ask = `Say *yes* to mark ${reads.length === 1 ? 'it' : 'them'} read.`
+  } else {
+    const head: string[] = []
+    const nMsgs = texts.reduce((n, t) => n + t.messages.length, 0)
+    if (nMsgs) head.push(count(nMsgs, 'message'))
+    if (files.length) head.push(count(files.length, 'file'))
+    if (fwds.length) head.push(count(fwds.length, 'forward'))
+    if (reacts.length) head.push(count(reacts.length, 'reaction'))
+    if (reads.length) head.push(`${count(reads.length, 'chat')} to mark read`)
+    parts.push(`${SEND_MARK} *${head.join(' + ')}*${goes}`)
+    if (d.note) parts.push(`_${plain(d.note, 240)}_`)
+    // in the order they go out (a file meant to follow a message comes after it)
+    for (const i of d.items) {
+      if (i.kind === 'text') parts.push(`\n${textSection(i)}`)
+      else if (i.kind === 'file') parts.push(`\n${fileSection(i)}`)
+      else if (i.kind === 'forward') parts.push(`\n${forwardSection(i)}`)
+    }
+    if (reacts.length) {
+      parts.push('\n*Reactions*')
+      for (const r of reacts) parts.push(`${r.emoji} for ${who(r)}, on "${plain(r.quotedText) || '…'}"`)
+    }
+    if (reads.length) {
+      parts.push('\n*Mark read* (they see blue ticks if your read receipts are on)')
+      for (const r of reads) parts.push(`• ${who(r)} · ${r.keys.length} unread`)
+    }
+    ask = when ? `Say *yes* and all of it goes ${when} by itself.` : `Say *yes* to ${reads.length ? 'do' : 'send'} all of it.`
+  }
+  const mine = new Set(d.items.map(i => i.chatRef))
+  const others = alsoGoing.filter(w => w.code !== d.code && w.sendAt && w.items.some(i => mine.has(i.chatRef)))
+  if (others.length) {
+    parts.push(`\n_Already approved and still set to go: ${others.map(w => `to ${list(namesOf(w))} ${sayWhen(w.sendAt!, now)}`).join('; ')}. Tell me if this one replaces it._`)
+  }
+  parts.push(`\n${ask}`)
+  return parts.join('\n')
+}
+
+/** One line for "which one?" and for the session's notes: who and the first words. */
+export function summaryOf(d: Draft): string {
+  const t = d.items.find(i => i.kind === 'text') as TextItem | undefined
+  const names = list(namesOf(d))
+  if (t) return `To ${names}: "${plain(t.messages[0] ?? '', 60)}"${d.options?.length ? ` (the first of ${d.options.length} options)` : ''}`
+  const f = d.items.find(i => i.kind === 'file') as FileItem | undefined
+  if (f) return `To ${names}: ${fileLine(f.file)}`
+  const w = d.items.find(i => i.kind === 'forward') as ForwardItem | undefined
+  if (w) return `Forward to ${names}: ${w.file ? fileLine(w.file) : `"${plain(w.text ?? '', 60)}"`}`
+  if (d.items.every(i => i.kind === 'read')) return `Mark read: ${names}`
+  return `Reactions for ${names}`
+}
+
+export function renderWhich(verb: 'send' | 'drop', drafts: Draft[]): string {
+  const nums = drafts.length === 2 ? '*1*, *2* or *both*' : `${drafts.map((_, i) => `*${i + 1}*`).join(', ')} or *all*`
+  return [
+    `${SEND_MARK} ${verb === 'send' ? 'Which one do I send?' : 'Which one do I drop?'}`,
+    ...drafts.map((d, i) => `*${i + 1}* ${summaryOf(d)}`),
+    `Say ${nums}.`,
+  ].join('\n')
+}
+
+// ---------------------------------------------------------------------------------------------
+// Message from your Claude: a check put up from a Claude Code chat on this Mac, answered there.
+//
+// The first user's words, 28 Nov 2026, after a 10 AM WhatsApp send waited all morning for a yes on his phone:
+// "If I approve it here, you can send it directly. No." The words are shown by Claude Code itself under the
+// reply (a Stop hook prints what the bridge renders; the model does not write them), and his next prompt in that
+// chat is read by a UserPromptSubmit hook, which only fires for what he types. The model never holds a send
+// button here either: the bridge checks the yes against the same closed word list, and sends only once Claude
+// Code's own transcript shows he sent that prompt.
+//
+// And after using it: "I already sent the message on my own. So you can stop asking." Anything he types that is
+// not a yes lets the check go: he is told once, in one line, that it is unsent, and the same words are never put
+// up again unless he asks (the bridge refuses them).
+
+/** Session ids are Claude Code's UUIDs. */
+export const TERMINAL_SESSION = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+export const terminalOrigin = (session: string) => `terminal:${session}`
+/** Words he passed over in a Claude Code chat are not put up there again unasked for this long. */
+export const PASSED_MS = 12 * 3600_000
+
+/** The same words as the WhatsApp check, in plain terminal text (no WhatsApp bold or italics). */
+export function renderTerminal(d: Draft, now = Date.now(), alsoGoing: Draft[] = []): string {
+  const lines = renderPreview(d, now, alsoGoing).split('\n')
+  const out = lines.map(l => (l.startsWith('> ') ? l : l.replace(/\*([^*\n]+)\*/g, '$1').replace(/^_(.+)_$/, '$1')))
+  const ask = out.length - 1
+  out[ask] = out[ask]!.replace(/^Say /, 'Type ') + ' Type no to drop it.'
+  return out.join('\n')
+}
+
+export type TerminalOutcome =
+  /** a yes to the words: the bridge sends `items` (null = as they are) once the transcript shows he typed it */
+  | { kind: 'yes'; items: DraftItem[] | null }
+  | { kind: 'dropped'; drafts: Draft[] }
+  | { kind: 'told'; text: string }
+  /** not a yes: let go. `text` is his one line ("Not sent to Lena"), `note` tells the model not to put it up again */
+  | { kind: 'passed'; text: string; note: string }
+  /** not an answer to it at all; `note` tells the model what happened */
+  | { kind: 'none'; note?: string }
+
+/** A yes that comes sooner than this after the words appeared was typed (queued) before he could read them. */
+export const TERMINAL_READ_MS = 1500
+
+/**
+ * His next prompt in the Claude Code chat where the check was just shown. Only that one prompt can answer it:
+ * once he has typed anything, the check is let go in that chat (a later yes may be about anything), and he is
+ * told so in one line. `d` is the newest check put up from that chat, whatever its state. Nothing is sent from
+ * here: a yes comes back as `yes`, and the bridge first checks Claude Code's own transcript that he typed it (a
+ * model running the hook by hand can't make that entry).
+ */
+export function readTerminalAnswer(store: Store, d: Draft, session: string, prompt: string, now: number): TerminalOutcome {
+  const shown = store.terminalShown(d.code, session)
+  if (!shown || shown.state !== 'shown' || now < shown.at) return { kind: 'none' } // not on his screen, or already answered
+  const to = list(namesOf(d))
+  const text = String(prompt ?? '').trim()
+  const v = classify(text, d.items.map(i => i.name))
+  if (d.status === 'pending' && now - shown.at < TERMINAL_READ_MS) {
+    // typed while the reply was still running: it can't be about words he had not seen (shown again at the next reply end)
+    return { kind: 'none', note: `His message ${SAID(text)} came in before he could have read the words for ${to} (ref ${d.code}), so it was NOT taken as his answer and nothing was sent. The words show again under your reply; say nothing about sending.` }
+  }
+  store.passTerminal(d.code, session)
+  if (d.status !== 'pending') {
+    if (v.kind === 'other') return { kind: 'none' }
+    const why: Record<string, string> = {
+      superseded: 'That one was replaced by a newer version; nothing was sent from it.',
+      sent: `That one was already sent to ${to}.`,
+      partial: "That one already went out (part of it failed). I won't send it again.",
+      sending: 'That one is going out right now.',
+      scheduled: `Already approved: it goes to ${to} ${sayWhen(d.sendAt ?? now, now)}, by itself.`,
+      cancelled: 'That one was dropped. Ask me to put it up again if you want it.',
+      expired: `That one to ${to} was let go without a yes. Ask me to put it up again if you still want it.`,
+    }
+    return { kind: 'told', text: why[d.status] ?? "That one can't be used any more." }
+  }
+  // Passed over: it can never be answered in this chat again, so it stops waiting (and stops counting as waiting).
+  // He hears it once, in one line; the model is told not to put it up again unasked ("So you can stop asking").
+  const passed = (why: string): TerminalOutcome => {
+    store.transition(d.code, 'pending', 'expired')
+    return {
+      kind: 'passed',
+      text: `${SEND_MARK} Not sent to ${to}. Ask me again if you still want it.`,
+      note: `He typed ${SAID(text)}: ${why} The message ${summaryOf(d)} (ref ${d.code}) was NOT sent and has been let go. He was told so in one line under his message. Do NOT put it up again unless he asks for it in so many words, don't mention it again, and don't ask whether to send it: just answer what he typed.`,
+    }
+  }
+  if (v.kind === 'deny') return drop(store, [d]) as TerminalOutcome // the words were the last thing on his screen
+  if (v.kind !== 'approve') return passed('that is not a yes to the message.')
+  // "ok" or a thumbs-up can be about the reply above the words; the line under them says "Type yes".
+  if (v.strength === 'ack') return passed('that reads as an acknowledgement of your reply, not a yes to send.')
+  if (v.when && d.sendAt) return passed(`he said when, and the message is set for ${sayWhen(d.sendAt, now)}. If he asks for it at his time, put the same words up again with that time.`)
+  if (d.sendAt && now - d.sendAt > LATE_MS) {
+    store.transition(d.code, 'pending', 'expired')
+    return { kind: 'told', text: `That one to ${to} was set for ${sayWhen(d.sendAt, now)}, which has passed, so I did not send it. Ask me to put it up again if you still want it.` }
+  }
+  const nOpts = d.options?.length ?? 0
+  if (nOpts) {
+    if (v.pick === 'all') return passed(`"all" of ${nOpts} wordings of one message: he has to pick one number.`)
+    const k = typeof v.pick === 'number' ? v.pick : 1
+    if (k > nOpts) return passed(`there are only ${nOpts} wordings to pick from.`)
+    return { kind: 'yes', items: d.options![k - 1]! }
+  }
+  // "go with 2" with one wording up may answer a numbered list in the reply above (WhatsApp's rule too)
+  if (v.pick != null && v.pick !== 1) return passed('it picks a number, and the message has no numbered wordings, so it may answer something else.')
+  return { kind: 'yes', items: null }
+}
+
+/** His yes, checked against the transcript: move it out of waiting, once. Null = it changed state meanwhile. */
+export function approveTerminal(store: Store, d: Draft, items: DraftItem[] | null, byId: string, now: number): { draft: Draft; later: boolean } | null {
+  return approve(store, d, items, byId, now)
+}
+
+/** What a check says, to tell "the very same words" apart (one per item, in order). */
+export function wordsOf(items: DraftItem[]): string {
+  return JSON.stringify(items.map(i => {
+    if (i.kind === 'text') return [i.chatRef, 'text', i.messages, i.quote?.ref ?? null]
+    if (i.kind === 'file') return [i.chatRef, 'file', i.file.from ?? i.file.name, i.file.size, i.caption ?? null]
+    if (i.kind === 'forward') return [i.chatRef, 'forward', i.fromRef]
+    if (i.kind === 'react') return [i.chatRef, 'react', i.messageRef, i.emoji]
+    return [i.chatRef, i.kind]
+  }))
+}
+
+export function createDraft(
+  store: Store, items: DraftItem[], now = Date.now(), rand: () => number = Math.random, sendAt: number | null = null,
+  more: { options?: DraftItem[][] | null; note?: string | null; origin?: string | null } = {},
+): Draft {
+  if (sendAt != null) {
+    if (!Number.isFinite(sendAt)) throw new DraftError('send_at is not a time I can read')
+    if (sendAt < now + MIN_SCHEDULE_AHEAD_MS) throw new DraftError(`send_at (${sayWhen(sendAt, now)}) is not at least 2 minutes from now (it is ${sayWhen(now, now)}); leave it out to send on his yes`)
+    if (sendAt > now + MAX_SCHEDULE_AHEAD_MS) throw new DraftError('send_at is more than a year away')
+  }
+  let code = newCode(rand)
+  for (let i = 0; store.codeExists(code) && i < 50; i++) code = newCode(rand)
+  // A new check for the same person replaces the one still waiting for them (it is the corrected version).
+  // Checks for other people keep waiting: asking about Leni must not silently drop the line for Maya.
+  const mine = new Set(items.map(i => i.chatRef))
+  const origin = more.origin ?? null
+  const here = (p: Draft) => (p.origin ?? null) === origin
+  // Waiting checks are counted per place: his WhatsApp, or each Claude Code chat (dead ones there never block his phone).
+  const waiting = store.pendingDrafts().filter(here)
+  // Replaced: the one waiting for the same person in the same place (the corrected version); the very same words
+  // waiting in the other place (one yes must not leave a second copy armed); and, in a Claude Code chat, its earlier
+  // check (one at a time there: the conversation moved on). A WhatsApp check is never replaced by different
+  // words put up in a Claude Code chat, or the other way round.
+  const replaced = store.pendingDrafts().filter(p =>
+    (here(p) && p.items.some(i => mine.has(i.chatRef))) || wordsOf(p.items) === wordsOf(items) || (!!origin && p.origin === origin))
+  const left = waiting.filter(p => !replaced.some(r => r.code === p.code))
+  if (left.length >= MAX_WAITING) {
+    throw new DraftError(`${left.length} messages are already waiting for his yes (${left.map(summaryOf).join('; ')}). Let him answer those first, or drop one with send_check_drop.`)
+  }
+  for (const p of replaced) store.transition(p.code, 'pending', 'superseded')
+  const note = more.note ? plain(String(more.note), 240) : null
+  const d: Draft = { code, status: 'pending', createdAt: now, previewAt: null, previewMsgId: null, approvedByMsgId: null, items, sendAt, options: more.options ?? null, note, origin }
+  store.insertDraft(d)
+  return d
+}
+
+// ---------------------------------------------------------------------------------------------
+// His answer
+
+export type OwnerMessage = {
+  id: string
+  ts: number // secs, his phone's clock
+  text: string
+  forwarded: boolean
+  quotedId?: string
+  quotedText?: string
+}
+
+/** What the bridge knows about the conversation when his message arrives. */
+export type Ctx = {
+  now: number
+  /** tag of the last thing the SESSION said to him: "preview:CODE" when that was a send check */
+  lastSessionTag?: string | null
+  /** tag of the last thing ANYONE put in his chat (the session, the quick talker, a reminder, a bridge notice) */
+  lastAnyTag?: string | null
+  /** ms; when the session last asked him a question he has not answered yet (0 = no open question) */
+  askedAt?: number
+  /** that open question's own message talks about sending ("Send it?", "today or tomorrow, which do I send?") */
+  askedSend?: boolean
+  /** ms; when his message before this one arrived (0 = none). What the session said since then is "this turn". */
+  prevAt?: number
+  /** the bridge's own open "which one?" */
+  which?: Which | null
+}
+
+/** A check put up from one of his Claude chats that can't take his yes itself: it waits in his WhatsApp (0.4.2). */
+export const phoneOrigin = (chat: string) => `phone:${chat || '-'}`
+export const isPhone = (d: Draft) => (d.origin ?? '').startsWith('phone:')
+/** A check that waits in one of his Claude Code chats, never in his WhatsApp (0.4.0). */
+export const isTerminal = (d: Draft) => (d.origin ?? '').startsWith('terminal:')
+export type Which = { verb: 'send' | 'drop'; codes: string[]; at: number; msgIds?: string[] }
+
+/** A yes from his phone that the bridge did not use by itself. The session's next step may still tie it to words he saw. */
+export type Unclaimed = {
+  id: string; at: number; ts: number; text: string; strength: Strength; pick?: Pick; when?: When; bare?: boolean
+  /** ms; when his message before this one arrived: what the session said in between is what he was answering */
+  prevAt?: number
+  /** he swiped (quoted) a message that is not a send check: this is its text */
+  quotedText?: string
+  /**
+   * It may well have been about something else: the session had a question open, other things had been
+   * said since the check was shown, it was only an acknowledgement, or a bare number. Good enough for the
+   * session to say "he meant the message that is waiting" (words and person he was shown by the bridge);
+   * never enough to send words put up afterwards.
+   */
+  weak?: boolean
+  /** not a plain yes by the closed word list ("go for it bro, ship"): the session has to read it */
+  near?: boolean
+  /** he said when, or changed when ("send it now" on one set for tomorrow, "send it tomorrow at 9") */
+  retime?: boolean
+}
+
+export type Outcome =
+  /** not for the bridge: the session reads it. `note` = what the session must be told with it. */
+  | { kind: 'none'; yesLike?: boolean; unclaimed?: Unclaimed; note?: string }
+  /** approved: `approved` go out now, `scheduled` wait for their time */
+  | { kind: 'go'; approved: Draft[]; scheduled: Draft[] }
+  | { kind: 'dropped'; drafts: Draft[] }
+  /** more than one is waiting and he did not say which */
+  | { kind: 'which'; verb: 'send' | 'drop'; drafts: Draft[] }
+  /** one line from the bridge, nothing else happens */
+  | { kind: 'told'; text: string }
+
+/**
+ * With other things said since a check was shown, the bridge trusts a plain yes on its own only this long
+ * after the check went up. Later than that the session, which knows what was said, settles what the yes
+ * was about (and it still goes on that one yes).
+ */
+export const FRESH_MS = 15 * 60_000
+
+const NAME_NOISE = new Set(['mobile', 'office', 'work', 'home', 'new', 'old', 'personal', 'number', 'whatsapp', 'the', 'and', 'group'])
+const nameWords = (d: Draft) => [...new Set(d.items.flatMap(i => normalize(i.name).split(' ')))].filter(w => w.length >= 3 && !NAME_NOISE.has(w))
+const saysName = (text: string, d: Draft) => { const w = new Set(normalize(text).split(' ')); return nameWords(d).some(n => w.has(n) || w.has(n + 's')) }
+/** "Maya", "the one to Maya": nothing but the person's name, as an answer to "which one?" */
+const justNames = (text: string, d: Draft) => {
+  const ok = new Set([...nameWords(d), ...nameWords(d).map(n => n + 's'), 'to', 'the', 'one', 'for', 'message', 'line'])
+  return normalize(text).split(' ').every(w => ok.has(w))
+}
+
+function sameLocalDay(a: number, b: number): boolean {
+  const x = new Date(a), y = new Date(b)
+  return x.getFullYear() === y.getFullYear() && x.getMonth() === y.getMonth() && x.getDate() === y.getDate()
+}
+
+/** Send checks nobody answered in WAIT_MS are let go. Returns them (the caller tells him and the session). */
+export function lapse(store: Store, now = Date.now()): Draft[] {
+  const out: Draft[] = []
+  for (const d of store.pendingDrafts()) {
+    if (now - (d.previewAt ?? d.createdAt) <= WAIT_MS) continue
+    if (store.transition(d.code, 'pending', 'expired')) out.push({ ...d, status: 'expired' })
+  }
+  return out
+}
+
+/** Send checks in his chat that still wait for his yes, in the order he saw them. */
+export function waitingChecks(store: Store): Draft[] {
+  return store.pendingDrafts().filter(d => d.previewAt != null).sort((a, b) => (a.firstPreviewAt ?? a.previewAt!) - (b.firstPreviewAt ?? b.previewAt!) || a.createdAt - b.createdAt)
+}
+
+type Approve = Extract<Verdict, { kind: 'approve' }>
+const unclaimedOf = (msg: OwnerMessage, v: Approve, ctx: Ctx, more: { weak?: boolean; near?: boolean; retime?: boolean } = {}): Unclaimed => ({
+  id: msg.id, at: ctx.now, ts: msg.ts, text: msg.text.slice(0, 200), strength: v.strength, prevAt: ctx.prevAt ?? 0,
+  ...(v.pick != null ? { pick: v.pick } : {}), ...(v.when ? { when: v.when } : {}), ...(v.bare ? { bare: true } : {}),
+  ...(more.weak ? { weak: true } : {}), ...(more.near ? { near: true } : {}), ...(more.retime ? { retime: true } : {}),
+  ...(msg.quotedId ? { quotedText: String(msg.quotedText ?? '').slice(0, 2000) } : {}),
+})
+
+/** Move one waiting check to sending / scheduled on his yes. Null = it changed state meanwhile. */
+function approve(store: Store, d: Draft, items: DraftItem[] | null, byMsgId: string, now: number): { draft: Draft; later: boolean } | null {
+  const later = !!d.sendAt && d.sendAt > now
+  // Single use: only one yes can move it out of waiting.
+  if (!store.transition(d.code, 'pending', later ? 'scheduled' : 'sending', byMsgId)) return null
+  if (items) store.chooseOption(d.code, items)
+  return { draft: { ...store.getDraft(d.code)! }, later }
+}
+
+function go(done: ({ draft: Draft; later: boolean } | null)[]): Outcome {
+  const ok = done.filter(Boolean) as { draft: Draft; later: boolean }[]
+  if (!ok.length) return { kind: 'told', text: 'That one was already answered.' }
+  return { kind: 'go', approved: ok.filter(x => !x.later).map(x => x.draft), scheduled: ok.filter(x => x.later).map(x => x.draft) }
+}
+
+const SAID = (t: string) => `"${plain(t, 60)}"`
+const ago = (ms: number) => (ms < 90_000 ? 'a moment ago' : ms < 90 * 60_000 ? `${Math.round(ms / 60_000)} min ago` : `${(ms / 3600_000).toFixed(1)} h ago`)
+
+/**
+ * Called for every message he types (or says) in his own chat, BEFORE the session sees it. Only a clear
+ * yes, a pick or a no about a send check is consumed; anything else goes to the session.
+ *
+ * Which waiting message a yes is about:
+ *  - he swiped (quoted) a send check: that one, any time while it waits;
+ *  - one is waiting and it is the last thing the session said: that one;
+ *  - one is waiting and other things were said since: still that one, by itself, when nothing the session
+ *    said since was a question and the check went up in the last FRESH_MS (the session's notes, the quick
+ *    talker's lines and reminders never undo it). Otherwise the bridge does not guess: the session, which
+ *    knows what was said, is handed the yes with a note and finishes the send on that same yes
+ *    (claimWaiting). An acknowledgement (👍, "perfect") counts only when the check is the very last message;
+ *  - several are waiting: the one he names ("send Maya's"), or the bridge asks "which one?" and one
+ *    word picks.
+ * He is never asked for a second yes to the same words on any of these roads.
+ */
+export function readAnswer(store: Store, msg: OwnerMessage, ctx: Ctx): Outcome {
+  if (msg.forwarded) return { kind: 'none' }
+  const text = String(msg.text ?? '')
+  if (!text.trim()) return { kind: 'none' }
+  const now = ctx.now
+  const waiting = waitingChecks(store)
+
+  // 1) He swiped something.
+  let swiped = false // a message that is neither a send check nor the bridge's own "which one?"
+  if (msg.quotedId) {
+    const q = store.draftForPreviewMsg(msg.quotedId)
+    if (q) return answerOne(store, q, classify(text, q.items.map(i => i.name)), msg, ctx, true, false)
+    swiped = !(ctx.which?.msgIds ?? []).includes(msg.quotedId)
+  }
+
+  // 2) His answer to the bridge's "which one?"
+  if (!swiped && ctx.which && now - ctx.which.at < WHICH_MS) {
+    const listed = ctx.which.codes.map(c => store.getDraft(c)).filter((d): d is Draft => !!d && d.status === 'pending')
+    if (listed.length) {
+      const v = classify(text, listed.flatMap(d => d.items.map(i => i.name)))
+      const named = listed.filter(d => saysName(text, d))
+      let chosen: Draft[] | null = null
+      if (v.kind === 'approve' && v.pick === 'all') chosen = listed
+      else if (v.kind === 'approve' && typeof v.pick === 'number' && v.pick <= ctx.which.codes.length) {
+        const d = store.getDraft(ctx.which.codes[v.pick - 1]!)
+        if (d?.status === 'pending') chosen = [d]
+        else return { kind: 'told', text: 'That one was already answered.' }
+      } else if (named.length === 1 && (v.kind === 'approve' || justNames(text, named[0]!))) chosen = named
+      else if (v.kind === 'deny' && /\b(both|all|them)\b/.test(normalize(text))) chosen = ctx.which.verb === 'drop' ? listed : null
+      if (chosen) {
+        if (ctx.which.verb === 'drop') return drop(store, chosen)
+        return go(chosen.map(d => approve(store, d, null, msg.id, now)))
+      }
+      if (v.kind === 'deny') {
+        const all = listed.length === 2 ? 'both' : 'all'
+        return { kind: 'told', text: ctx.which.verb === 'send' ? `Ok, nothing sent. They are still waiting; say *drop ${all}* to let them go.` : 'Ok, nothing dropped.' }
+      }
+    }
+  }
+
+  // 3) Nothing is waiting for his yes.
+  if (!waiting.length) {
+    const sched = store.scheduledDrafts()
+    const v = classify(text, sched.flatMap(d => d.items.map(i => i.name)))
+    if (v.kind !== 'approve') return { kind: 'none' }
+    // "send it now" while a message he already approved is waiting for its time: that one goes now
+    // (putting the words up again would send them twice, now and at the time).
+    if (v.when === 'now' && v.strength === 'send' && !swiped && sched.length) {
+      const named = sched.filter(d => saysName(text, d))
+      const one = sched.length === 1 ? sched[0]! : named.length === 1 ? named[0]! : null
+      if (one && store.transition(one.code, 'scheduled', 'sending')) return { kind: 'go', approved: [{ ...store.getDraft(one.code)! }], scheduled: [] }
+    }
+    // A 👍 is ordinary chat. So is a plain yes while the session has a question open that is not about
+    // sending: it answers the session, and it is never kept as "a yes to send" (the session could otherwise
+    // turn a yes about something else into a send).
+    if (v.strength === 'ack') return { kind: 'none' }
+    if (v.bare) return { kind: 'none', unclaimed: unclaimedOf(msg, v, ctx) } // can only match a numbered line of the session's
+    if (v.strength !== 'send' && (ctx.askedAt ?? 0) > 0 && !ctx.askedSend) return { kind: 'none' }
+    const also = sched.length ? ` (Already approved and going by themselves at their time: ${sched.map(d => `${summaryOf(d)} ${sayWhen(d.sendAt ?? now, now)}, ref ${d.code}`).join('; ')}. Do NOT put those words up again: they would go twice.)` : ''
+    return {
+      kind: 'none', unclaimed: unclaimedOf(msg, v, ctx),
+      note: `he said ${SAID(text)}. That reads as a yes to send something, but no message is waiting for his yes, so nothing was sent.${also} First decide what his yes was about. If he is approving words you showed him in a plain reply just now: put them up with send_check, word for word as he saw them. The bridge then sends them straight away on the yes he already gave (no second ask). If his yes is about something else, carry on.`,
+    }
+  }
+
+  // 4) One is waiting: his yes is about it.
+  if (waiting.length === 1) return answerOne(store, waiting[0]!, classify(text, waiting[0]!.items.map(i => i.name)), msg, ctx, false, swiped)
+
+  // 5) Several are waiting.
+  const named = waiting.filter(d => saysName(text, d))
+  if (named.length === 1 && !swiped) {
+    const v = classify(text, named[0]!.items.map(i => i.name))
+    if (v.kind !== 'other') return answerOne(store, named[0]!, v, msg, ctx, true, false)
+  }
+  const v = classify(text)
+  const all = waiting.map(d => `${summaryOf(d)} (ref ${d.code})`).join('; ')
+  const again = `If it answers something you said, carry on. If he meant one of the waiting messages, call send_check_again with its ref: it goes out on this yes, no second ask.`
+  if (v.kind === 'other') {
+    const near = nearYes(text)
+    if (!near || near.time) return { kind: 'none' }
+    const fake: Approve = { kind: 'approve', strength: 'yes' }
+    return { kind: 'none', yesLike: true, unclaimed: unclaimedOf(msg, fake, ctx, { weak: true, near: true }), note: `he said ${SAID(text)} while these are waiting for his yes: ${all}. Nothing was sent: it is not a plain yes the bridge knows. ${again}` }
+  }
+  const lastIsOne = waiting.some(d => ctx.lastSessionTag === `preview:${d.code}`)
+  const newest = Math.max(...waiting.map(d => d.previewAt!))
+  if (v.kind === 'deny') {
+    if (swiped || !(v.explicit || lastIsOne)) return { kind: 'none', yesLike: true, note: `he said ${SAID(text)} while these are waiting for his yes: ${all}. Nothing was dropped (it may answer something else you said). If he meant one of them, drop it with send_check_drop.` }
+    if (/\b(both|all|them)\b/.test(normalize(text))) return drop(store, waiting)
+    return { kind: 'which', verb: 'drop', drafts: waiting }
+  }
+  if (v.bare) return { kind: 'none' } // "2" with no "which one?" open: the session reads it
+  const u = unclaimedOf(msg, v, ctx, { weak: true })
+  if (swiped) return { kind: 'none', yesLike: true, unclaimed: u, note: `he said ${SAID(text)} as a swipe-reply to another message of yours, while these are waiting for his yes: ${all}. Nothing was sent. ${again}` }
+  if ((ctx.askedAt ?? 0) > newest) {
+    return { kind: 'none', yesLike: true, unclaimed: u, note: `he said ${SAID(text)} while these are waiting for his yes: ${all}. Nothing was sent: you asked him a question after they were shown, so his yes may answer that. ${again}` }
+  }
+  if (v.strength === 'ack' && !waiting.some(d => (ctx.lastAnyTag ?? ctx.lastSessionTag) === `preview:${d.code}`)) {
+    return { kind: 'none', yesLike: true, unclaimed: u, note: `he sent ${SAID(text)} while these are waiting for his yes: ${all}. Nothing was sent: it reads as an acknowledgement of what was said last. ${again}` }
+  }
+  if (!lastIsOne && now - newest > FRESH_MS) {
+    return { kind: 'none', yesLike: true, unclaimed: u, note: `he said ${SAID(text)} while these are waiting for his yes: ${all}. Nothing was sent: they were shown ${ago(now - newest)} and other things were said since. ${again}` }
+  }
+  if (v.pick === 'all') {
+    const early = waiting.find(d => !msg.ts || msg.ts <= Math.floor((d.firstPreviewAt ?? d.previewAt!) / 1000))
+    if (early) return { kind: 'told', text: crossed(list(namesOf(early))) }
+    return go(waiting.map(d => approve(store, d, null, msg.id, now)))
+  }
+  return { kind: 'which', verb: 'send', drafts: waiting }
+}
+
+const crossed = (to: string) => `Your yes and the message to ${to} crossed on the way. Say *yes* once more to send it.`
+
+function drop(store: Store, drafts: Draft[]): Outcome {
+  const out: Draft[] = []
+  for (const d of drafts) {
+    const from = d.status === 'scheduled' ? 'scheduled' : 'pending'
+    if (store.transition(d.code, from, 'cancelled')) out.push({ ...d, status: 'cancelled' })
+  }
+  return out.length ? { kind: 'dropped', drafts: out } : { kind: 'told', text: 'That one was already answered.' }
+}
+
+/** `direct`: he swiped the check itself or named its person. `swiped`: he swiped some other message. */
+function answerOne(store: Store, d: Draft, v: Verdict, msg: OwnerMessage, ctx: Ctx, direct: boolean, swiped: boolean): Outcome {
+  const now = ctx.now
+  const to = list(namesOf(d))
+  const ref = `ref ${d.code}`
+  const waitingHead = `he said ${SAID(msg.text)} while the message ${summaryOf(d)} is waiting for his yes (${ref}). It was NOT sent`
+  const tail = `First decide what his words were about. If they answer something you said, carry on and leave the waiting message alone. If he meant the waiting message, call send_check_again with ${ref} now: it goes out on this yes, no second ask.`
+  if (v.kind === 'other') {
+    // Not one of the plain yes phrases, but it has a yes in it and asks for no change ("go for it bro, ship",
+    // "send it tomorrow at 9"): the bridge never sends on that by itself, and never loses it either.
+    const near = !direct && d.status === 'pending' && d.previewAt != null ? nearYes(msg.text) : null
+    if (!near) return { kind: 'none' }
+    const fake: Approve = { kind: 'approve', strength: 'yes' }
+    if (near.time) {
+      return { kind: 'none', yesLike: true, unclaimed: unclaimedOf(msg, fake, ctx, { near: true, retime: true }), note: `${waitingHead}: he gave a time, or changed it. If the words stay the same, put the SAME words up again with send_check and send_at set to the time he means (leave send_at out for "now"): they are approved on this yes, no second ask. If he wants the words changed too, put up the corrected check.` }
+    }
+    return { kind: 'none', yesLike: true, unclaimed: unclaimedOf(msg, fake, ctx, { weak: true, near: true }), note: `${waitingHead}: it is not a plain yes the bridge knows. If it is simply his yes to the waiting message, call send_check_again with ${ref} now: it goes out on this yes, no second ask. If he wants something changed, put up the corrected check instead.` }
+  }
+  if (d.status === 'scheduled') {
+    if (v.kind === 'deny') return drop(store, [d])
+    return { kind: 'told', text: `Already approved: it goes to ${to} ${sayWhen(d.sendAt ?? now, now)}, by itself.` }
+  }
+  if (d.status !== 'pending') {
+    const why: Record<string, string> = {
+      superseded: `That one was replaced by a newer version; nothing was sent from it.`,
+      sent: `That one was already sent to ${to}.`,
+      partial: `That one already went out (part of it failed). I won't send it again.`,
+      sending: `That one is going out right now.`,
+      cancelled: `That one was dropped. Ask me to put it up again if you want it.`,
+      expired: `That one to ${to} was let go without a yes. Ask me to put it up again if you still want it.`,
+    }
+    return { kind: 'told', text: why[d.status] ?? `That one can't be used any more.` }
+  }
+  if (d.previewAt == null) return { kind: 'none' }
+  if (d.sendAt && now - d.sendAt > LATE_MS && v.kind === 'approve') {
+    store.transition(d.code, 'pending', 'expired')
+    return { kind: 'told', text: `That one to ${to} was set for ${sayWhen(d.sendAt, now)}, which has passed, so I did not send it. Ask me to put it up again if you still want it.` }
+  }
+  // a phone check is never the session's own words: it counts as last only while it is the last thing in his chat
+  const last = isPhone(d) ? (ctx.lastAnyTag ?? '') === `preview:${d.code}` : ctx.lastSessionTag === `preview:${d.code}`
+  if (v.kind === 'deny') {
+    // A bare "no" drops it only when it clearly answers the check; otherwise it may answer something else.
+    if (direct || (!swiped && (v.explicit || last))) return drop(store, [d])
+    return { kind: 'none', yesLike: true, note: `he said ${SAID(msg.text)} while the message ${summaryOf(d)} is waiting for his yes (${ref}). Nothing was dropped: you had said other things since, so his no may answer those. If he meant the waiting message, drop it with send_check_drop.` }
+  }
+  const nOpts = d.options?.length ?? 0
+  if (!direct) {
+    // "2" when there is nothing numbered to pick from: ordinary chat
+    if (v.bare && !(nOpts && typeof v.pick === 'number')) return { kind: 'none' }
+    const u = unclaimedOf(msg, v, ctx, { weak: true })
+    const held = (why: string): Outcome => ({ kind: 'none', yesLike: true, unclaimed: u, note: `${waitingHead}: ${why} ${tail}` })
+    if (swiped) return held('he swiped another message of yours with it, so it may be about that message.')
+    // A bare number ("2") picks an option only while the options are the last thing the session said: after
+    // other talk it may answer a numbered list of the session's own.
+    if (v.bare && !last) return held('you had said other things since the options were shown, so the number may be about those.')
+    // An acknowledgement counts only when the check is the very last thing in his chat (a 👍 after a reminder is for the reminder).
+    if (v.strength === 'ack' && (ctx.lastAnyTag ?? ctx.lastSessionTag) !== `preview:${d.code}`) return held('other things were said after it was shown, and this reads as an acknowledgement of those.')
+    if (!last) {
+      if ((ctx.askedAt ?? 0) > d.previewAt) return held('you asked him a question after it was shown, so his words may answer that.')
+      if (now - d.previewAt > FRESH_MS) return held(`it was shown ${ago(now - d.previewAt)} and other things were said since.`)
+    }
+    // A check from one of his Claude chats arrives at any moment, also while you wait for his answer: a plain yes is
+    // its yes only when it is the very last thing in his chat and none of your questions is open. Otherwise it is
+    // held (swiping it, or naming the person, still sends it at once).
+    if (isPhone(d)) {
+      // a question of yours he has not answered yet (asked after his previous message): this yes may answer it
+      if ((ctx.askedAt ?? 0) > (ctx.prevAt ?? 0)) return held('you asked him a question he has not answered yet, so his yes may answer that, not the message from his Claude chat.')
+      if ((ctx.lastAnyTag ?? '') !== `preview:${d.code}`) return held('other things were said after it was shown, so his yes may be about those.')
+    }
+  }
+  // He must have been able to see it: his reply's own timestamp (whole seconds) has to be later than the
+  // second it first went out. No timestamp, no approval.
+  if (!msg.ts || msg.ts <= Math.floor((d.firstPreviewAt ?? d.previewAt) / 1000)) return { kind: 'told', text: crossed(to) }
+  let items: DraftItem[] | null = null
+  if (nOpts) {
+    if (v.pick === 'all') return { kind: 'told', text: `Those are ${nOpts} wordings of one message to ${to}. Say which one: a number from 1 to ${nOpts}.` }
+    const k = typeof v.pick === 'number' ? v.pick : 1
+    if (k > nOpts) return { kind: 'told', text: `There ${nOpts === 1 ? 'is' : 'are'} only ${nOpts} to pick from. Say a number from 1 to ${nOpts}.` }
+    items = d.options![k - 1]!
+  } else if (typeof v.pick === 'number' && v.pick !== 1) {
+    return { kind: 'none' } // "go 2" with no second option: the session reads it
+  }
+  // "send it now" on a message set for later, or "send it today" on one set for another day: he is changing
+  // the time, not approving the one shown. The session puts the same words up with the new time; they then
+  // go on this yes (claimNew), so he is still asked only once.
+  if (v.when && d.sendAt && d.sendAt > now && (v.when === 'now' || !sameLocalDay(d.sendAt, now))) {
+    return { kind: 'none', yesLike: true, unclaimed: unclaimedOf(msg, v, ctx, { retime: true }), note: `he answered the message ${summaryOf(d)} (set for ${sayWhen(d.sendAt, now)}, ${ref}) with ${SAID(msg.text)}: that changes WHEN it goes, so nothing was sent. Put the SAME words up again with send_check and the time he means (no send_at = now). Unchanged words go out on this yes, no second ask.` }
+  }
+  return go([approve(store, d, items, msg.id, now)])
+}
+
+// ---------------------------------------------------------------------------------------------
+// A yes the bridge did not use by itself, tied to words he saw by the session's next step.
+
+/** Could this unused yes of his still be used for anything? */
+function usable(u: Unclaimed | null | undefined, now: number): u is Unclaimed {
+  return !!u && !!u.ts && now - u.at <= CLAIM_MS
+}
+
+/**
+ * The session points at a waiting check right after a yes of his that the bridge did not use by itself
+ * (send_check_again). The yes is real (his phone), it came after he was shown these exact words for this
+ * exact person by the bridge, and the session only settles WHICH thing it was about. Null = no such yes:
+ * just show it again.
+ */
+export function claimWaiting(store: Store, d: Draft, u: Unclaimed | null | undefined, now = Date.now()): Outcome | null {
+  if (!usable(u, now)) return null
+  if (u.retime) return null // he changed the time: the same words go up again with that time (claimNew)
+  if (d.status !== 'pending' || d.previewAt == null) return null
+  if (d.sendAt && now - d.sendAt > LATE_MS) return null
+  if (u.ts <= Math.floor((d.firstPreviewAt ?? d.previewAt) / 1000)) return null
+  const nOpts = d.options?.length ?? 0
+  let items: DraftItem[] | null = null
+  if (nOpts) {
+    if (u.pick === 'all') return null
+    const k = typeof u.pick === 'number' ? u.pick : 1
+    if (k > nOpts) return null
+    items = d.options![k - 1]!
+  } else if (u.bare || (typeof u.pick === 'number' && u.pick !== 1)) return null
+  const done = approve(store, d, items, u.id, now)
+  return done ? go([done]) : null
+}
+
+const tidy = (s: string) => s.replace(/[​⁠⁣﻿]/g, '').replace(/\s+/g, ' ').trim()
+const unwrap = (s: string) => s.replace(/^[*_"“”'‘’\s]+|[*_"“”'‘’\s]+$/g, '')
+type Line = { raw: string; bare: string; n: number | null }
+/** One line of what was on his screen: as written, without list marks and emphasis, and its number if it was a numbered line. */
+function lineOf(l: string): Line {
+  const raw = tidy(l.replace(/^\s*(?:>\s?|›\s?)+/, ''))
+  const m = /^\*?(\d{1,2})\*?[.)]\s+(.*)$/.exec(raw)
+  return { raw, bare: unwrap((m ? m[2]! : raw).replace(/^[•\-–]\s+/, '')), n: m ? Number(m[1]) : null }
+}
+const linesOf = (text: string): Line[] => text.replace(/\r/g, '').split('\n').map(lineOf).filter(l => l.raw !== '')
+/**
+ * What a bubble of the session's puts forward as a message: its lines, minus a lead-in ("For Maya:") and a
+ * closing question ("Send it?"). A bubble that is a quote inside a longer answer does not reduce to the quote.
+ */
+function proposal(text: string): Line[] {
+  let ls = linesOf(text)
+  if (ls.length > 1 && /[:：]$/.test(ls[0]!.raw)) ls = ls.slice(1)
+  if (ls.length > 1 && /\?["”'’)]*$/.test(ls.at(-1)!.raw)) ls = ls.slice(0, -1)
+  return ls
+}
+const same = (l: Line, w: string) => l.raw === w || l.bare === w
+
+/**
+ * Were exactly these message bubbles put in front of him, as a message, in `turn` (what the session said
+ * between his previous message and his yes)?
+ *  - each message is the whole of one bubble (a line for Maya in its own bubble), or
+ *  - the messages are, in order, all the lines of one bubble (two short lines for Leni in one bubble), or
+ *  - his yes picked a number and the message is that numbered line ("2" for "2. enjoy it lenu").
+ * A line inside a longer answer, a quote of what someone wrote, part of a line: no.
+ */
+export function wasProposed(messages: string[], turn: { text: string }[], pick?: Pick, bare?: boolean): boolean {
+  const want = messages.map(m => m.replace(/\r/g, '').split('\n').map(tidy).filter(Boolean))
+  if (!want.length || want.some(w => !w.length)) return false
+  if (typeof pick === 'number') {
+    if (want.length !== 1 || want[0]!.length !== 1) return false
+    return turn.some(b => linesOf(b.text).some(l => l.n === pick && same(l, want[0]![0]!)))
+  }
+  if (bare || pick === 'all') return false
+  const bubbles = turn.map(b => proposal(b.text))
+  const whole = (lines: string[]) => bubbles.some(b => b.length === lines.length && b.every((l, i) => same(l, lines[i]!)))
+  if (want.every(w => whole(w))) return true
+  return want.every(w => w.length === 1) && whole(want.map(w => w[0]!))
+}
+
+/** Does anything in these texts name this chat? (A word of its saved name, as a whole word.) */
+export function namedIn(chatName: string, context: string[]): boolean {
+  const words = normalize(chatName).split(' ').filter(w => w.length >= 3 && !NAME_NOISE.has(w))
+  if (!words.length) return false
+  const seen = new Set<string>()
+  for (const c of context) for (const w of normalize(c).split(' ')) { seen.add(w); if (w.endsWith('s')) seen.add(w.slice(0, -1)) }
+  return words.some(w => seen.has(w))
+}
+
+export type ClaimNew = { ok: true } | { ok: false; why: string }
+export type ClaimEvidence = {
+  /** what the session said between his previous message and his yes */
+  turn: { text: string }[]
+  /** his own words around it: the message(s) that asked, and the yes itself */
+  ask: string[]
+  /** chats the session read in that same stretch */
+  readThisTurn: Set<string>
+  /** a send check for this very person with exactly these words was waiting when he answered: he saw them as a real check */
+  sameWasWaiting: boolean
+  /** exactly these words already went (or are set to go) to this person in the last day */
+  alreadyGoing: boolean
+}
+
+/**
+ * The session puts up words right after a yes of his that the bridge did not use by itself. If that yes
+ * was plainly an answer to these very words, they are what he approved, and they go without a second ask.
+ * Everything here is checked by the bridge against its own records of his chat:
+ *  - the yes: from his phone, a plain yes from the closed list, his LATEST message, minutes old, used once,
+ *    and not given while the session had a question open about something other than sending;
+ *  - the words: put forward as a message in the session's turn he was answering (wasProposed);
+ *  - the person: one one-to-one chat, named in that turn or in his own ask, or the only chat the session
+ *    read in that turn; never a group, never several people;
+ *  - not something that already went to that person.
+ * The other road here: the very words of a check that was waiting, put up again because he gave a time.
+ * Anything short of that gets the normal check ("To X: ... Say yes to send.").
+ */
+export function claimNew(items: DraftItem[], u: Unclaimed | null | undefined, now: number, e: ClaimEvidence): ClaimNew {
+  if (!usable(u, now)) return { ok: false, why: 'no unused yes from him' }
+  if (items.length !== 1 || items[0]!.kind !== 'text') return { ok: false, why: 'only one message to one person can go on a yes given earlier' }
+  const t = items[0] as TextItem
+  if (t.quote) return { ok: false, why: 'a quote-reply always gets its own check (he must see which message it answers)' }
+  if (t.isGroup) return { ok: false, why: 'a group message always gets its own check' }
+  if (e.alreadyGoing) return { ok: false, why: `exactly these words already went, or are set to go, to ${plain(t.name, 40)}` }
+  if (e.sameWasWaiting) {
+    // he saw these words for this person as a real check; only the time may differ from what was shown
+    if (u.weak || (u.near && !u.retime)) return { ok: false, why: 'for the waiting check itself, point at it with send_check_again' }
+    return { ok: true }
+  }
+  if (u.weak || u.near || u.strength === 'ack') return { ok: false, why: 'his yes may have been about something else that was said' }
+  if (!wasProposed(t.messages, e.turn, u.pick, u.bare)) return { ok: false, why: `these exact words were not put to him as a message just before his yes ("${plain(t.messages[0] ?? '', 50)}")` }
+  // he swiped a message with his yes: the words must be in THAT message
+  if (u.quotedText != null && !wasProposed(t.messages, [{ text: u.quotedText.replace(/^⚛️\s*/u, '') }], u.pick, u.bare)) return { ok: false, why: 'his yes was a swipe-reply to a different message' }
+  const only = e.readThisTurn.size === 1 && e.readThisTurn.has(t.chatRef)
+  if (!only && !namedIn(t.name, [...e.turn.map(b => b.text), ...e.ask])) return { ok: false, why: `nothing said just before his yes names ${plain(t.name, 40)}` }
+  return { ok: true }
+}
+
+/** Approved, waiting for its time: called off (by him or by the session for him). Never touches anything else. */
+export function cancelScheduled(store: Store, code: string): Draft | null {
+  const d = store.getDraft(code)
+  if (!d || d.status !== 'scheduled') return null
+  return store.transition(code, 'scheduled', 'cancelled') ? { ...d, status: 'cancelled' } : null
+}
+
+/** One line per approved message waiting for its time (for the session; refs are for its tools, not for him). */
+export function renderScheduled(drafts: Draft[], now: number): string {
+  return drafts.map(d => {
+    const texts = d.items.filter(i => i.kind === 'text') as TextItem[]
+    const first = texts[0]?.messages[0] ?? ''
+    return `ref ${d.code} ${sayWhen(d.sendAt ?? now, now)} | approved message to ${namesOf(d).join(', ')}${first ? ` | "${plain(first, 120)}"` : ''}`
+  }).join('\n')
+}
+
+export type SendResult = { name: string; isGroup: boolean; kind: 'text' | 'react' | 'read' | 'file' | 'forward'; state: 'ok' | 'failed' | 'unknown'; emoji?: string; warning?: boolean; file?: string; why?: string }
+export type SendReport = { code: string; ok: number; failed: number; results: SendResult[] }
+
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+
+/**
+ * Sends an approved check once. Never retries: a failed or unknown send is reported, not repeated.
+ * `gapMs`: pause between two bubbles to the same person, so each has its own second and they cannot swap
+ * places on the other side (26 Nov 2026: two lines sent in the same second showed in the wrong order).
+ */
+export async function executeDraft(store: Store, d: Draft, sender: Sender, gapMs = 0): Promise<SendReport> {
+  if (store.getDraft(d.code)?.status !== 'sending') throw new DraftError(`Send check ${d.code} is not approved for sending`)
+  let ok = 0
+  let failed = 0
+  const results: SendResult[] = []
+  for (const [idx, item] of d.items.entries()) {
+    const base = { name: item.name, isGroup: item.isGroup }
+    if (item.kind === 'text') {
+      let state: SendResult['state'] = 'ok'
+      for (const [part, text] of item.messages.entries()) {
+        try {
+          if (part > 0 && gapMs > 0) await sleep(gapMs)
+          const id = await sender.sendText(item.jid, text, part === 0 && item.quote ? { key: item.quote.key, text: item.quote.text } : undefined)
+          store.addReceipt(d.code, idx, part, id ? 'sent' : 'unknown', id, null)
+          if (!id) state = 'unknown'
+        } catch (e) {
+          // A timed-out send may still have arrived: "unknown", never "failed", never retried.
+          const unknown = (e as Error)?.name === 'SendTimeout'
+          store.addReceipt(d.code, idx, part, unknown ? 'unknown' : 'failed', null, String((e as Error).message ?? e).slice(0, 200))
+          state = unknown ? 'unknown' : 'failed'
+          // Stop this person's burst so later messages don't arrive without the earlier ones.
+          for (let p = part + 1; p < item.messages.length; p++) store.addReceipt(d.code, idx, p, 'not_attempted', null, null)
+          break
+        }
+      }
+      state === 'ok' ? ok++ : failed++
+      results.push({ ...base, kind: 'text', state })
+    } else if (item.kind === 'file' || item.kind === 'forward') {
+      try {
+        if (idx > 0 && gapMs > 0 && d.items[idx - 1]!.chatRef === item.chatRef) await sleep(gapMs) // after a message to the same person: keep the order
+        let id: string | null
+        if (item.kind === 'file') id = await sender.sendFile!(item.jid, item.file, item.caption)
+        else if (item.file) id = await sender.sendFile!(item.jid, item.file, undefined, true)
+        else id = await sender.forward!(item.jid, item.key, item.text ?? '')
+        store.addReceipt(d.code, idx, 0, id ? 'sent' : 'unknown', id, null)
+        id ? ok++ : failed++
+        results.push({ ...base, kind: item.kind, state: id ? 'ok' : 'unknown', ...(item.kind === 'file' || item.file ? { file: (item.kind === 'file' ? item.file : item.file!).name } : {}) })
+      } catch (e) {
+        const unknown = (e as Error)?.name === 'SendTimeout'
+        const why = String((e as Error).message ?? e).slice(0, 200)
+        store.addReceipt(d.code, idx, 0, unknown ? 'unknown' : 'failed', null, why)
+        failed++
+        results.push({ ...base, kind: item.kind, state: unknown ? 'unknown' : 'failed', ...(e instanceof DraftError ? { why } : {}) })
+      }
+    } else if (item.kind === 'read') {
+      try {
+        const warning = await sender.markRead(item.jid, item.keys, item.lastTs, item.chatRef)
+        store.addReceipt(d.code, idx, 0, 'read', null, warning ? warning.slice(0, 200) : null)
+        ok++
+        results.push({ ...base, kind: 'read', state: 'ok', ...(warning ? { warning: true } : {}) })
+      } catch (e) {
+        const unknown = (e as Error)?.name === 'SendTimeout'
+        store.addReceipt(d.code, idx, 0, unknown ? 'unknown' : 'failed', null, String((e as Error).message ?? e).slice(0, 200))
+        failed++
+        results.push({ ...base, kind: 'read', state: unknown ? 'unknown' : 'failed' })
+      }
+    } else {
+      try {
+        const id = await sender.react(item.key, item.emoji)
+        store.addReceipt(d.code, idx, 0, 'sent', id, null)
+        ok++
+        results.push({ ...base, kind: 'react', state: 'ok', emoji: item.emoji })
+      } catch (e) {
+        const unknown = (e as Error)?.name === 'SendTimeout'
+        store.addReceipt(d.code, idx, 0, unknown ? 'unknown' : 'failed', null, String((e as Error).message ?? e).slice(0, 200))
+        failed++
+        results.push({ ...base, kind: 'react', state: unknown ? 'unknown' : 'failed', emoji: item.emoji })
+      }
+    }
+  }
+  store.transition(d.code, 'sending', failed ? 'partial' : 'sent')
+  return { code: d.code, ok, failed, results }
+}
+
+/**
+ * The one line he gets when it has gone. `setFor`: it was approved earlier for this time.
+ * `words`: it went on a yes he gave before it was put up as a check, so this line is where he sees who and what.
+ */
+export function renderReport(r: SendReport, setFor?: string, words?: string[]): string {
+  if (words?.length && !r.failed) return `${SEND_MARK} Sent to ${list(r.results.map(who))} ✓\n${bubbles(words)}`
+  const what = (x: SendResult) => (x.kind === 'text' ? `sent to ${who(x)}` : x.kind === 'react' ? `${x.emoji ?? 'reaction'} for ${who(x)}`
+    : x.kind === 'file' ? `📎 ${plain(x.file ?? 'file', 60)} sent to ${who(x)}` : x.kind === 'forward' ? `forwarded to ${who(x)}` : `marked read: ${who(x)}`)
+    + (x.why ? ` (${x.why})` : '')
+  const all = (k: SendResult['kind']) => r.results.every(x => x.kind === k)
+  if (!r.failed) {
+    const tail = setFor ? ` (the one you approved for ${setFor})` : ''
+    if (all('text')) return `${SEND_MARK} Sent to ${list(r.results.map(who))} ✓${tail}`
+    if (all('file')) return `${SEND_MARK} Sent to ${list(r.results.map(who))} ✓${tail}\n${r.results.map(x => `📎 ${plain(x.file ?? 'file', 60)}`).join('\n')}`
+    if (all('forward')) return `${SEND_MARK} Forwarded to ${list(r.results.map(who))} ✓${tail}`
+    if (all('read')) {
+      const unsure = r.results.filter(x => x.warning).map(who)
+      return `${SEND_MARK} Marked read ✓: ${list(r.results.map(who))}${unsure.length ? `\n(${list(unsure)} may still show unread on your phone: newer messages came in.)` : ''}`
+    }
+    return `${SEND_MARK} Done ✓${tail}\n${r.results.map(x => `✓ ${what(x)}`).join('\n')}`
+  }
+  const bad = r.results.filter(x => x.state !== 'ok')
+  const good = r.results.filter(x => x.state === 'ok')
+  const lines = [
+    ...bad.map(x => (x.state === 'unknown' ? `? not sure about ${who(x)} (it may have arrived)` : `✗ NOT ${what(x)}`)),
+    ...(good.length <= 8 ? good.map(x => `✓ ${what(x)}`) : [`✓ ${good.length} others went fine`]),
+  ]
+  return `${SEND_MARK} Not everything went. I won't retry on my own.\n${lines.join('\n')}`
+}

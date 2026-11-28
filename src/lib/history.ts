@@ -1,0 +1,672 @@
+// Read-only access to his full WhatsApp history via WhatsApp Desktop's local
+// database. We never open the live file: we copy it (+ its WAL/SHM journal, so
+// the copy is consistent) into our own folder and read the copy.
+//
+// Chats and messages are referred to as "c<id>" / "m<id>" refs so phone numbers
+// and WhatsApp ids never reach Claude's transcript or his chat.
+
+import { PRODUCT, RUN } from './product.ts'
+import { DatabaseSync } from 'node:sqlite'
+import { spawn } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { connect } from 'node:net'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { transcribe as localTranscribe } from './transcribe.ts'
+import { KIT_DIR } from './paths.ts'
+
+export const DEFAULT_CHATSTORAGE = join(
+  homedir(), 'Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite',
+)
+const APPLE_EPOCH = 978307200
+// 0 = person, 1 = group, 4 = community; 2 broadcast lists, 3 status, 5 channels are excluded.
+const CHAT_TYPES = '(0,1,4)'
+
+export type ChatInfo = {
+  ref: string
+  name: string
+  kind: 'person' | 'group' | 'community'
+  lastAt: string | null
+  lastText: string | null
+  unread: number
+  archived: boolean
+}
+export type Msg = {
+  ref: string
+  chat: string
+  at: string
+  from: string // "me" or a display name
+  text: string
+  /** true = WhatsApp on this Mac has the photo/video/voice note/document: get_media can fetch it */
+  file?: boolean
+}
+/** A message's file, copied out of WhatsApp's folder by the history helper into the bridge's own folder. */
+export type MediaResult = { ref: string; kind: string; path: string; title?: string; transcript?: string; transcriptError?: string }
+export type ResolvedChat = { ref: string; name: string; jid: string; isGroup: boolean }
+
+/**
+ * Words that mean his own "Message yourself" chat in any chat argument (read_chat chat "me"). The chat is
+ * found from his own WhatsApp id, which the bridge knows once it is connected, so no fixed chat ref is
+ * ever needed (refs differ on every Mac).
+ */
+export const SELF_ALIASES = new Set(['me', 'self', 'myself', 'message yourself', 'my chat', 'my own chat'])
+
+export class HistoryError extends Error {}
+
+function iso(appleSecs: number | null): string | null {
+  if (appleSecs == null) return null
+  return new Date((appleSecs + APPLE_EPOCH) * 1000).toISOString()
+}
+
+/** A message's text as read_chat shows it: its words, or a label like "[image]" for media without words. */
+function msgText(r: { text?: unknown; type?: unknown; title?: unknown; mediaPath?: unknown }): string {
+  let text = r.text == null ? '' : String(r.text)
+  const t = Number(r.type)
+  if (!text) {
+    // Type 10 rows are system notices (e.g. "messages are end-to-end
+    // encrypted"), not voice notes or media.
+    if (t === 10) text = '[system notice]'
+    else if (t === 8 && r.title) text = `[document: ${r.title}]`
+    else text = TYPE_LABEL[t] ?? (r.mediaPath ? '[media]' : '[no text]')
+  } else if (t === 1 || t === 2 || t === 8) {
+    text = `${TYPE_LABEL[t]} ${text}`
+  }
+  return text
+}
+
+function kindOf(t: number): ChatInfo['kind'] {
+  return t === 1 ? 'group' : t === 4 ? 'community' : 'person'
+}
+
+/** Message types that carry a file, and what to call them. */
+const MEDIA_KIND: Record<number, string> = { 1: 'image', 2: 'video', 3: 'voice note', 8: 'document', 11: 'gif', 15: 'sticker' }
+
+const TYPE_LABEL: Record<number, string> = {
+  1: '[image]', 2: '[video]', 3: '[voice note]', 4: '[contact]', 5: '[location]',
+  8: '[document]', 11: '[gif]', 15: '[sticker]', 14: '[deleted]',
+}
+
+/** What the copy child reported; `timedOut` = it was killed because it did not finish in time. */
+export type CopyResult = {
+  stamp?: string; unchanged?: boolean; missing?: boolean; error?: string; timedOut?: boolean
+  /** helper only: where it wrote the copy, its process id, whether it has Full Disk Access, whether macOS refused the file */
+  tmp?: string; pid?: number; fda?: boolean; denied?: boolean; needsFda?: boolean
+  /** helper "media" answers: where it put the file's copy, or that the file is too big */
+  path?: string; tooBig?: boolean
+  /** helper only (14 Nov 2026): the job ran past the helper's own deadline and was stopped; treated like a timeout */
+  slow?: boolean
+}
+export type Copier = (src: string, tmp: string, prevStamp: string, timeoutMs: number) => Promise<CopyResult>
+
+const COPY_SCRIPT = fileURLToPath(new URL('./history-copy.ts', import.meta.url))
+
+/**
+ * Runs history-copy.ts in a child process and SIGKILLs it on timeout. Every file call into
+ * WhatsApp's folder happens there, never on the bridge's main thread (see history-copy.ts).
+ */
+export const childCopier: Copier = (src, tmp, prevStamp, timeoutMs) => new Promise(resolve => {
+  let out = ''
+  let done = false
+  const child = spawn(process.execPath, [COPY_SCRIPT, src, tmp, prevStamp], { stdio: ['ignore', 'pipe', 'ignore'] })
+  const finish = (r: CopyResult) => {
+    if (done) return
+    done = true
+    clearTimeout(timer)
+    resolve(r)
+  }
+  const timer = setTimeout(() => { child.kill('SIGKILL'); finish({ timedOut: true }) }, timeoutMs)
+  child.stdout!.on('data', d => { if (out.length < 10_000) out += d })
+  child.on('error', e => finish({ error: String(e.message) }))
+  child.on('close', code => {
+    const line = out.trim().split('\n').pop() ?? ''
+    try { finish(JSON.parse(line)) } catch { finish({ error: `copy exited ${code} without a result` }) }
+  })
+})
+
+/**
+ * One request to the history helper (src/native/wa-history-copy.c) over its local socket.
+ * We never half-close the socket: the helper reads a closed asker as "gave up" and skips the work.
+ */
+export function askHelper(socketPath: string, request: string, timeoutMs: number): Promise<CopyResult & { ok?: boolean }> {
+  return new Promise(resolve => {
+    let out = ''
+    let done = false
+    const sock = connect(socketPath)
+    const finish = (r: CopyResult) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      sock.destroy()
+      resolve(r)
+    }
+    const parse = () => {
+      try { finish(JSON.parse(out.trim().split('\n')[0] ?? '')) } catch { finish({ error: 'the history helper gave no usable answer' }) }
+    }
+    const timer = setTimeout(() => finish({ timedOut: true }), timeoutMs)
+    sock.on('connect', () => sock.write(request + '\n'))
+    sock.on('data', d => { if (out.length < 10_000) out += d; if (out.includes('\n')) parse() })
+    sock.on('error', e => finish({
+      error: `the history helper is not answering (${(e as NodeJS.ErrnoException).code ?? e.message}). launchd restarts it by itself; `
+        + 'if this lasts, a macOS pop-up for wa-history-copy may be waiting on the Mac screen for Allow',
+    }))
+    sock.on('close', parse)
+  })
+}
+
+/**
+ * Asks the history helper for the copy instead of opening WhatsApp's folder from a process
+ * the bridge started. macOS's Allow lasts only as long as the asking process lives, and for
+ * anything the bridge spawns that process is the bridge, so every bridge restart brought
+ * the pop-up back (11 Nov 2026). The helper is its own long-lived launchd agent.
+ */
+export const helperCopier = (socketPath: string): Copier => async (_src, tmp, prevStamp, timeoutMs) => {
+  const r = await askHelper(socketPath, `copy ${prevStamp}`, timeoutMs)
+  if (r.stamp && !r.unchanged && r.tmp !== tmp) {
+    return { ...r, stamp: undefined, error: 'the history helper writes its copy to a different folder than this bridge reads' }
+  }
+  return r
+}
+
+export const HISTORY_BLOCKED_HELPER = 'WhatsApp history can\'t be read right now: the Mac is holding access to WhatsApp\'s data. '
+  + 'Most likely the macOS pop-up "wa-history-copy would like to access data from other apps" is waiting on the Mac screen for Allow '
+  + `(it shows once after a Mac restart; giving wa-history-copy Full Disk Access once stops it for good: ${RUN()} history). `
+  + 'Replies to him still work. Tell him in one line, then try again in a few minutes.'
+
+/** The helper has Full Disk Access (so no pop-up can be the cause) and still did not answer in time. */
+export const HISTORY_HELPER_SLOW = 'WhatsApp history can\'t be read right now: the history helper did not answer in time. '
+  + 'No pop-up is involved (it has Full Disk Access). Replies to him still work. Try again in a minute: a stuck copy is stopped by the helper itself; '
+  + `if it repeats for several minutes, run scripts/history-helper.sh status (in ${KIT_DIR}).`
+
+export const HISTORY_BLOCKED = 'WhatsApp history can\'t be read right now: the Mac did not let the bridge open WhatsApp\'s data in time. '
+  + 'Most likely a macOS prompt "node would like to access data from other apps" is waiting on the Mac screen for Allow. '
+  + 'Replies to him still work. Tell him in one line, then try again in a few minutes.'
+
+/** The one step only he can do, said as what he will see and what to drag (never a keyboard shortcut). */
+const FDA_STEP = `run ${RUN()} history in Terminal (it opens System Settings on Full Disk Access and a Finder window with the file wa-history-copy selected); `
+  + 'he drags that file into the Full Disk Access list and leaves its switch on (macOS may ask for his Mac password or fingerprint)'
+
+export const HISTORY_DENIED = 'WhatsApp history can\'t be read: macOS refused wa-history-copy access to WhatsApp\'s data '
+  + `(most likely "Don't Allow" was clicked on its pop-up). Fix, only he can do it on the Mac: ${FDA_STEP}. `
+  + `When he says it is done, run scripts/history-helper.sh restart (in ${KIT_DIR}) and try again. Replies to him still work. Tell him in one line.`
+
+export const HISTORY_NEEDS_FDA = 'WhatsApp history can\'t be read yet: the history helper is in no-pop-up mode and waits for a one-time step only he can do on the Mac: '
+  + `${FDA_STEP}. `
+  + 'After that no pop-up can come and chats become readable by themselves within about two minutes (the helper restarts itself to pick the switch up). '
+  + 'Replies to him still work. Tell him in one line.'
+
+export const HISTORY_NEEDS_HELPER = 'WhatsApp history can\'t be read: the history helper is not installed on this Mac '
+  + '(nothing else may open WhatsApp\'s data: that would put a macOS pop-up on his screen). '
+  + `It is set up with ${RUN()} history (in Terminal). Replies to him still work. Tell him in one line.`
+
+export const MEDIA_NEEDS_HELPER = 'Photos, voice notes and documents can only be fetched through the history helper (wa-history-copy), '
+  + `which is not in use by this bridge yet (${RUN()} history installs it). Nothing else may open WhatsApp's folder (that would put a macOS pop-up on his screen). Tell him in one line.`
+
+export class History {
+  private src: string
+  private dir: string
+  private db: DatabaseSync | null = null
+  private copiedAt = 0
+  private srcStamp = ''
+  private maxAgeMs: number
+  private refreshing: Promise<void> | null = null
+  private copier: Copier
+  private copyTimeoutMs: number
+  private blockedCooldownMs: number
+  private blockedUntil = 0
+  private blockedMsg = HISTORY_BLOCKED
+  private helperSocket: string | null
+  /** true (the kit's bridge): never copy with a child of the bridge, only through the installed helper */
+  private requireHelper: boolean
+  /** The helper process that made the last copy (null = the bridge's own child did, or none yet). */
+  helper: { pid: number; fda: boolean } | null = null
+  private onEvent: (event: string, data: Record<string, unknown>) => void
+  private transcriber: (path: string) => Promise<string | null>
+  private transcribing = new Map<string, Promise<string | null>>()
+  /** his own WhatsApp ids ("<number>@s.whatsapp.net", "<lid>@lid"), from the bridge once it is connected */
+  private selfJids: () => string[] = () => []
+
+  constructor(opts: {
+    source?: string; workDir: string; maxAgeMs?: number
+    copier?: Copier; copyTimeoutMs?: number; blockedCooldownMs?: number
+    /** Socket of the history helper. Used whenever the socket file exists; otherwise the bridge's own child copies. */
+    helperSocket?: string
+    onEvent?: (event: string, data: Record<string, unknown>) => void
+    /** voice notes -> text on this Mac (whisper.cpp); never a paid service */
+    transcribe?: (path: string) => Promise<string | null>
+    /** never fall back to a copy made by the bridge's own child (that would be a macOS pop-up named "node") */
+    requireHelper?: boolean
+  }) {
+    this.requireHelper = !!opts.requireHelper
+    this.src = opts.source ?? DEFAULT_CHATSTORAGE
+    this.dir = opts.workDir
+    this.maxAgeMs = opts.maxAgeMs ?? 30_000
+    this.copier = opts.copier ?? childCopier
+    this.helperSocket = opts.helperSocket ?? null
+    this.copyTimeoutMs = opts.copyTimeoutMs ?? 20_000 // a normal copy of his 240 MB history takes ~0.3 s
+    this.blockedCooldownMs = opts.blockedCooldownMs ?? 2 * 60_000
+    this.onEvent = opts.onEvent ?? (() => {})
+    this.transcriber = opts.transcribe ?? localTranscribe
+  }
+
+  /** Is the helper installed? Then only it may touch WhatsApp's folder ("installed" = its socket or lock file exists). */
+  private viaHelper(): boolean {
+    return !!this.helperSocket && (existsSync(this.helperSocket) || existsSync(this.helperSocket + '.lock'))
+  }
+
+  /**
+   * Take a fresh consistent copy if ours is old and WhatsApp has written since.
+   * Uses SQLite's online backup from a read-only connection (consistent even while
+   * WhatsApp writes), in a child process with a timeout (see history-copy.ts): if
+   * macOS holds the file access, this fails fast with HISTORY_BLOCKED instead of
+   * freezing the bridge, and doesn't try again for a cooldown (no pile of prompts).
+   */
+  async refresh(): Promise<void> {
+    if (this.refreshing) return this.refreshing
+    const now = Date.now()
+    if (this.db && now - this.copiedAt < this.maxAgeMs) return
+    if (now < this.blockedUntil) throw new HistoryError(this.blockedMsg)
+    this.refreshing = (async () => {
+      mkdirSync(this.dir, { recursive: true })
+      const dst = join(this.dir, 'ChatStorage.sqlite')
+      const tmp = dst + '.new'
+      const t0 = Date.now()
+      // Once the helper is installed (its socket exists) only the helper touches WhatsApp's folder:
+      // falling back to our own child would put a second pop-up, named "node", on his screen.
+      // "Installed" = its socket or its lock file exists (the socket is briefly absent while the helper restarts).
+      const viaHelper = this.viaHelper()
+      if (!viaHelper && this.requireHelper) throw new HistoryError(HISTORY_NEEDS_HELPER)
+      const copier = viaHelper ? helperCopier(this.helperSocket!) : this.copier
+      const r = await copier(this.src, tmp, this.db ? this.srcStamp : '', this.copyTimeoutMs)
+      const ms = Date.now() - t0
+      if (viaHelper && r.pid && (r.pid !== this.helper?.pid || !!r.fda !== this.helper?.fda)) {
+        this.helper = { pid: r.pid, fda: !!r.fda }
+        this.onEvent('history_helper', { pid: r.pid, fullDiskAccess: !!r.fda })
+      }
+      if (r.timedOut || r.slow) {
+        this.blockedMsg = !viaHelper ? HISTORY_BLOCKED : this.helper?.fda ? HISTORY_HELPER_SLOW : HISTORY_BLOCKED_HELPER
+        // The long pause is there so a waiting pop-up is not asked again and again. With Full Disk
+        // Access there is no pop-up, and the helper stops a stuck copy by itself (15 s), so only a
+        // short pause: on 14 Nov a 2-minute pause kept history down even after the helper was fine.
+        const cooldownMs = this.blockedMsg === HISTORY_HELPER_SLOW ? Math.min(this.blockedCooldownMs, 15_000) : this.blockedCooldownMs
+        this.blockedUntil = Date.now() + cooldownMs
+        this.onEvent('history_copy_timeout', { ms, cooldownMs, via: viaHelper ? 'helper' : 'child', ...(r.slow ? { stoppedByHelper: r.error } : {}) })
+        throw new HistoryError(this.blockedMsg)
+      }
+      if (r.needsFda) {
+        // The helper answers this at once (nothing to protect); a short pause only, so history comes back soon after he flips the switch.
+        this.blockedUntil = Date.now() + Math.min(this.blockedCooldownMs, 15_000)
+        this.blockedMsg = HISTORY_NEEDS_FDA
+        this.onEvent('history_needs_full_disk_access', {})
+        throw new HistoryError(this.blockedMsg)
+      }
+      if (r.denied) {
+        this.blockedUntil = Date.now() + this.blockedCooldownMs
+        this.blockedMsg = HISTORY_DENIED
+        this.onEvent('history_copy_denied', { ms, error: r.error })
+        throw new HistoryError(this.blockedMsg)
+      }
+      if (r.missing) throw new HistoryError('WhatsApp Desktop history not found on this Mac')
+      if (r.error || !r.stamp) {
+        this.onEvent('history_copy_failed', { ms, error: r.error ?? 'no stamp' })
+        throw new HistoryError(`could not copy WhatsApp history: ${r.error ?? 'no result'}`)
+      }
+      if (ms > 5000) this.onEvent('history_copy_slow', { ms })
+      if (r.unchanged && this.db) {
+        this.copiedAt = Date.now()
+        return
+      }
+      this.db?.close()
+      renameSync(tmp, dst)
+      this.db = new DatabaseSync(dst, { readOnly: true })
+      this.copiedAt = Date.now()
+      this.srcStamp = r.stamp
+    })().finally(() => { this.refreshing = null })
+    return this.refreshing
+  }
+
+  open(): DatabaseSync {
+    if (!this.db) throw new HistoryError('History not loaded yet; try again in a moment')
+    return this.db
+  }
+
+  close(): void {
+    this.db?.close()
+    this.db = null
+  }
+
+  private senderExpr = `
+    CASE WHEN m.ZISFROMME=1 THEN 'me'
+         WHEN s.ZSESSIONTYPE=0 THEN COALESCE(s.ZPARTNERNAME,'them')
+         ELSE COALESCE(NULLIF(gm.ZCONTACTNAME,''), NULLIF(gm.ZFIRSTNAME,''), pn.ZPUSHNAME, NULLIF(m.ZPUSHNAME,''), 'someone') END`
+  private msgJoins = `
+    FROM ZWAMESSAGE m
+    JOIN ZWACHATSESSION s ON s.Z_PK = m.ZCHATSESSION
+    LEFT JOIN ZWAGROUPMEMBER gm ON gm.Z_PK = m.ZGROUPMEMBER
+    LEFT JOIN ZWAPROFILEPUSHNAME pn ON pn.ZJID = gm.ZMEMBERJID
+    LEFT JOIN ZWAMEDIAITEM mi ON mi.Z_PK = m.ZMEDIAITEM`
+
+  private rowToMsg = (r: any): Msg => {
+    const text = msgText(r)
+    const t = Number(r.type)
+    const m: Msg = { ref: `m${r.pk}`, chat: r.chat ?? '', at: iso(Number(r.date))!, from: r.sender, text }
+    if (r.mediaPath && MEDIA_KIND[t]) m.file = true
+    return m
+  }
+
+  /**
+   * "Older than this message" for paging. Message refs (Z_PK) are NOT in date order: WhatsApp
+   * gives messages it syncs later (older history pulled from the phone) higher numbers than newer
+   * ones, so paging by "ref < before" stopped dead part-way back (12 Nov 2026: one chat's export
+   * ended at 26 Jun although messages went back to January). We page by (date, ref) instead.
+   */
+  private olderThan(beforeRef: string | undefined, chatPk?: number): { sql: string; args: number[] } {
+    if (!beforeRef) return { sql: '', args: [] }
+    const pk = Number(beforeRef.trim().replace(/^m/, ''))
+    const r = Number.isInteger(pk)
+      ? this.open().prepare('SELECT ZMESSAGEDATE d, ZCHATSESSION c FROM ZWAMESSAGE WHERE Z_PK=?').get(pk) as any
+      : undefined
+    if (!r) throw new HistoryError(`No message ${beforeRef}`)
+    if (chatPk != null && Number(r.c) !== chatPk) throw new HistoryError(`${beforeRef} is not a message of that chat`)
+    if (r.d == null) return { sql: 'AND m.ZMESSAGEDATE IS NULL AND m.Z_PK < ?', args: [pk] }
+    return { sql: 'AND (m.ZMESSAGEDATE < ? OR (m.ZMESSAGEDATE = ? AND m.Z_PK < ?) OR m.ZMESSAGEDATE IS NULL)', args: [Number(r.d), Number(r.d), pk] }
+  }
+
+  listChats(opts: { query?: string; limit?: number; kind?: 'person' | 'group' | 'any'; activeWithinDays?: number } = {}): ChatInfo[] {
+    const db = this.open()
+    const where: string[] = [`s.ZSESSIONTYPE IN ${CHAT_TYPES}`, 'COALESCE(s.ZREMOVED,0)=0', 's.ZPARTNERNAME IS NOT NULL']
+    const args: any[] = []
+    if (opts.query) { where.push('s.ZPARTNERNAME LIKE ? ESCAPE \'\\\''); args.push(`%${likeEscape(opts.query)}%`) }
+    if (opts.kind === 'person') where.push('s.ZSESSIONTYPE=0')
+    if (opts.kind === 'group') where.push('s.ZSESSIONTYPE IN (1,4)')
+    const nowApple = Date.now() / 1000 - APPLE_EPOCH
+    const outer = opts.activeWithinDays ? 'WHERE d >= ?' : ''
+    // The chat row's own preview columns can't be trusted (15 Nov 2026): WhatsApp for Mac now stores
+    // ZLASTMESSAGETEXT as an encoded blob, and gives pinned chats a sort key thousands of years ahead
+    // in ZLASTMESSAGEDATE. Preview text and time come from the message ZLASTMESSAGE points at (the one
+    // WhatsApp shows in its own list), the same row read_chat shows. A chat without that pointer keeps
+    // its own date only if it is not in the future.
+    const rows = db.prepare(`
+      SELECT * FROM (
+        SELECT s.Z_PK pk, s.ZPARTNERNAME name, s.ZSESSIONTYPE t, s.ZUNREADCOUNT u, s.ZARCHIVED a,
+               COALESCE(m.ZMESSAGEDATE, CASE WHEN s.ZLASTMESSAGEDATE <= ? THEN s.ZLASTMESSAGEDATE END) d,
+               m.ZTEXT text, m.ZMESSAGETYPE type, mi.ZTITLE title, mi.ZMEDIALOCALPATH mediaPath, m.Z_PK mpk
+        FROM ZWACHATSESSION s
+        LEFT JOIN ZWAMESSAGE m ON m.Z_PK = s.ZLASTMESSAGE AND m.ZCHATSESSION = s.Z_PK
+        LEFT JOIN ZWAMEDIAITEM mi ON mi.Z_PK = m.ZMEDIAITEM
+        WHERE ${where.join(' AND ')}
+      ) ${outer} ORDER BY d IS NULL, d DESC LIMIT ?`)
+      .all(nowApple + 86400, ...args, ...(opts.activeWithinDays ? [nowApple - opts.activeWithinDays * 86400] : []), Math.min(opts.limit ?? 30, 200)) as any[]
+    return rows.map(r => ({
+      ref: `c${r.pk}`, name: r.name, kind: kindOf(Number(r.t)), lastAt: iso(r.d == null ? null : Number(r.d)),
+      lastText: r.mpk == null ? null : msgText(r).slice(0, 140), unread: Number(r.u ?? 0), archived: !!r.a,
+    }))
+  }
+
+  /** The bridge tells History who he is, so "me" finds his own chat on any Mac. */
+  setSelf(jids: () => string[]): void { this.selfJids = jids }
+
+  /**
+   * His own "Message yourself" chat, found by his own WhatsApp id (phone or LID form). If WhatsApp on the
+   * Mac stores it under neither, the one person-chat it names "You" is used, and only if there is exactly one.
+   */
+  selfChat(): ResolvedChat {
+    const db = this.open()
+    const jids = this.selfJids().filter(j => /^[\w.-]+@(s\.whatsapp\.net|lid)$/.test(j))
+    const sql = `SELECT Z_PK pk, ZPARTNERNAME name, ZCONTACTJID jid FROM ZWACHATSESSION WHERE ZSESSIONTYPE=0 AND COALESCE(ZREMOVED,0)=0`
+    let rows = jids.length ? db.prepare(`${sql} AND ZCONTACTJID IN (${jids.map(() => '?').join(',')})`).all(...jids) as any[] : []
+    if (!rows.length) rows = (db.prepare(`${sql} AND ZPARTNERNAME = 'You'`).all() as any[]).filter(r => /^[\w.-]+@(s\.whatsapp\.net|lid)$/.test(r.jid ?? ''))
+    if (rows.length !== 1) {
+      throw new HistoryError(jids.length
+        ? 'His own "Message yourself" chat is not in WhatsApp on this Mac yet (it appears there once he has written in it from any device). Use list_chats if you need another chat.'
+        : 'His own chat is not known yet: WhatsApp is not connected. Try again in a minute.')
+    }
+    const r = rows[0]
+    return { ref: `c${r.pk}`, name: r.name ?? 'You', jid: r.jid, isGroup: false }
+  }
+
+  /**
+   * One-to-one chats a name he typed can mean: the saved name (case-insensitive), else (unless exactOnly) every chat
+   * whose name starts with those words ("Sam" -> "Sam Lee", "Sam Patel"). Talk for me starts only on exactly one.
+   */
+  findPeople(query: string, exactOnly = false): ResolvedChat[] {
+    const db = this.open()
+    const q = query.trim()
+    const ok = (r: any) => /^[\w.-]+@(s\.whatsapp\.net|lid)$/.test(r.jid ?? '')
+    const toChat = (r: any): ResolvedChat => ({ ref: `c${r.pk}`, name: r.name, jid: r.jid, isGroup: false })
+    const base = 'SELECT Z_PK pk, ZPARTNERNAME name, ZCONTACTJID jid FROM ZWACHATSESSION WHERE ZSESSIONTYPE=0 AND COALESCE(ZREMOVED,0)=0'
+    const exact = (db.prepare(`${base} AND ZPARTNERNAME = ? COLLATE NOCASE`).all(q) as any[]).filter(ok)
+    if (exact.length || exactOnly) return exact.map(toChat)
+    return (db.prepare(`${base} AND ZPARTNERNAME LIKE ? ESCAPE '\\'`).all(`${likeEscape(q)} %`) as any[]).filter(ok).map(toChat)
+  }
+  /** Group chats with exactly this name (case-insensitive): "talk for me with Book Club" is refused by name. */
+  findGroups(query: string): ResolvedChat[] {
+    const rows = this.open().prepare(`SELECT Z_PK pk, ZPARTNERNAME name, ZCONTACTJID jid FROM ZWACHATSESSION
+      WHERE ZSESSIONTYPE IN (1,4) AND COALESCE(ZREMOVED,0)=0 AND ZPARTNERNAME = ? COLLATE NOCASE`).all(query.trim()) as any[]
+    return rows.map(r => ({ ref: `c${r.pk}`, name: r.name, jid: r.jid ?? '', isGroup: true }))
+  }
+
+  /** Exact (case-insensitive) chat name, a "c123" ref, or "me" (his own chat). Must be unique. */
+  resolveChat(nameOrRef: string): ResolvedChat {
+    if (SELF_ALIASES.has(nameOrRef.trim().toLowerCase())) return this.selfChat()
+    const db = this.open()
+    const ref = /^c\d+$/.exec(nameOrRef.trim())
+    const rows = (ref
+      ? db.prepare(`SELECT Z_PK pk, ZPARTNERNAME name, ZCONTACTJID jid, ZSESSIONTYPE t FROM ZWACHATSESSION
+          WHERE Z_PK=? AND ZSESSIONTYPE IN ${CHAT_TYPES} AND COALESCE(ZREMOVED,0)=0`).all(Number(nameOrRef.trim().slice(1)))
+      : db.prepare(`SELECT Z_PK pk, ZPARTNERNAME name, ZCONTACTJID jid, ZSESSIONTYPE t FROM ZWACHATSESSION
+          WHERE ZPARTNERNAME = ? COLLATE NOCASE AND ZSESSIONTYPE IN ${CHAT_TYPES} AND COALESCE(ZREMOVED,0)=0`).all(nameOrRef.trim())
+    ) as any[]
+    if (!rows.length) throw new HistoryError(`No chat named exactly "${nameOrRef}". Use list_chats to find the exact name or ref.`)
+    if (rows.length > 1) {
+      throw new HistoryError(`"${nameOrRef}" matches ${rows.length} chats (${rows.map(r => 'c' + r.pk).join(', ')}). Use the ref of the right one.`)
+    }
+    const r = rows[0]
+    if (!/^[\w.-]+@(s\.whatsapp\.net|lid|g\.us)$/.test(r.jid ?? '')) throw new HistoryError(`Chat ${nameOrRef} has no usable WhatsApp id`)
+    return { ref: `c${r.pk}`, name: r.name, jid: r.jid, isGroup: r.jid.endsWith('@g.us') }
+  }
+
+  /**
+   * One page of a chat, oldest first. `more` = there are older messages: pass `before` (the oldest
+   * ref of this page) to get the page before it, until `more` is false.
+   */
+  readChat(nameOrRef: string, opts: { limit?: number; beforeRef?: string } = {}): { chat: ResolvedChat; messages: Msg[]; more: boolean; before?: string } {
+    const chat = this.resolveChat(nameOrRef)
+    const db = this.open()
+    const chatPk = Number(chat.ref.slice(1))
+    const older = this.olderThan(opts.beforeRef, chatPk)
+    const limit = Math.max(1, Math.min(opts.limit ?? 40, 300))
+    const rows = db.prepare(`
+      SELECT m.Z_PK pk, s.ZPARTNERNAME chat, m.ZMESSAGEDATE date, m.ZTEXT text, m.ZMESSAGETYPE type,
+             mi.ZMEDIALOCALPATH mediaPath, mi.ZTITLE title, ${this.senderExpr} sender
+      ${this.msgJoins}
+      WHERE m.ZCHATSESSION = ? ${older.sql}
+      ORDER BY m.ZMESSAGEDATE DESC, m.Z_PK DESC LIMIT ?`).all(chatPk, ...older.args, limit + 1) as any[]
+    const more = rows.length > limit
+    const messages = rows.slice(0, limit).reverse().map(this.rowToMsg)
+    return { chat, messages, more, ...(more ? { before: messages[0]!.ref } : {}) }
+  }
+
+  /**
+   * All words must appear (case-insensitive). Newest first, at most 300 per call: to see more,
+   * pass the last (oldest) ref of a page as `beforeRef`.
+   */
+  search(opts: { query: string; chat?: string; sinceDays?: number; limit?: number; kind?: 'person' | 'group' | 'any'; beforeRef?: string }): Msg[] {
+    const db = this.open()
+    const words = opts.query.split(/\s+/).map(w => w.trim()).filter(Boolean)
+    if (!words.length) throw new HistoryError('Empty search')
+    const where = [`s.ZSESSIONTYPE IN ${CHAT_TYPES}`]
+    const args: any[] = []
+    for (const w of words) { where.push("m.ZTEXT LIKE ? ESCAPE '\\'"); args.push(`%${likeEscape(w)}%`) }
+    if (opts.chat) { where.push('m.ZCHATSESSION = ?'); args.push(Number(this.resolveChat(opts.chat).ref.slice(1))) }
+    if (opts.kind === 'person') where.push('s.ZSESSIONTYPE=0')
+    if (opts.kind === 'group') where.push('s.ZSESSIONTYPE IN (1,4)')
+    if (opts.sinceDays) { where.push('m.ZMESSAGEDATE >= ?'); args.push(Date.now() / 1000 - APPLE_EPOCH - opts.sinceDays * 86400) }
+    const older = this.olderThan(opts.beforeRef)
+    args.push(...older.args, Math.max(1, Math.min(opts.limit ?? 50, 300)))
+    const rows = db.prepare(`
+      SELECT m.Z_PK pk, s.ZPARTNERNAME chat, m.ZMESSAGEDATE date, m.ZTEXT text, m.ZMESSAGETYPE type,
+             mi.ZMEDIALOCALPATH mediaPath, mi.ZTITLE title, ${this.senderExpr} sender
+      ${this.msgJoins}
+      WHERE ${where.join(' AND ')} ${older.sql}
+      ORDER BY m.ZMESSAGEDATE DESC, m.Z_PK DESC LIMIT ?`).all(...args) as any[]
+    return rows.map(this.rowToMsg)
+  }
+
+  /**
+   * A message's photo, video, sticker, document or voice note, read-only. WhatsApp's own folder is
+   * opened only by the history helper (never by the bridge: that is a macOS pop-up), which copies
+   * the one file into the bridge's folder. Voice notes come with a transcript made on this Mac.
+   */
+  async media(msgRef: string): Promise<MediaResult> {
+    const pk = Number(msgRef.trim().replace(/^m/, ''))
+    const r = (Number.isInteger(pk) ? this.open().prepare(`
+      SELECT m.ZMESSAGETYPE type, mi.ZMEDIALOCALPATH path, mi.ZTITLE title
+      FROM ZWAMESSAGE m JOIN ZWACHATSESSION s ON s.Z_PK = m.ZCHATSESSION
+      LEFT JOIN ZWAMEDIAITEM mi ON mi.Z_PK = m.ZMEDIAITEM
+      WHERE m.Z_PK = ? AND s.ZSESSIONTYPE IN ${CHAT_TYPES}`).get(pk) : undefined) as any
+    if (!r) throw new HistoryError(`No message ${msgRef}`)
+    const kind = MEDIA_KIND[Number(r.type)]
+    if (!kind) throw new HistoryError(`${msgRef} has no photo, video, voice note or document`)
+    const rel = String(r.path ?? '')
+    if (!rel) {
+      throw new HistoryError(`WhatsApp on this Mac never downloaded the ${kind} of ${msgRef} (it keeps only files that were opened or auto-downloaded). `
+        + 'He can open that chat in WhatsApp on the Mac and tap the file; then try again.')
+    }
+    if (rel.startsWith('/') || rel.split('/').includes('..') || !/^[\w@.+\- /]+$/.test(rel)) throw new HistoryError(`${msgRef} has an unusual file location; not fetched`)
+    if (!this.viaHelper()) throw new HistoryError(MEDIA_NEEDS_HELPER)
+    const a = await askHelper(this.helperSocket!, `media ${rel}`, this.copyTimeoutMs)
+    if (a.timedOut || a.slow) throw new HistoryError(this.helper?.fda ? HISTORY_HELPER_SLOW : HISTORY_BLOCKED_HELPER)
+    if (a.needsFda) throw new HistoryError(HISTORY_NEEDS_FDA)
+    if (a.denied) throw new HistoryError(HISTORY_DENIED)
+    if (a.missing) throw new HistoryError(`The ${kind} of ${msgRef} is no longer on this Mac (WhatsApp removed its file)`)
+    if (a.tooBig) throw new HistoryError(`The ${kind} of ${msgRef} is too big to fetch (over 100 MB)`)
+    if (a.error || !a.path) throw new HistoryError(`could not fetch the ${kind} of ${msgRef}: ${a.error ?? 'no answer'}`)
+    // The copy must sit in our own folder, nothing else.
+    if (dirname(resolve(a.path)) !== resolve(this.dir) || !existsSync(a.path)) throw new HistoryError('the history helper put the file somewhere this bridge does not read')
+    const out: MediaResult = { ref: `m${pk}`, kind, path: a.path }
+    if (r.title) out.title = String(r.title)
+    if (kind === 'voice note') {
+      const cached = a.path + '.txt'
+      if (existsSync(cached)) out.transcript = readFileSync(cached, 'utf8')
+      else {
+        // One run per file: a retry while a long note is still being transcribed waits for the same run.
+        let run = this.transcribing.get(a.path)
+        if (!run) {
+          run = this.transcriber(a.path).catch(() => null).then(t => { if (t) writeFileSync(cached, t); return t })
+            .finally(() => this.transcribing.delete(a.path!))
+          this.transcribing.set(a.path, run)
+        }
+        const t = await run
+        if (t) out.transcript = t
+        else out.transcriptError = 'could not transcribe it on this Mac'
+      }
+    }
+    return out
+  }
+
+  /** Chats where someone else spoke last, recently: candidates for "who's waiting on me". */
+  waitingOnMe(opts: { withinHours?: number; limit?: number; kind?: 'person' | 'group' | 'any' } = {}): (ChatInfo & { lastFrom: string })[] {
+    const db = this.open()
+    const since = Date.now() / 1000 - APPLE_EPOCH - (opts.withinHours ?? 48) * 3600
+    const kindSql = opts.kind === 'group' ? 'AND s.ZSESSIONTYPE IN (1,4)' : opts.kind === 'any' ? '' : 'AND s.ZSESSIONTYPE=0'
+    const rows = db.prepare(`
+      SELECT s.Z_PK pk, s.ZPARTNERNAME name, s.ZSESSIONTYPE t, m.ZMESSAGEDATE d, m.ZTEXT lt, s.ZUNREADCOUNT u, s.ZARCHIVED a,
+             ${this.senderExpr} sender
+      FROM ZWACHATSESSION s
+      JOIN ZWAMESSAGE m ON m.Z_PK = (
+        SELECT Z_PK FROM ZWAMESSAGE WHERE ZCHATSESSION = s.Z_PK AND ZMESSAGETYPE <> 10 ORDER BY ZMESSAGEDATE DESC LIMIT 1)
+      LEFT JOIN ZWAGROUPMEMBER gm ON gm.Z_PK = m.ZGROUPMEMBER
+      LEFT JOIN ZWAPROFILEPUSHNAME pn ON pn.ZJID = gm.ZMEMBERJID
+      WHERE s.ZSESSIONTYPE IN ${CHAT_TYPES} ${kindSql} AND COALESCE(s.ZREMOVED,0)=0 AND COALESCE(s.ZARCHIVED,0)=0
+        AND m.ZISFROMME = 0 AND m.ZMESSAGEDATE >= ?
+      ORDER BY m.ZMESSAGEDATE DESC LIMIT ?`).all(since, Math.min(opts.limit ?? 40, 200)) as any[]
+    return rows.map(r => ({
+      ref: `c${r.pk}`, name: r.name, kind: kindOf(Number(r.t)), lastAt: iso(Number(r.d)),
+      lastText: r.lt ? String(r.lt).slice(0, 200) : null, unread: Number(r.u ?? 0), archived: !!r.a, lastFrom: r.sender,
+    }))
+  }
+
+  /** The newest message of a chat (archiving a chat names it, the way WhatsApp's own apps do). Null = an empty chat. */
+  lastMessage(chatRef: string): { key: { remoteJid: string; id: string; fromMe: boolean; participant?: string }; ts: number } | null {
+    const chat = this.resolveChat(chatRef)
+    const r = this.open().prepare(`
+      SELECT m.ZSTANZAID id, m.ZISFROMME fromMe, m.ZMESSAGEDATE d, gm.ZMEMBERJID participant
+      FROM ZWAMESSAGE m LEFT JOIN ZWAGROUPMEMBER gm ON gm.Z_PK = m.ZGROUPMEMBER
+      WHERE m.ZCHATSESSION = ? AND m.ZSTANZAID IS NOT NULL AND m.ZMESSAGETYPE <> 10
+      ORDER BY m.ZMESSAGEDATE DESC LIMIT 1`).get(Number(chat.ref.slice(1))) as any
+    if (!r?.id) return null
+    const key: { remoteJid: string; id: string; fromMe: boolean; participant?: string } = { remoteJid: chat.jid, id: String(r.id), fromMe: !!r.fromMe }
+    if (chat.isGroup && !r.fromMe && r.participant) key.participant = String(r.participant)
+    return { key, ts: Math.round(Number(r.d) + APPLE_EPOCH) }
+  }
+
+  /** What a reaction needs to point at a message. */
+  messageKey(msgRef: string): { chat: ResolvedChat; key: { remoteJid: string; id: string; fromMe: boolean; participant?: string }; text: string; media?: string } {
+    const db = this.open()
+    const r = db.prepare(`
+      SELECT m.ZSTANZAID id, m.ZISFROMME fromMe, m.ZTEXT text, m.ZMESSAGETYPE type, s.Z_PK chatPk, gm.ZMEMBERJID participant
+      FROM ZWAMESSAGE m JOIN ZWACHATSESSION s ON s.Z_PK = m.ZCHATSESSION
+      LEFT JOIN ZWAGROUPMEMBER gm ON gm.Z_PK = m.ZGROUPMEMBER
+      WHERE m.Z_PK = ?`).get(Number(msgRef.replace(/^m/, ''))) as any
+    if (!r?.id) throw new HistoryError(`No message ${msgRef}`)
+    const chat = this.resolveChat(`c${r.chatPk}`)
+    const key: { remoteJid: string; id: string; fromMe: boolean; participant?: string } = {
+      remoteJid: chat.jid, id: r.id, fromMe: !!r.fromMe,
+    }
+    if (chat.isGroup && !r.fromMe) {
+      if (!r.participant) throw new HistoryError(`Can't tell who sent ${msgRef} in that group`)
+      key.participant = r.participant
+    }
+    const media = MEDIA_KIND[Number(r.type)]
+    return { chat, key, text: r.text ?? '', ...(media ? { media } : {}) }
+  }
+
+  /**
+   * What "mark read" needs: the chat's unread incoming messages, newest first.
+   * ZUNREADCOUNT is the badge count; -1 means he marked the chat unread by hand
+   * (then the newest incoming message is enough to clear it).
+   */
+  unreadKeys(nameOrRef: string, max = 100): { chat: ResolvedChat; unread: number; keys: { remoteJid: string; id: string; fromMe: boolean; participant?: string }[]; lastTs: number } {
+    const chat = this.resolveChat(nameOrRef)
+    const db = this.open()
+    const pk = Number(chat.ref.slice(1))
+    const s = db.prepare('SELECT ZUNREADCOUNT u FROM ZWACHATSESSION WHERE Z_PK=?').get(pk) as any
+    const count = Number(s?.u ?? 0)
+    if (count === 0) throw new HistoryError(`${chat.name} has no unread messages`)
+    const n = count < 0 ? 1 : Math.min(count, max)
+    const rows = db.prepare(`
+      SELECT m.ZSTANZAID id, m.ZMESSAGEDATE date, gm.ZMEMBERJID participant
+      FROM ZWAMESSAGE m LEFT JOIN ZWAGROUPMEMBER gm ON gm.Z_PK = m.ZGROUPMEMBER
+      WHERE m.ZCHATSESSION = ? AND m.ZISFROMME = 0 AND m.ZMESSAGETYPE <> 10 AND m.ZSTANZAID IS NOT NULL
+      ORDER BY m.ZMESSAGEDATE DESC, m.Z_PK DESC LIMIT ?`).all(pk, n) as any[]
+    const keys: { remoteJid: string; id: string; fromMe: boolean; participant?: string }[] = []
+    let lastTs = 0
+    for (const r of rows) {
+      if (chat.isGroup && !r.participant) continue // a group receipt must name the sender
+      const k: { remoteJid: string; id: string; fromMe: boolean; participant?: string } = { remoteJid: chat.jid, id: r.id, fromMe: false }
+      if (chat.isGroup) k.participant = r.participant
+      if (!keys.length) lastTs = Math.round(Number(r.date) + APPLE_EPOCH)
+      keys.push(k)
+    }
+    if (!keys.length) throw new HistoryError(`Can't find the unread messages in ${chat.name}`)
+    return { chat, unread: count < 0 ? 1 : count, keys, lastTs }
+  }
+
+  /** WhatsApp id of the newest incoming message in a chat (mark-read checks nothing new arrived since the draft). */
+  newestIncomingId(chatRef: string): string | null {
+    const r = this.open().prepare(`SELECT ZSTANZAID id FROM ZWAMESSAGE WHERE ZCHATSESSION = ? AND ZISFROMME = 0 AND ZMESSAGETYPE <> 10
+      AND ZSTANZAID IS NOT NULL ORDER BY ZMESSAGEDATE DESC, Z_PK DESC LIMIT 1`).get(Number(chatRef.replace(/^c/, ''))) as any
+    return r?.id ?? null
+  }
+
+  /** Did our message land? Looks for a sent row with this WhatsApp id. */
+  confirmSent(waMsgId: string): boolean {
+    const db = this.open()
+    return !!db.prepare('SELECT 1 FROM ZWAMESSAGE WHERE ZSTANZAID=? AND ZISFROMME=1').get(waMsgId)
+  }
+}
+
+function likeEscape(s: string): string {
+  return s.replace(/[\\%_]/g, c => '\\' + c)
+}

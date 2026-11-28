@@ -1,0 +1,48 @@
+# What's new
+One section per release. After an update, the first lines of its section reach the person once on WhatsApp.
+
+## 0.4.2
+- New: ask Claude in any chat to WhatsApp someone. From the Claude app, the words come here, and your yes sends them.
+- Your Claude Code now knows me (a small skill). Ask any chat "is Alfred working?" or "turn off the morning brief".
+- New Macs can set me up from the Claude app: paste one line into a chat.
+- In Claude Code in Terminal you still say yes right in that chat.
+
+## 0.4.0
+- New: message from your Claude. In any Claude Code chat on this laptop, ask Claude to WhatsApp someone, and say yes right there.
+- It works through two small hooks in your Claude Code (with old chats on). "turn off message from your claude" takes them out.
+- New Macs get me with one npx command now (no GitHub needed), and updates come from npm.
+
+## 0.3.1
+- A new look on the first screen when you set Alfred up on a Mac: the name in pixel letters with a purple shadow, and the ⚛️ atom beside it in a wide Terminal window.
+
+## 0.3.0
+- New: talk for me. Type "turn on talk for me", then "talk for me with Sam for 10 min". I answer Sam in your voice and show you every line.
+- New: build your own feature. Type "turn on build your own feature", then "build me a feature that …". It goes on only after your yes.
+- "my features" lists what was built for you; "turn off" or "remove" one any time.
+
+## 0.2.1
+- People notes now start on time after an update.
+
+## 0.2.0
+- "hey" gets one quick answer now, never two.
+- Reply to a message, forward one, or send someone a file: you see it first and say yes once.
+- Archive, mute or pin a chat just by asking. Only your chat list changes.
+- New: people notes, off until you type "turn on people notes". It tells you the cost; the first read happens that night.
+
+## 0.1.5
+- "settings" now says which parts wait for your old chats, and how to switch them on.
+- "alfred help" is a short, plain list.
+
+## 0.1.3
+- "alfred link" now tells you when WhatsApp is linked.
+
+## 0.1.2
+- "turn on old chats" now says first what it still needs on your laptop.
+- Updates install by themselves again.
+
+## 0.1.1
+- "turn on old chats" now says first what it still needs on your laptop.
+- Pictures of every screen on the GitHub page.
+
+## 0.1.0
+- First release: Claude Code in your WhatsApp, installed with one line.

@@ -1,0 +1,179 @@
+// Deciding whether a message from the owner says yes, says no, picks an option, or is ordinary chat.
+//
+// 26 Nov 2026 (his "you see it once, you say yes once"): any clear, short yes counts, not only "go":
+// "Approved. Send it today", "yes send it", "ok send", "haan bhej do", "looks good, send", 👍.
+// What keeps this safe is a closed vocabulary: EVERY word of the message has to be an approval word,
+// a filler word ("it", "please", "the message"), "now"/"today", a word that picks an option ("2",
+// "the second one", "both"), or a word of the recipient's name. One word outside that ("yes but change
+// the second line", "send it tomorrow", "go k7p2", "no need", "send me the file") and the message is
+// ordinary conversation for the session: nothing is sent.
+//
+// A yes also has a strength, because the same word can be an answer to something else:
+//   send  it names the act ("send it", "approved", "bhej do"): always about the waiting message
+//   yes   an answer word ("yes", "go", "do it", "haan", "2"): about the waiting message unless the
+//         session has asked him another question since
+//   ack   something people also say to a plain statement (👍, "perfect", "looks good"): about the
+//         waiting message only when that message is the last thing the session said
+
+export type When = 'now' | 'today'
+export type Strength = 'send' | 'yes' | 'ack'
+/** which option (1-based) or which waiting message he means; 'all' = "both" / "all of them" */
+export type Pick = number | 'all'
+export type Verdict =
+  | { kind: 'approve'; strength: Strength; when?: When; pick?: Pick; /** nothing but the pick ("2", "the second one") */ bare?: boolean }
+  | { kind: 'deny'; /** it names the act ("don't send it") */ explicit?: boolean }
+  | { kind: 'other' }
+
+/** Always approvals, as a whole message (kept from before so nothing that worked stops working). */
+const APPROVE = new Set([
+  'go', 'go ahead', 'go go', 'yes', 'yes go', 'yes go ahead', 'yes send', 'yes send it',
+  'yes please', 'send', 'send it', 'send them', 'send all', 'send all of them', 'send now',
+  'send na', 'haan', 'haan send', 'ha send', 'han send', 'approved', 'approve', 'ok send',
+  'okay send', 'ok go', 'okay go', 'yep', 'yup', 'yep send', 'yup send', 'do it', 'ship it',
+])
+
+const DENY = new Set([
+  'no', 'nope', 'nah', 'cancel', 'cancel it', 'dont send', 'do not send', 'dont', 'stop',
+  'reject', 'hold', 'hold on', 'wait', 'nahi', 'mat bhejo', 'dont send it', 'scrap it', 'discard',
+  'drop it', 'drop', 'drop this', 'cancel this', 'cancel that', 'no dont send', 'no dont send it',
+  'no cancel', 'no cancel it', 'dont send this', 'leave it', 'no leave it', 'scrap', 'discard it',
+  'drop both', 'drop all', 'drop them', 'cancel both', 'cancel all', 'cancel them',
+])
+/** A no that names the act ("don't send it", "drop both"): about the waiting message even when it is not the last thing said. */
+const DENY_SEND = /\b(send|bhejo)\b|\b(drop|cancel|scrap|discard)\b.*\b(both|all|them)\b/
+/** "na bhej", "mat bhejo", "nahi send": a no in front of the act. ("send na" / "bhej do na" at the END is a yes.) */
+const NEGATED = /^(na|mat|nahi|nahin|not|never) .*\b(bhej\w*|send|karo|kar)\b/
+
+/** The words that name the act of sending or approving. */
+const SEND = new Set(['send', 'approved', 'approve', 'ship', 'bhej', 'bhejo', 'bhejdo', 'bhejde'])
+/** Answer words: a yes to whatever was asked. */
+const YES = new Set([
+  'go', 'yes', 'yeah', 'yea', 'ya', 'yep', 'yup', 'yess', 'haan', 'haa', 'han',
+  'confirmed', 'confirm', 'sure', 'do', 'karo', 'kardo',
+])
+/** Words people also say to a plain statement; a yes only right after the message was shown. */
+const ACK = new Set(['perfect', 'lgtm'])
+/** Words that may sit around a yes without changing it. Deliberately no negations, no "but", no times. */
+const FILLER = new Set([
+  'it', 'its', 'them', 'this', 'that', 'these', 'those', 'the', 'a', 'message', 'messages', 'msg', 'msgs', 'text',
+  'one', 'ones', 'all', 'both', 'please', 'pls', 'plz', 'ahead', 'na', 'bhai', 'bro', 'ji', 'yaar', 'boss', 'sir',
+  'thanks', 'thank', 'you', 'thx', 'ty', 'to', 'her', 'him', 'also', 'and', 'then', 'ok', 'okay', 'okk', 'okie',
+  'k', 'kk', 'alright', 'cool', 'great', 'good', 'fine', 'nice', 'looks', 'look', 'right', 'away',
+  'de', 'kar', 'is', 'sounds', 'absolutely', 'definitely', 'totally', 'fully', 'set',
+  'love', 'awesome', 'super', 'exactly', 'correct', 'done', 'deal', 'as', 'shown', 'above',
+  'with', 'of', 'option', 'number', 'course', 'ofcourse', 'for', 'on', 'off', 'theek', 'thik', 'hai', 'thats',
+  // not here on purpose: "can" ("can you do it" is a request), "lets" / "let" / "us" ("let's go!!" is a cheer)
+])
+/** A word that means he wants something different, or is asking, or is saying no: never a yes, however it is wrapped. */
+const CHANGE = new Set([
+  'but', 'change', 'instead', 'dont', 'not', 'no', 'nahi', 'nahin', 'mat', 'wait', 'hold', 'stop', 'cancel', 'shorter', 'longer',
+  'warmer', 'softer', 'remove', 'add', 'edit', 'rewrite', 'replace', 'make', 'except', 'without', 'typo', 'fix', 'different',
+  'too', 'unless', 'if', 'why', 'what', 'how', 'who', 'which', 'me', 'check', 'draft', 'try', 'again', 'another', 'other',
+])
+/** Words that set or move a time. */
+const TIME = new Set([
+  'tomorrow', 'tonight', 'later', 'morning', 'evening', 'afternoon', 'night', 'noon', 'midnight', 'am', 'pm', 'at', 'kal', 'subah', 'shaam', 'raat',
+  'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun',
+  'minute', 'minutes', 'min', 'mins', 'hour', 'hours', 'hr', 'hrs', 'week', 'day', 'days', 'oclock', 'in', 'by', 'after', 'before', 'next',
+])
+const NOW_WORDS = new Set(['now', 'rn', 'immediately', 'asap'])
+const TODAY_WORDS = new Set(['today', 'aaj'])
+/** "looks good" / "sounds good" with no other yes word still approves (an ack). */
+const PHRASE_YES = [/\b(looks|sounds|seems) (good|great|perfect|fine)\b/, /\bgood to go\b/, /\ball good\b/]
+/** "2", "the second one", "option 2", "2nd": which option, or which of several waiting messages. */
+const PICKS: Record<string, number> = {
+  '1': 1, first: 1, '1st': 1, '2': 2, second: 2, '2nd': 2, two: 2, '3': 3, third: 3, '3rd': 3, three: 3,
+  '4': 4, fourth: 4, '4th': 4, four: 4, '5': 5, fifth: 5, '5th': 5, five: 5, '6': 6, sixth: 6, '6th': 6, six: 6,
+}
+
+const MAX_WORDS = 12
+const THUMBS = /^(?:\u{1F44D}[\u{1F3FB}-\u{1F3FF}]?|✅|\u{1F44C}[\u{1F3FB}-\u{1F3FF}]?|✔️?)+$/u
+
+export function normalize(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[’']/g, '')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/**
+ * `names`: words he may use for the recipients ("send it to Maya"); any other word makes it conversation.
+ * There is deliberately no "go CODE" form: a code can be copied into a fake preview by anyone who can
+ * write to his chat (including the session).
+ */
+export function classify(text: string, names: Iterable<string> = []): Verdict {
+  const raw = String(text ?? '').trim()
+  if (!raw) return { kind: 'other' }
+  if (THUMBS.test(raw.replace(/\s+/g, ''))) return { kind: 'approve', strength: 'ack' }
+  if (raw.includes('?')) return { kind: 'other' } // a question is never a yes ("send it?")
+  const n = normalize(raw)
+  if (!n) return { kind: 'other' }
+  if (DENY.has(n)) return DENY_SEND.test(n) ? { kind: 'deny', explicit: true } : { kind: 'deny' }
+  if (NEGATED.test(n)) return { kind: 'deny', explicit: true }
+  // "good to go" is a comment as often as an order: it counts like "looks good", not like "go"
+  const words = n.replace(/\bgood to go\b/g, 'good').split(' ')
+  if (words.length > MAX_WORDS) return { kind: 'other' }
+  const extra = new Set<string>()
+  for (const name of names) for (const w of normalize(name).split(' ')) if (w.length >= 2) { extra.add(w); extra.add(w + 's') } // "send Maya's"
+  // "send now" / "send it right away" on a message set for later is a change of time: say so, never drop it
+  const saysNow = words.some(w => NOW_WORDS.has(w)) || /\bright away\b/.test(n)
+  let send = false
+  let yes = APPROVE.has(n) && !words.some(w => SEND.has(w))
+  let ack = PHRASE_YES.some(p => p.test(n))
+  let when: When | undefined
+  let pick: Pick | undefined
+  for (const w of words) {
+    if (SEND.has(w)) { send = true; continue }
+    if (YES.has(w)) { if (w !== 'do') yes = true; continue }
+    if (ACK.has(w)) { ack = true; continue }
+    if (NOW_WORDS.has(w)) { when = 'now'; continue }
+    if (TODAY_WORDS.has(w)) { when = when ?? 'today'; continue }
+    if (w in PICKS) {
+      if (pick != null && pick !== PICKS[w]) return { kind: 'other' } // "1 and 2": the session reads it
+      pick = PICKS[w]
+      continue
+    }
+    if (FILLER.has(w) || extra.has(w)) continue
+    return { kind: 'other' } // a word that could change the meaning: the session reads it
+  }
+  // "do it" / "kar do" alone: "do" is a yes only with "it/this/that" or a Hindi helper
+  if (!yes && /\b(do (it|this|that|them)|kar do|kar de|karo|kardo|karde)\b/.test(n)) yes = true
+  // "both" / "all of them": every waiting message (not "all good", "all set")
+  if (pick == null && /\b(both|all)\b/.test(n) && !/\ball (good|set)\b/.test(n)) pick = 'all'
+  // "one" picks the first only when it is the whole point: "one", "option one", "number one"
+  if (pick == null && /^(option |number )?one$/.test(n)) pick = 1
+  // nothing but "both" / "all": only an answer to "which one?"
+  const picked = pick != null && (typeof pick === 'number' || /^(both|all)( of (them|these|those))?$/.test(n))
+  if (!send && !yes && !ack && !picked) return { kind: 'other' }
+  if (saysNow) when = 'now'
+  const v: Verdict = { kind: 'approve', strength: send ? 'send' : yes || picked ? 'yes' : 'ack' }
+  if (when) v.when = when
+  if (pick != null) v.pick = pick
+  if (!send && !yes && !ack) v.bare = true
+  return v
+}
+
+/**
+ * Not a plain yes by the closed list above, but it has a yes in it and nothing that asks for a change:
+ * "go for it bro, ship", "yeah that works send", "send it tomorrow at 9". The bridge never sends on this
+ * by itself. With a message waiting, the session is handed it and may say "that was his yes" (the words
+ * and the person stay exactly the ones he was shown); `time` = he also said when.
+ */
+export function nearYes(text: string): { time: boolean } | null {
+  const raw = String(text ?? '').trim()
+  if (!raw || raw.includes('?')) return null
+  const words = normalize(raw).split(' ').filter(Boolean)
+  if (!words.length || words.length > 14) return null
+  if (words.some(w => CHANGE.has(w))) return null
+  if (!words.some(w => SEND.has(w) || (YES.has(w) && w !== 'do'))) return null
+  return { time: words.some(w => TIME.has(w) || /^\d/.test(w)) }
+}
+
+const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
+export function newCode(rand: () => number = Math.random): string {
+  let c = ''
+  for (let i = 0; i < 4; i++) c += CODE_ALPHABET[Math.floor(rand() * CODE_ALPHABET.length)]
+  return c
+}

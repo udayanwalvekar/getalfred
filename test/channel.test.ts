@@ -1,0 +1,181 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { Relay, callTool, TOOLS, INSTRUCTIONS, takeRelayLock, setDesktopCheck, DESKTOP_CLOSED_NOTE } from '../src/channel.ts'
+import { tmp } from './helpers.ts'
+import { SELF_JID, selfMsg, startBridge, tick } from './helpers.ts'
+
+const ROOT = new URL('..', import.meta.url).pathname
+
+test('relay: burst merged, quote shown, voice transcript, draft results immediate', async () => {
+  const out: any[] = []
+  let typing = 0
+  const relay = new Relay(async n => { out.push(n) }, { delayMs: 30, onTyping: () => typing++, pendingDraft: async () => ({ code: 'K7P2', waiting: [{ code: 'K7P2' }], hint: 'still waiting for his yes, NOT sent: To Nora: "hi" (ref K7P2, shown 2 min ago).' }) })
+  relay.ingest({ seq: 1, kind: 'message', payload: { id: 'a', ts: 1, text: 'help me reply', quoted: { text: 'her message' } } })
+  relay.ingest({ seq: 2, kind: 'message', payload: { id: 'b', ts: 2, text: '', mediaType: 'ptt', transcript: 'nice and short', attachmentPath: '/x/ptt_b.ogg' } })
+  await tick(80)
+  assert.equal(out.length, 1)
+  const n = out[0]
+  assert.equal(n.method, 'notifications/claude/channel')
+  assert.match(n.params.content, /^\[Replying to: "her message"\]\n\nhelp me reply\nnice and short/)
+  assert.match(n.params.content, /\n\n\[bridge: still waiting for his yes, NOT sent: To Nora: "hi" \(ref K7P2, shown 2 min ago\)\.\]$/)
+  assert.equal(n.params.meta.message_id, 'b')
+  assert.equal(n.params.meta.voice_note, 'true')
+  assert.equal(n.params.meta.waiting_send_check, 'K7P2')
+  assert.equal(typing, 2)
+  relay.ingest({ seq: 3, kind: 'draft_result', payload: { code: 'K7P2', ok: 2, failed: 0, summary: 'Draft K7P2 sent ✓ (2)' } })
+  assert.equal(out.length, 2)
+  assert.equal(out[1].params.meta.kind, 'send_result')
+  assert.equal(out[1].params.meta.ref, 'K7P2')
+  relay.ingest({ seq: 4, kind: 'draft_event', payload: { outcome: 'approved' } })
+  await tick(50)
+  assert.equal(out.length, 2, 'his go/no is not relayed as chat')
+})
+
+test('tool list and instructions keep the hard rules visible to Claude', () => {
+  const names = TOOLS.map(t => t.name)
+  assert.ok(!names.some(n => /^send(?!_check)/.test(n)), 'no tool sends to other people: send_check only puts words in front of him')
+  assert.ok(names.includes('send_check') && names.includes('reply') && names.includes('search_messages'))
+  assert.ok(!names.some(n => /draft/.test(n)), 'the old names are gone from what the session sees')
+  assert.match(INSTRUCTIONS, /you can never send\. You can only put the exact words in front of him with send_check/)
+  assert.match(INSTRUCTIONS, /The FIRST time he sees any words meant for someone else, they must be a send_check\. Never put such words in a reply/)
+  assert.match(INSTRUCTIONS, /After a send_check, say nothing more to him until he answers: no note, no question, no offer/)
+  assert.match(INSTRUCTIONS, /First decide what his words were about/)
+  assert.match(INSTRUCTIONS, /Never answer his yes by showing him the same words a second time/)
+  assert.match(INSTRUCTIONS, /do not repeat it to him/)
+  assert.doesNotMatch(INSTRUCTIONS, /draft_messages|show_draft|bare yes|Expires/)
+  assert.match(TOOLS.find(t => t.name === 'reply')!.description, /Never put words meant for another person in a reply/)
+  assert.match(INSTRUCTIONS, /Never put phone numbers/)
+})
+
+test('callTool maps to bridge routes', async () => {
+  const calls: string[] = []
+  const b = {
+    get: async (p: string) => { calls.push(`GET ${p}`); return [] },
+    post: async (p: string, body: any) => { calls.push(`POST ${p} ${JSON.stringify(body)}`); return { ids: ['1'], code: 'ABCD', preview: 'P' } },
+  }
+  await callTool(b, 'reply', { text: 'hi', files: ['/tmp/a.pdf'] })
+  await callTool(b, 'search_messages', { query: 'orm agency', since_days: 30 })
+  await callTool(b, 'search_messages', { query: 'orm', before: 'm40' })
+  await callTool(b, 'read_chat', { chat: 'c1', before: 'm9' })
+  await callTool(b, 'get_media', { message: 'm6' })
+  const d = await callTool(b, 'send_check', { items: [{ to: 'x', messages: ['y'] }] })
+  assert.match(d, /^Shown to him, NOT sent\. It goes on his yes\. Say nothing more to him until he answers\. \(ref ABCD; never show the ref to him\)/)
+  assert.deepEqual(calls, [
+    'POST /self/send {"text":"hi","withFiles":true}',
+    'POST /self/file {"path":"/tmp/a.pdf"}',
+    'GET /history/search?query=orm%20agency&sinceDays=30',
+    'GET /history/search?query=orm&before=m40',
+    'GET /history/read?chat=c1&before=m9',
+    'GET /history/media?message=m6',
+    'POST /drafts {"items":[{"to":"x","messages":["y"]}]}',
+  ])
+})
+
+test('WhatsApp closed on the Mac: every history answer says the history stops there (14 Nov 2026)', async () => {
+  const b = { get: async () => [{ ref: 'm1' }], post: async () => ({}) }
+  try {
+    setDesktopCheck(async () => false)
+    for (const [tool, args] of [['read_chat', { chat: 'c1' }], ['search_messages', { query: 'x' }], ['list_chats', {}], ['waiting_on_me', {}]] as const) {
+      const out = await callTool(b, tool, args)
+      assert.ok(out.startsWith(DESKTOP_CLOSED_NOTE), `${tool} carries the note`)
+      assert.deepEqual(JSON.parse(out.slice(DESKTOP_CLOSED_NOTE.length)), [{ ref: 'm1' }], 'the answer itself is unchanged')
+    }
+    setDesktopCheck(async () => true)
+    assert.equal(await callTool(b, 'read_chat', { chat: 'c1' }), '[{"ref":"m1"}]', 'WhatsApp open: no note')
+  } finally { setDesktopCheck(async () => true) }
+})
+
+test('end to end over MCP stdio: the real channel process, as Claude Code runs it', { timeout: 30_000 }, async () => {
+  const { bridge, sock, dir, port } = await startBridge()
+  writeFileSync(join(dir, 'token'), 'test-token\n')
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [join(ROOT, 'src/channel.ts')],
+    env: { ...process.env, CLAUDE_WA_STATE: dir, CLAUDE_WA_PORT: String(port) } as Record<string, string>,
+    stderr: 'pipe',
+  })
+  const client = new Client({ name: 'test', version: '0' })
+  const notes: any[] = []
+  client.fallbackNotificationHandler = async n => { notes.push(n) }
+  try {
+    await client.connect(transport)
+    const caps = client.getServerCapabilities() as any
+    assert.ok(caps.experimental?.['claude/channel'], 'declares the channel capability')
+    assert.match(client.getInstructions() ?? '', /Message yourself/)
+    const tools = await client.listTools()
+    // the two launch parts of 0.3.0 are off by default: their tools are not offered
+    assert.equal(tools.tools.length, TOOLS.filter(t => !['talk_for_me_reply', 'talk_for_me_status', 'addon_ready', 'my_features'].includes(t.name)).length)
+
+    await tick(300) // let the channel take its starting cursor
+    sock.emit('messages.upsert', { type: 'notify', messages: [selfMsg('IN1', 'has anyone discussed ORM agencies?')] })
+    for (let i = 0; i < 60 && !notes.length; i++) await tick(100)
+    assert.equal(notes.length, 1)
+    assert.equal(notes[0].method, 'notifications/claude/channel')
+    assert.equal(notes[0].params.content, 'has anyone discussed ORM agencies?')
+    assert.equal(notes[0].params.meta.message_id, 'IN1')
+
+    const s = await client.callTool({ name: 'search_messages', arguments: { query: 'ORM' } })
+    assert.match((s.content as any)[0].text, /review agency/)
+    await client.callTool({ name: 'reply', arguments: { text: 'Yes: **Ines** recommended a review agency.', reply_to: 'IN1' } })
+    assert.equal(sock.toSelf().at(-1)!.content.text, '⚛️ Yes: *Ines* recommended a review agency.')
+
+    const d = await client.callTool({ name: 'send_check', arguments: { items: [{ to: 'Lena Ortiz', messages: ['Happy Diwali ✨'] }] } })
+    assert.match((d.content as any)[0].text, /NOT sent/)
+    assert.equal(sock.toOthers().length, 0)
+    sock.emit('messages.upsert', { type: 'notify', messages: [selfMsg('GO', 'go', { ts: Math.floor(Date.now() / 1000) + 2 })] })
+    for (let i = 0; i < 60 && notes.length < 2; i++) await tick(100)
+    assert.equal(sock.toOthers().length, 1)
+    assert.equal(sock.toOthers()[0]!.jid, '15550100002@s.whatsapp.net')
+    assert.equal(notes[1].params.meta.kind, 'send_result')
+    assert.match(notes[1].params.content, /^\[bridge\] 📤 Sent to Lena Ortiz ✓\n\(The bridge has told him exactly this/)
+
+    const bad = await client.callTool({ name: 'read_chat', arguments: { chat: 'Felix' } })
+    assert.ok(bad.isError)
+    assert.match((bad.content as any)[0].text, /matches 2 chats/)
+  } finally {
+    await client.close().catch(() => {})
+    await bridge.stop()
+  }
+  void SELF_JID
+})
+
+test('relay lock: one relaying channel at a time; a dead holder is replaced', () => {
+  const p = join(tmp(), 'relay.lock')
+  assert.ok(takeRelayLock(p, process.pid))
+  assert.ok(takeRelayLock(p, process.pid), 're-entrant for the same process')
+  writeFileSync(p, String(process.pid))
+  assert.equal(takeRelayLock(p, 4242), false, 'live holder keeps it')
+  writeFileSync(p, '999999') // a pid that is not running
+  assert.equal(takeRelayLock(p, 4242), true)
+})
+
+test('scheduled tasks reach the live session, marked as not typed by him', async () => {
+  const out: any[] = []
+  const relay = new Relay(async n => { out.push(n) }, { delayMs: 10 })
+  relay.ingest({ seq: 1, kind: 'scheduled', payload: { label: 'morning roundup', text: 'Write the roundup' } })
+  assert.equal(out[0].params.meta.kind, 'scheduled')
+  assert.match(out[0].params.content, /^\[scheduled: morning roundup\] Write the roundup[\s\S]*Not typed by him/)
+})
+
+test('cursor: only committed once Claude has the message; never skips an earlier pending one', async () => {
+  const commits: number[] = []
+  const sent: any[] = []
+  const relay = new Relay(async n => { sent.push(n) }, { delayMs: 40, onCommit: s => commits.push(s) })
+  relay.startAt(10)
+  relay.ingest({ seq: 11, kind: 'message', payload: { id: 'a', ts: 1, text: 'hi' } })
+  relay.ingest({ seq: 12, kind: 'draft_event', payload: {} })
+  await tick(5)
+  assert.deepEqual(commits, [], 'row 11 is still waiting in the debounce, so 12 cannot be committed')
+  await tick(80)
+  assert.equal(sent.length, 1)
+  assert.deepEqual(commits, [12])
+  const failing = new Relay(async () => { throw new Error('closed') }, { delayMs: 5, onCommit: s => commits.push(s) })
+  failing.startAt(20)
+  failing.ingest({ seq: 21, kind: 'message', payload: { id: 'b', ts: 1, text: 'lost?' } })
+  await tick(40)
+  assert.deepEqual(commits, [12], 'a failed hand-over is not committed')
+})

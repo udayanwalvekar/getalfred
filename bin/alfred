@@ -1,0 +1,96 @@
+#!/bin/zsh
+# This file is the npm launcher.
+# The npm package's command (product.json: "npm" is the package, "name" the command). `npx <package>` runs it, and it
+# is the only thing anyone types (his words, 28 Nov 2026: "cant it work without them typing alfred"):
+#   - not set up on this Mac yet: copy this package (npm already checked its integrity) into ~/.<name>/versions/<v>
+#     and hand over to that version's own setup, a short first run in this terminal. It starts the background
+#     services (at every login too); updates happen by themselves; everything else happens in WhatsApp.
+#   - set up: how it is, and repair / link WhatsApp again / remove (`again`). `npx <package> uninstall` removes it all.
+#     Any other word goes to the version in use (~/.<name>/current). A newer package is set up the same way.
+#   - the `<name>` command setup links is an extra (an `npm install -g` of the package gives one too): nothing needs it.
+# Keys are read from the terminal itself (/dev/tty). With no terminal (an agent runs it) the setup prints plain lines
+# and asks nothing.
+
+emulate -L zsh
+setopt extended_glob
+SELF=${0:A}
+PKG=${SELF:h:h}
+NAME=$(/usr/bin/plutil -extract name raw -o - $PKG/product.json 2>/dev/null) || { print -u2 "the package has no product.json"; exit 1 }
+TITLE=$(/usr/bin/plutil -extract title raw -o - $PKG/product.json 2>/dev/null) || TITLE=$NAME
+NPM=$(/usr/bin/plutil -extract npm raw -o - $PKG/product.json 2>/dev/null) || NPM=$NAME
+RUN="npx $NPM"
+V=$(/usr/bin/plutil -extract version raw -o - $PKG/package.json 2>/dev/null) || { print -u2 "$NAME: the package has no version"; exit 1 }
+UP=${(U)NAME//-/_}
+HOMEVAR=${UP}_HOME
+APP=${(P)HOMEVAR:-$HOME/.$NAME}
+fail() { print -u2 -r -- "$NAME: $*"; exit 1 }
+newer() {  # newer a b -> 0 if version a > b
+  local -a x=(${(s:.:)1}) y=(${(s:.:)2}); local i
+  for i in 1 2 3; do (( ${x[i]:-0} > ${y[i]:-0} )) && return 0; (( ${x[i]:-0} < ${y[i]:-0} )) && return 1; done; return 1
+}
+
+[[ $(uname) == Darwin ]] || fail "it runs on a Mac only."
+cur=${$(readlink $APP/current 2>/dev/null):t}
+ours() { [[ -e $APP/install-state.json ]] || [[ -n $(print -l $APP/versions/*/(.release-sha256|.release-npm)(N)) ]] }
+if [[ -f $APP/current/bin/cli ]]; then
+  # set up: a word goes to the version in use; npx with nothing after it shows how it is and what to do, unless this
+  # package is newer than the one in use (then it is set up, like an update)
+  if [[ -n $1 && $1 != install ]] || ! newer $V $cur; then
+    if [[ -z $1 ]]; then [[ $PKG == */_npx/* ]] && set -- again || exec /bin/zsh $APP/current/bin/cli; fi   # `<name>` alone: status
+    exec /bin/zsh $APP/current/bin/cli "$@"
+  fi
+else
+  case $1 in
+    ''|install|setup|repair) ;;
+    version|--version|-v) print -r -- "$TITLE $V (not set up on this Mac yet: $RUN sets it up)"; exit 0 ;;
+    uninstall)
+      # set up once but its version in use is gone: that version's own uninstall (services, WhatsApp, the hooks)
+      if [[ -e $APP/install-state.json ]]; then
+        newest=($APP/versions/[0-9]*/bin/cli(N.nOn)); newest=${newest[1]:-}
+        [[ -n $newest ]] && exec /bin/zsh $newest uninstall "${@:2}"
+      fi
+      # an unfinished first setup can leave the copied version behind: that goes; never anyone else's folder
+      if [[ -e $APP ]] && ours; then rm -rf -- $APP && print -r -- "Removed what an unfinished setup of $TITLE left in ${APP/#$HOME/~}."
+      else print -r -- "$TITLE is not set up on this Mac: nothing to remove."; fi
+      exit 0 ;;
+    *) print -r -- "$TITLE is not set up on this Mac yet. Run $RUN to set it up (about two minutes)."; exit 1 ;;
+  esac
+fi
+
+# Setup of this package's version. The folder must be ours to use: never touch another program's ~/.<name>.
+if [[ -e $APP ]] && ! ours; then
+  fail "$APP already exists and is not from an earlier install of $NAME; it is left as it is (move it, then run this again)"
+fi
+mkdir -p $APP/versions || fail "could not make $APP"
+# an update running right now (its own lock) works in the same folder: never set up a version under it
+if [[ -f $APP/.update-lock/pid ]] && kill -0 $(<$APP/.update-lock/pid) 2>/dev/null; then
+  print -r -- "$TITLE is updating itself right now. Run $RUN again in a few minutes."; exit 0
+fi
+if [[ -f $APP/versions/$V/.release-npm && $(<$APP/versions/$V/.release-npm) == "$PKG" ]]; then
+  print -r -- "$NAME $V is already here; checking the rest of the setup."
+elif [[ $cur == $V && -f $APP/versions/$V/bin/cli ]]; then
+  print -r -- "$NAME $V is the one in use; checking the rest of the setup."      # never replaces the version that is running
+else
+  print -r -- "Setting up $NAME $V..."
+  stage=$(mktemp -d $APP/versions/.stage-npx-XXXXXX) || fail "could not write $APP/versions"   # never the update's own stage
+  # the package as npm unpacked and checked it, without the packages npx put beside it (setup gets its own)
+  (cd $PKG && /usr/bin/tar -cf - --exclude ./node_modules .) | (cd $stage && /usr/bin/tar -xf -) || fail "could not copy the package"
+  [[ -f $stage/bin/cli && -f $stage/package.json ]] || fail "the package is not complete; nothing installed"
+  # what the program runs with (the package itself names no dependencies, so npx stays small): put it in place for npm ci
+  if [[ -f $stage/runtime/package.json && -f $stage/runtime/package-lock.json ]]; then
+    cp $stage/runtime/package.json $stage/package.json && cp $stage/runtime/package-lock.json $stage/package-lock.json || fail "could not put the runtime files in place"
+  fi
+  rm -rf $APP/versions/$V && mv $stage $APP/versions/$V || fail "could not put $V in place"
+  print -r -- $PKG > $APP/versions/$V/.release-npm
+fi
+code=0
+if { : </dev/tty } 2>/dev/null; then
+  /bin/zsh $APP/versions/$V/bin/cli install </dev/tty || code=$?
+else
+  /bin/zsh $APP/versions/$V/bin/cli install </dev/null || code=$?
+fi
+if (( code >= 128 )) && [[ -e /dev/tty ]]; then
+  stty sane </dev/tty 2>/dev/null
+  print -n '\e[?25h\e[0m' >/dev/tty 2>/dev/null
+fi
+exit $code

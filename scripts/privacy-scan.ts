@@ -1,0 +1,107 @@
+// Nothing of the first user's may be in what goes out: the npm package (test/npm.test.ts) and the public copy of the
+// code (scripts/public-sync.sh). One scan for both.
+//
+//   node scripts/privacy-scan.ts DIR      every text file under DIR; prints each problem; exit 1 on any
+//
+// What it refuses:
+//  - a home folder (/Users/<name>, other than the made-up /Users/someone)
+//  - a word from the private word list (ALFRED_PRIVATE_WORDS names the file, kept outside the repo: his names, his
+//    company, its accounts, teammates' first names), as a word or, from six letters, inside a longer one
+//  - an email address that is not a made-up or a library's one
+//  - on the build Mac (with the word list set): the id of any Claude Code chat on that Mac (the names of the chat
+//    records under its Claude Code folder), so a real session id never ends up in a story again
+// His links that are public on purpose are taken out first: the install link (product.json "setup", his own site, his
+// pick), and his GitHub repos for lfg (the keep-awake tool the setup offers) and getalfred (the public code), as a link
+// or as the bare owner/repo.
+
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join, relative } from 'node:path'
+import { isMain } from '../src/lib/paths.ts'
+
+const BINARY = /\.(png|jpe?g|gif|webp|ico|sqlite3?|tgz|gz|zip|wasm|node)$/i
+const EMAIL_OK = /@(example\.(com|org)|s\.whatsapp\.net|g\.us|lid|anthropic\.com|users\.noreply\.github\.com)$|^[\w.+-]+@\d|@(?:whiskeysockets|modelcontextprotocol|playwright)/
+const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')
+/**
+ * The one line that names him on purpose: the copyright holder, in LICENSE (free to use, not for sale: his decision).
+ * Kept as the line's sha256, so this file names nobody: only that exact line, in that one file, is let through.
+ */
+/** His install link (product.json "setup") and his GitHub account: pinned the same way, so a scanned folder can't widen them. */
+export const SETUP_SHA256 = '2b7e3f44dbaa8e087f962049fca17fe5c3b993a61883611607aa81172021c102'
+export const OWNER_SHA256 = '4660141992d02cc47470cdf546706ef9baf3bb46523d653ffe65c35eeb322e06'
+const sha = (s: string) => createHash('sha256').update(s).digest('hex')
+export const COPYRIGHT_SHA256 = '24b9f3113cbf94fbdf851d1ead6fdf143a76c51877dc4ff26dbb6d9253c14ed7'
+
+/** The private word list (lower case), or an empty set without one. */
+export function privateWords(file = process.env.ALFRED_PRIVATE_WORDS ?? ''): Set<string> {
+  if (!file || !existsSync(file)) return new Set()
+  return new Set(readFileSync(file, 'utf8').split('\n').map(l => l.trim().toLowerCase()).filter(l => l && !l.startsWith('#')))
+}
+
+/** The ids of the Claude Code chats on this Mac (names of the chat records), read only on the build Mac. */
+export function sessionIds(claudeDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')): Set<string> {
+  const out = new Set<string>()
+  const root = join(claudeDir, 'projects')
+  try {
+    for (const p of readdirSync(root)) {
+      try { for (const f of readdirSync(join(root, p))) { const m = f.match(/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i); if (m) out.add(m[1]!.toLowerCase()) } } catch {}
+    }
+  } catch {}
+  return out
+}
+
+function filesUnder(dir: string): string[] {
+  const out: string[] = []
+  const walk = (d: string) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      if (e.name === 'node_modules' || e.name === '.git') continue
+      const p = join(d, e.name)
+      if (e.isDirectory()) walk(p)
+      else if (e.isFile() && !BINARY.test(e.name)) out.push(relative(dir, p))
+    }
+  }
+  walk(dir)
+  return out.sort()
+}
+
+/** Every problem in the text files under `dir` (empty = clean). */
+export function scan(dir: string, o: { words?: Set<string>; sessions?: Set<string>; files?: string[]; pins?: { setup?: string; owner?: string } } = {}): string[] {
+  const pinSetup = o.pins?.setup ?? SETUP_SHA256, pinOwner = o.pins?.owner ?? OWNER_SHA256
+  const words = o.words ?? privateWords()
+  // the chats on this Mac are looked at only where the word list is (the build Mac), never on a person's Mac
+  const sessions = o.sessions ?? (words.size ? sessionIds() : new Set<string>())
+  let setup = ''
+  try { setup = String(JSON.parse(readFileSync(join(dir, 'product.json'), 'utf8')).setup ?? '') } catch {}
+  const problems: string[] = []
+  for (const f of o.files ?? filesUnder(dir)) {
+    const p = join(dir, f)
+    if (!existsSync(p) || statSync(p).size > 20 * 1024 * 1024) continue
+    let text = readFileSync(p, 'utf8')
+    // his install link, exactly (not a longer link that starts with it), is public on purpose: only the pinned one
+    if (setup && sha(setup) === pinSetup) text = text.replace(new RegExp(`${esc(setup)}(?![\\w/?#.%-])`, 'g'), '')
+    // and his name as the copyright holder: that one line of LICENSE, nowhere else
+    if (f === 'LICENSE') text = text.split('\n').filter(l => sha(l) !== COPYRIGHT_SHA256).join('\n')
+    if (/\/Users\/(?!someone\b)[a-z][\w.-]*/.test(text)) problems.push(`${f}: a home folder`)
+    const low = text.toLowerCase()
+    for (const w of new Set(low.split(/[^a-z0-9_]+/))) if (words.has(w)) problems.push(`${f}: a word that is his ("${w.slice(0, 2)}…")`)
+    // his GitHub repos for lfg and getalfred, under his own (pinned) account only: as a link, or as the bare
+    // owner/repo a workflow names (`github.repository == '<owner>/getalfred'`)
+    const rest = low.replace(/(?:github(?:usercontent)?\.com\/)?(?<![a-z0-9-])([a-z0-9-]+)\/(lfg|getalfred)\b/g, (m, owner: string) => (sha(owner) === pinOwner ? '' : m))
+    for (const w of words) if (w.length >= 6 && rest.includes(w)) problems.push(`${f}: "${w.slice(0, 2)}…" inside a longer word`)
+    for (const m of text.matchAll(/[\w.+-]+@[\w-]+\.[\w.-]+/g)) if (!EMAIL_OK.test(m[0])) problems.push(`${f}: an email address ${m[0]}`)
+    if (sessions.size) for (const m of low.matchAll(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g)) if (sessions.has(m[0])) problems.push(`${f}: the id of a real Claude Code chat on this Mac (${m[0].slice(0, 4)}…)`)
+  }
+  return [...new Set(problems)]
+}
+
+if (isMain(import.meta.url)) {
+  const dir = process.argv[2]
+  if (!dir) { console.error('usage: privacy-scan.ts DIR'); process.exit(2) }
+  const words = privateWords()
+  if (!words.size) { console.error('privacy-scan: set ALFRED_PRIVATE_WORDS to the private word list (kept outside the repo)'); process.exit(2) }
+  const found = scan(dir, { words })
+  for (const p of found) console.log(p)
+  console.log(found.length ? `privacy-scan: ${found.length} problem(s); nothing may go out` : 'privacy-scan: clean')
+  process.exit(found.length ? 1 : 0)
+}

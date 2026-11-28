@@ -16,3 +16,5 @@ home/CLAUDE.md
 home/session.conf
 dist/
 *.tar.gz
+# local agent worktrees and settings (never part of the product)
+/.claude/

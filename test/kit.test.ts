@@ -254,7 +254,8 @@ function shipped(dir = KIT): string[] {
   const skip = new Set(['node_modules', '.git', 'bin', 'launchd', 'state'])
   const walk = (d: string) => {
     for (const e of readdirSync(d, { withFileTypes: true })) {
-      if (skip.has(e.name)) continue
+      // the kit's own .claude (agents' worktrees, gitignored) is never shipped; home/.claude (the helpers) is
+      if (skip.has(e.name) || (d === dir && e.name === '.claude')) continue
       const p = join(d, e.name)
       if (e.isDirectory()) walk(p)
       else if (/\.(ts|md|sh|c|json)$/.test(e.name) && e.name !== 'package-lock.json' && e.name !== 'npm-shrinkwrap.json' && !['config.env', 'settings.json', 'mcp-whatsapp.json'].includes(e.name) && statSync(p).size < 2_000_000) out.push(p)
@@ -268,7 +269,8 @@ test('nothing in the kit points at one person\'s Mac or carries a phone number',
   const files = shipped()
   assert.ok(files.length > 30)
   for (const f of files) {
-    const text = readFileSync(f, 'utf8')
+    // a sha256 (64 hex letters, e.g. the privacy scan's pins) can hold a run of digits: not a phone number
+    const text = readFileSync(f, 'utf8').replace(/(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])/g, '<sha256>')
     const rel = relative(KIT, f)
     // a home folder path of a real user (tests use /Users/someone)
     assert.doesNotMatch(text, /\/Users\/(?!someone\b)[a-z][\w.-]*/, `${rel}: a home folder path`)

@@ -1,0 +1,117 @@
+# Publishes a release of Alfred to npm from the public repo, with npm's trusted publishing (OIDC): no npm token, and
+# no click from the owner. It runs only in the public repo (udayanwalvekar/getalfred), on a pushed tag v<version>.
+#
+# The flow (HANDOFF.md, "Releasing"): scripts/release.sh OUTDIR on the build Mac (the release's own tests twice and the
+# private-word scan), then scripts/public-sync.sh CLONE --push (the public commit "Alfred <version>"), then the tag
+# v<version> pushed to the public repo. This workflow then tests, packs and publishes that exact commit.
+#
+# One-time, on npmjs.com: package getalfred > Settings > Trusted Publisher > GitHub Actions: the repository
+# udayanwalvekar/getalfred, workflow release.yml, with "npm publish" allowed (npm's docs: docs.npmjs.com/trusted-publishers).
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+# Nothing by default: only the publish job (which installs no packages) may ask for an npm token or write the release
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  # The tests and the package. No OIDC here: npm ci runs packages' install scripts, which must never be able to ask
+  # for a token that publishes getalfred.
+  test:
+    if: github.repository == 'udayanwalvekar/getalfred'
+    # Alfred is a Mac program: its tests use macOS's own tools (plutil, zsh, tar, the Security framework's paths)
+    runs-on: macos-latest
+    timeout-minutes: 40
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false   # never a cache in a release build
+
+      - name: The tag is this version
+        id: version
+        run: |
+          v=$(node -p 'require("./package.json").version')
+          [ "$GITHUB_REF_NAME" = "v$v" ] || { echo "the tag $GITHUB_REF_NAME is not v$v (package.json)"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      # no install scripts: nothing a dependency ships runs before the package is made (the tests pass without them)
+      - name: Packages
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: The release's own tests
+        run: npm test
+
+      - name: The npm package (exactly as scripts/pack.ts makes it) and the release notes
+        env:
+          V: ${{ steps.version.outputs.version }}
+        run: |
+          node scripts/pack.ts release
+          test -f "release/getalfred-$V.tgz"
+          # the version's own WHATSNEW section (its heading exactly "## <version>"); empty notes stop the release
+          awk -v v="## $V" '$0 ~ "^## " {p = ($0 == v)} p' WHATSNEW.md | tail -n +2 > release/notes.md
+          [ -s release/notes.md ] || { echo "WHATSNEW.md has no section headed exactly \"## $V\""; exit 1; }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: |
+            release/getalfred-${{ steps.version.outputs.version }}.tgz
+            release/notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+  # Publishes the tested package: no checkout, no packages installed, so nothing but npm itself runs with the token.
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write   # the GitHub release
+      id-token: write   # npm trusted publishing (OIDC) and provenance
+    env:
+      V: ${{ needs.test.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: release
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+
+      # trusted publishing needs npm 11.5.1 or later (and Node 22.14 or later)
+      - name: npm for trusted publishing
+        run: |
+          npm install -g npm@11
+          npm --version
+          node -e 'const [a,b,c]=process.argv[1].split(".").map(Number);process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)' "$(npm --version)"
+
+      # a re-run after a failed GitHub release step must not stop here: that version is already on npm
+      - name: Publish to npm (trusted publishing, with provenance)
+        run: |
+          if [ "$(npm view "getalfred@$V" version 2>/dev/null)" = "$V" ]; then echo "getalfred $V is already on npm"; exit 0; fi
+          npm publish "./release/getalfred-$V.tgz" --provenance --access public   # ./ : without it npm reads release/... as a GitHub repo
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then echo "the GitHub release $GITHUB_REF_NAME is already there"; exit 0; fi
+          gh release create "$GITHUB_REF_NAME" "release/getalfred-$V.tgz" -R "$GITHUB_REPOSITORY" --title "Alfred $V" --notes-file release/notes.md --verify-tag

@@ -13,7 +13,7 @@ In short:
 4. Start `npx -y getalfred@latest` in the background. A page with a code opens; they scan it with their phone.
 5. Check it works: `~/.alfred/current/bin/cli status`.
 
-Alfred is open: it is the `getalfred` package on npm (https://www.npmjs.com/package/getalfred). Show them any command you run if they ask.
+Alfred's code is public, so anyone can read what runs on their Mac: it is the `getalfred` package on npm (https://www.npmjs.com/package/getalfred). Show them any command you run if they ask.
 
 ## What Alfred is
 Alfred is Claude Code in their WhatsApp.
@@ -23,9 +23,10 @@ A Claude Code session on the Mac does the work, on their own Claude plan.
 It messages other people only after their yes.
 
 ## How to talk to them
-Short lines. One thing per sentence. Plain words.
+Most people setting this up are not developers. Short lines. One thing per sentence. Plain words.
 Say what they will see and what to do. Then do it.
 Everything happens here, in this chat. They don't need to type any command themselves.
+If this chat asks them to allow each command, say once: "I'll ask you to allow a few commands. That's expected." 
 
 ## 1. Is this a Mac?
 If you can't run commands here, or `echo $CLAUDE_CODE_ENTRYPOINT` says `local-agent` (Cowork runs in a sandbox of its
@@ -85,7 +86,15 @@ curl -fsSL -o "$f" https://github.com/Homebrew/brew/releases/latest/download/Hom
 (Run the three lines as one command: it opens the installer only if the download is complete and signed.)
 Say: "The Homebrew installer is open. Click Continue, then Install. Type your Mac password when it asks."
 Then check `PATH="$PATH:/opt/homebrew/bin" brew --version` every 15 seconds until it works (up to 10 minutes).
-On an Intel Mac, ask them to install Homebrew from https://brew.sh instead, and wait for them.
+On an Intel Mac there is no .pkg: open Homebrew's own installer in a Terminal window of its own, where they type the
+password. Write it to a file and open that (never osascript):
+```
+f="${TMPDIR:-/tmp}/alfred-homebrew.command"
+printf '#!/bin/bash\n/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"\n' > "$f"
+chmod +x "$f" && open "$f"
+```
+Say: "A Terminal window opened with the Homebrew installer. Press Return, then type your Mac password. Nothing shows
+while you type." Then check `PATH="$PATH:/usr/local/bin" brew --version` every 15 seconds (up to 15 minutes).
 
 Node, only if missing or older than 20 (no password):
 ```
@@ -102,7 +111,10 @@ Its sign-in, only if `auth status` says it is not logged in. Start it in the bac
 PATH="$HOME/.local/bin:$PATH" nohup claude auth login > "${TMPDIR:-/tmp}/alfred-signin.log" 2>&1 &
 ```
 Say: "A Claude sign-in page opened in your browser. Click Authorize."
+If no page opened, the log has the link: open it with `open`.
 Check `PATH="$HOME/.local/bin:$PATH" claude auth status --text` every 10 seconds until it says logged in (up to 5 minutes).
+If the sign-in says their plan doesn't include Claude Code, tell them: "Alfred runs on Claude Code, which needs a Claude
+plan that includes it (Pro or Max)." Then stop.
 
 ## 6. Start the setup, in the background
 Say it as you start it: "Starting Alfred now. In a minute or two the page with the code opens: scan it as I said."
@@ -119,12 +131,14 @@ Read `"${TMPDIR:-/tmp}/alfred-setup.log"` every 15 seconds, up to 10 minutes. St
 or "WhatsApp is linked", when it says "Done.", when a line starts with "error:", or when the setup has ended
 (`pgrep -f getalfred` finds nothing). A new setup ends with "Done.".
 If they can't find the page with the code: `open ~/.alfred/state/pair.html`.
+If WhatsApp on the phone says it can't link more devices, they remove an old one under Linked devices, then scan again.
 
 ## 8. Check it works
 Run `~/.alfred/current/bin/cli status`. When WhatsApp is connected, say:
 - "Alfred is set up and running."
 - "In WhatsApp, search your own name. That chat is Message yourself. Pin it."
 - "Say hi there. Alfred answers."
+- "It works while this Mac is awake. Asleep or lid shut: no replies until it wakes."
 - "Every Claude Code chat here now knows Alfred too." (Only if the log says it added a skill.)
 - "You can ask me to WhatsApp someone from here. The words wait for your yes in Message yourself." (Only if the log
   says any Claude chat can now WhatsApp someone.)

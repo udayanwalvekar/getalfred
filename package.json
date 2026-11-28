@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "description": "Claude Code in your WhatsApp: a linked-device bridge, a Claude Code channel, a quick talker, send checks, reminders, chat history, your agents.",
+  "license": "SEE LICENSE IN LICENSE",
   "engines": {
     "node": ">=24"
   },

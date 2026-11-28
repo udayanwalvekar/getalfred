@@ -1,10 +1,10 @@
 {
   "name": "alfred",
   "title": "Alfred",
-  "repo": "udayanwalvekar/alfred",
   "npm": "getalfred",
   "port": 4517,
   "tagline": "A WhatsApp assistant on your Mac: Claude Code in your WhatsApp. You message yourself, and your laptop does the work.",
   "formerly": "genie",
-  "setup": "https://udayan.co/alfred/setup"
+  "setup": "https://udayan.co/alfred/setup",
+  "source": "https://github.com/udayanwalvekar/getalfred"
 }

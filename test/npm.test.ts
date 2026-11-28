@@ -16,10 +16,11 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
-import { cpSync, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { SETUP_PROMPT, readProduct } from '../src/lib/product.ts'
 import { FILES, pack, packageJson } from '../scripts/pack.ts'
+import { scan } from '../scripts/privacy-scan.ts'
 import { tmp } from './helpers.ts'
 
 const REPO = new URL('..', import.meta.url).pathname.replace(/\/$/, '')
@@ -46,6 +47,17 @@ test('the package: only what runs and its tests, a command named after the produ
   assert.equal(pub.name, P.npm, 'the one place the npm name lives is product.json')
   assert.deepEqual(pub.bin, { [P.name]: 'bin/alfred' }, 'people type the product\'s name')
   assert.equal(pub.private, undefined)
+  assert.deepEqual(pub.repository, { type: 'git', url: `git+${P.source}.git` }, 'the npm page links the public code')
+  assert.equal(pub.license, 'SEE LICENSE IN LICENSE', 'free to use, not for sale: the LICENSE says what anyone may do')
+  assert.ok(r.files.includes('LICENSE'), 'the LICENSE is in the package')
+  const license = execFileSync('/usr/bin/tar', ['-xzOf', r.tgz, 'package/LICENSE'], { encoding: 'utf8' })
+  assert.match(license, /You may install Alfred, use it, and change it for your own use, at home or at work\./)
+  assert.match(license, /You may not sell Alfred or any part of it\./)
+  // and nothing anyone reads says otherwise
+  // (DESIGN.md too, where it is: an update's self-test runs from the package, which doesn't carry it)
+  for (const f of ['README.md', 'SETUP.md', 'DESIGN.md', 'WHATSNEW.md'].filter(f => existsSync(join(REPO, f)))) assert.doesNotMatch(readFileSync(join(REPO, f), 'utf8'), /open[ -]source|\bMIT\b/i, f)
+  assert.match(readFileSync(join(REPO, 'README.md'), 'utf8'), /Free to use, not for sale\./, 'his words for it, on the npm page')
+  assert.equal(P.source, 'https://github.com/udayanwalvekar/getalfred')
   for (const s of Object.keys(pub.scripts ?? {})) assert.ok(!/^(pre|post)?install$|^prepare$|^prepack$|^postpack$/.test(s), `no install-time script (${s})`)
   for (const f of r.files) assert.ok(FILES.some(w => (w.endsWith('/') ? f.startsWith(w) : f === w)) || ['package.json', 'README.md'].includes(f), `${f} is on the list`)
   for (const never of ['HANDOFF.md', 'DESIGN.md', 'docs/link.png', 'package-lock.json', 'npm-shrinkwrap.json', '.gitignore', 'config.env']) assert.ok(!r.files.includes(never), `${never} is not in the package`)
@@ -61,6 +73,25 @@ test('the package: only what runs and its tests, a command named after the produ
   const modes = execFileSync('/usr/bin/tar', ['-tvzf', r.tgz], { encoding: 'utf8' })
   assert.match(modes, /^-rwxr-xr-x .* package\/bin\/cli$/m)
   assert.match(modes, /^-rwxr-xr-x .* package\/bin\/alfred$/m)
+})
+
+test('the package can be made into a folder named relative to where it runs (the release workflow does "out")', () => {
+  const here = tmp()
+  const r = spawnSync(process.execPath, [join(REPO, 'scripts', 'pack.ts'), 'out', '--from', source('0.4.1')], { cwd: here, encoding: 'utf8', env: { ...process.env, npm_config_loglevel: 'error' } })
+  assert.equal(r.status, 0, r.stdout + r.stderr)
+  assert.ok(existsSync(join(here, 'out', `${P.npm.replace(/^@/, '').replace('/', '-')}-0.4.1.tgz`)), 'in <where it ran>/out')
+})
+
+test('the release workflow: only the job that installs no packages can ask for the npm token', { skip: !existsSync(join(REPO, '.github', 'workflows', 'release.yml')) && 'not in the npm package' }, () => {
+  const w = readFileSync(join(REPO, '.github', 'workflows', 'release.yml'), 'utf8')
+  const top = w.slice(0, w.indexOf('\njobs:')), testJob = w.slice(w.indexOf('\n  test:'), w.indexOf('\n  publish:')), publish = w.slice(w.indexOf('\n  publish:'))
+  assert.match(top, /permissions:\n  contents: read\n/, 'nothing by default')
+  assert.doesNotMatch(top + testJob, /id-token|contents: write|write-all/, 'the job that runs npm ci (install scripts) gets no token')
+  assert.match(testJob, /npm ci --ignore-scripts/, 'no dependency install script runs before the package is made'); assert.match(testJob, /npm test/); assert.match(testJob, /node scripts\/pack\.ts release/)
+  assert.match(publish, /needs: test/); assert.match(publish, /id-token: write/)
+  assert.doesNotMatch(publish, /npm ci|npm install(?! -g npm@)|actions\/checkout|npm test|node scripts/, 'the publishing job installs nothing but npm, runs nothing of the repo')
+  assert.match(publish, /npm publish "\.\/release\/getalfred-\$V\.tgz" --provenance --access public/, 'the tested package (a ./ path: "release/x.tgz" is a GitHub repo to npm), by trusted publishing')
+  assert.ok(w.includes(`if: github.repository == '${new URL(P.source!).pathname.slice(1)}'`), 'only in the public repo (product.json "source")')
 })
 
 test('the README names the package product.json names (the install line and every picture link)', () => {
@@ -127,31 +158,62 @@ test('the page for Claude: not a Mac = say so and stop, installing and changing 
 /**
  * Words that must never be in what is published: the first user's names, his company and its accounts. The list is
  * kept outside the repo (ALFRED_PRIVATE_WORDS names the file; scripts/release.sh will not publish without it), so
- * neither the repo nor a published copy of this test names anybody. Without it, this test checks the rest.
+ * neither the repo nor a published copy of this test names anybody. Without it, this test checks the rest. One scan
+ * for the package and the public copy of the code: scripts/privacy-scan.ts.
  */
-const WORDS_FILE = process.env.ALFRED_PRIVATE_WORDS ?? ''
-const PRIVATE = WORDS_FILE && existsSync(WORDS_FILE) ? new Set(readFileSync(WORDS_FILE, 'utf8').split('\n').map(l => l.trim().toLowerCase()).filter(l => l && !l.startsWith('#'))) : new Set<string>()
-
-test('nothing of the first user\'s is in the package: no home folder, names, company, accounts or email addresses', () => {
+test('nothing of the first user\'s is in the package: no home folder, names, company, accounts, email addresses or real chat ids', () => {
   const out = tmp()
   const r = pack(out, source('0.4.0'))
   const dir = tmp()
   execFileSync('/usr/bin/tar', ['-xzf', r.tgz, '-C', dir])
-  // his own site's install link, on purpose (his pick, 28 Nov 2026: "Cool, let's do that"): exactly that link, and
-  // nothing else of his site, may carry his name
   const setup = String(JSON.parse(readFileSync(join(dir, 'package', 'product.json'), 'utf8')).setup ?? '')
   assert.ok(!setup || /^https:\/\/[\w.-]+\/alfred\/setup$/.test(setup), 'the setup link is the one install link')
-  for (const f of r.files.filter(f => !/\.png$/.test(f))) {
-    const raw = readFileSync(join(dir, 'package', f), 'utf8')
-    // exactly the link: not when it is only the start of a longer one (another path, a query)
-    const text = setup ? raw.replace(new RegExp(`${setup.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}(?![\\w/?#.%-])`, 'g'), '') : raw
-    assert.doesNotMatch(text, /\/Users\/(?!someone\b)[a-z][\w.-]*/, `${f}: a home folder`)
-    for (const w of new Set(text.toLowerCase().split(/[^a-z0-9_]+/))) assert.ok(!PRIVATE.has(w), `${f}: a word that is his ("${w.slice(0, 2)}…")`)
-    // the one public link of his on purpose: lfg, the keep-awake tool the setup offers
-    const rest = text.toLowerCase().replace(/github(?:usercontent)?\.com\/[a-z]+\/lfg\b/g, '')
-    for (const w of PRIVATE) if (w.length >= 6) assert.ok(!rest.includes(w), `${f}: "${w.slice(0, 2)}…" inside a longer word`)
-    for (const m of text.matchAll(/[\w.+-]+@[\w-]+\.[\w.-]+/g)) assert.match(m[0], /@(example\.(com|org)|s\.whatsapp\.net|g\.us|lid|anthropic\.com|users\.noreply\.github\.com)$|^[\w.+-]+@\d|@(?:whiskeysockets|modelcontextprotocol|playwright)/, `${f}: an email address ${m[0]}`)
+  assert.deepEqual(scan(join(dir, 'package'), { files: r.files.filter(f => !/\.png$/.test(f)) }), [])
+})
+
+test('the scan itself: a home folder, a private word, an address, a real chat id are each refused; his public links are not', () => {
+  const dir = tmp()
+  writeFileSync(join(dir, 'product.json'), JSON.stringify({ setup: 'https://example.org/alfred/setup' }))
+  const words = new Set(['zorblat', 'quuxcorp'])
+  const sessions = new Set(['0a1b2c3d-1111-4222-8333-4444aaaabbbb'])
+  const sha = (s: string) => createHash('sha256').update(s).digest('hex')
+  const pins = { setup: sha('https://example.org/alfred/setup'), owner: sha('someone') }
+  const clean = 'see https://example.org/alfred/setup and github.com/someone/lfg and sam@example.com and /Users/someone/x\nid 7a6b5c4d-3e2f-4180-9a1b-2c3d4e5f6a7b\n'
+  writeFileSync(join(dir, 'ok.md'), clean)
+  assert.deepEqual(scan(dir, { words, sessions, pins }), [])
+  // the exemptions are real: with a private word in the pinned link and account, the same text is clean
+  const w2 = new Set(['zorblat']), p2 = { setup: sha('https://zorblat.example/alfred/setup'), owner: sha('zorblatcorp') }
+  writeFileSync(join(dir, 'product.json'), JSON.stringify({ setup: 'https://zorblat.example/alfred/setup' }))
+  writeFileSync(join(dir, 'ok.md'), "see https://zorblat.example/alfred/setup and github.com/zorblatcorp/getalfred\nif: github.repository == 'zorblatcorp/getalfred'\n")
+  assert.deepEqual(scan(dir, { words: w2, sessions, pins: p2 }), [])
+  writeFileSync(join(dir, 'product.json'), JSON.stringify({ setup: 'https://example.org/alfred/setup' }))
+  writeFileSync(join(dir, 'ok.md'), clean)
+  // (built from parts, so this file itself passes the scan of the package)
+  for (const [bad, why] of [[['/Us', 'ers/zed/notes'].join(''), 'a home folder'], ['hi Zorblat', 'a word that is his'], ['bigquuxcorpinc', 'inside a longer word'],
+    [['mail zed', 'gmail.com'].join('@'), 'an email address'], ['Copyright (c) 2026 Zorblat. All rights reserved.', 'a word that is his'],
+    ['session 0a1b2c3d-1111-4222-8333-4444aaaabbbb', 'the id of a real Claude Code chat'],
+    ['https://example.org/alfred/setup/zorblat', 'a word that is his'],
+    ['github.com/xxzorblatxx/lfg', 'inside a longer word'], // a GitHub account that is not his own (pinned) one
+    ["if: github.repository == 'xxzorblatxx/getalfred'", 'inside a longer word'], // nor as a bare owner/repo
+    ['github.com/someone/zorblatnotes', 'inside a longer word'], // his account, but not one of the two public repos
+  ] as const) {
+    writeFileSync(join(dir, 'bad.md'), bad)
+    assert.ok(scan(dir, { words, sessions, pins }).some(p => p.startsWith('bad.md: ') && p.includes(why)), `${bad} -> ${why}`)
   }
+  // a setup link in the scanned folder that is not the pinned one is no exemption
+  writeFileSync(join(dir, 'product.json'), JSON.stringify({ setup: 'https://zorblat.example/alfred/setup' }))
+  writeFileSync(join(dir, 'bad.md'), 'go to https://zorblat.example/alfred/setup')
+  assert.ok(scan(dir, { words, sessions, pins }).some(p => p.startsWith('bad.md: ')), 'an unpinned setup link hides nothing')
+  writeFileSync(join(dir, 'product.json'), JSON.stringify({ setup: 'https://example.org/alfred/setup' }))
+  rmSync(join(dir, 'bad.md'))
+  const line = readFileSync(join(REPO, 'LICENSE'), 'utf8').split('\n')[1]!
+  const his = new Set(line.toLowerCase().split(/[^a-z0-9_]+/).filter(w => w.length > 3 && !['copyright', '2026', 'rights', 'reserved'].includes(w)))
+  writeFileSync(join(dir, 'LICENSE'), `Alfred\n${line}\n`)
+  assert.deepEqual(scan(dir, { words: his, sessions }), [], 'the copyright line, in LICENSE')
+  writeFileSync(join(dir, 'LICENSE'), `Alfred\n${line}\nby ${line.split(' ').slice(3, 5).join(' ')}\n`)
+  assert.ok(scan(dir, { words: his, sessions }).length > 0, 'the same name anywhere else in LICENSE')
+  writeFileSync(join(dir, 'other.md'), `${line}\n`); rmSync(join(dir, 'LICENSE'))
+  assert.ok(scan(dir, { words: his, sessions }).length > 0, 'the copyright line in another file')
 })
 
 /** A throwaway Mac with version v set up the way the setup leaves it (minus WhatsApp and services). */

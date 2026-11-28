@@ -17,7 +17,7 @@
 import { execFileSync } from 'node:child_process'
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, relative } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { readProduct } from '../src/lib/product.ts'
 import { isMain } from '../src/lib/paths.ts'
 
@@ -28,6 +28,8 @@ export const FILES = [
   // the page Claude reads when someone pastes the install prompt (product.json "setup" redirects to
   // https://unpkg.com/<package>/SETUP.md, the newest version's)
   'SETUP.md',
+  // free to use, not for sale (his words, 28 Nov 2026: "They can use it, but they cannot sell it or anything of that sort")
+  'LICENSE',
   'docs/addons.md', 'docs/setup-page.png', 'docs/alfred.png', 'docs/whatsapp.png', 'docs/settings.png', 'docs/agents.png', 'docs/done.png', 'docs/welcome-dark.png', 'docs/welcome-light.png',
 ]
 
@@ -60,8 +62,11 @@ export function packageJson(src: string): Record<string, unknown> {
     description: p.tagline,
     keywords: ['whatsapp', 'claude', 'claude-code', 'assistant', 'mac'],
     bin: { [p.name]: 'bin/alfred' },
+    // the public copy of the code (product.json "source"): the npm page links it
+    ...(p.source ? { repository: { type: 'git', url: `git+${p.source}.git` }, homepage: `${p.source}#readme` } : {}),
     type: 'module',
     os: ['darwin'],
+    license: 'SEE LICENSE IN LICENSE',
     files: FILES,
   }
 }
@@ -77,6 +82,7 @@ export function runtimeJson(src: string): Record<string, unknown> {
 }
 
 export function pack(out: string, src = ROOT): { tgz: string; files: string[]; integrity: string } {
+  out = resolve(out) // npm pack runs in the stage: a relative folder would land there (the release workflow passes "out")
   const stage = mkdtempSync(join(tmpdir(), 'pack-'))
   try {
     for (const f of filesOf(src).filter(wanted)) {

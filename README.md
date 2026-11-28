@@ -79,4 +79,6 @@ It takes about two minutes, and shows the code right in Terminal. It also offers
 
 It updates itself. Ask "are you there?" or type `settings` in WhatsApp to see how it is and turn things on or off. Or ask Claude in any chat: "is Alfred working?", "turn off the morning brief", "link WhatsApp again", "remove Alfred". In Terminal, `npx getalfred` again does the same, and `npx getalfred uninstall` removes it all (the Claude Code hooks and skill too) and unlinks WhatsApp.
 
+Free to use, not for sale. Code: https://github.com/udayanwalvekar/getalfred (see LICENSE).
+
 <sub>It runs Claude Code with permission prompts off, links WhatsApp the way WhatsApp Web does (unofficial), and works while your laptop is awake.</sub>

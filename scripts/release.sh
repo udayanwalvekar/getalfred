@@ -1,4 +1,8 @@
 #!/bin/zsh
+# The release's local checks and files (from 0.4.2 the publish itself happens in the public repo: see HANDOFF.md,
+# "Releasing": this, then scripts/public-sync.sh CLONE --push, then the tag v<version> there, and its release workflow
+# publishes to npm by trusted publishing). --publish below is the older, by-hand way (his npm login and 2FA).
+#
 # Make a release's files from a clean checkout of a tag on main:
 #   <npm package>-<v>.tgz (+ .files.txt)  the npm package people install with `npx <package>` and update from
 #   <name>-<v>.tar.gz, its .sha256, install.sh   the private repo's GitHub release: installs of 0.3.1 and older ask

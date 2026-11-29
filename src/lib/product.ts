@@ -31,7 +31,7 @@ export const PRODUCT = readProduct()
  * The one line people paste into the Claude app (or Claude Code) to set it up: product.json "setup" is a link on the
  * owner's site that redirects (temporarily) to the package's own SETUP.md on unpkg (the newest version's).
  */
-export const SETUP_PROMPT = (p: Product = PRODUCT) => `Set up ${p.title} on this system: ${p.setup ?? `https://unpkg.com/${p.npm}/SETUP.md`}`
+export const SETUP_PROMPT = (p: Product = PRODUCT) => `Go to ${p.setup ?? `https://unpkg.com/${p.npm}/SETUP.md`} and follow the instructions.`
 
 /**
  * What a person types in Terminal to reach the product: `npx <package>` (his words, 28 Nov 2026: "cant it work without

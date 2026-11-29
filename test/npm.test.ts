@@ -118,7 +118,7 @@ test('the install prompt comes first in the README, and the page it names is in 
   assert.ok(FILES.includes('SETUP.md'))
   const r = pack(tmp(), source('0.4.1'))
   assert.ok(r.files.includes('SETUP.md'), 'unpkg.com/<package>/SETUP.md serves it from the newest version')
-  assert.equal(PROMPT, 'Set up Alfred on this system: https://udayan.co/alfred/setup', 'his own link (a redirect to unpkg.com/<package>/SETUP.md)')
+  assert.equal(PROMPT, 'Go to https://udayan.co/alfred/setup and follow the instructions.', 'his own link (a redirect to unpkg.com/<package>/SETUP.md)')
   assert.ok(readFileSync(join(REPO, 'SETUP.md'), 'utf8').split('\n').includes(`Reading it changes nothing: \`curl -fsSL ${P.setup}\``), 'the page tells Claude to read it whole from the same link')
   assert.equal(JSON.parse(execFileSync('/usr/bin/tar', ['-xzOf', r.tgz, 'package/product.json'], { encoding: 'utf8' })).setup, P.setup, 'the link is in the package too')
   const page = execFileSync('/usr/bin/tar', ['-xzOf', r.tgz, 'package/SETUP.md'], { encoding: 'utf8' })
@@ -424,7 +424,7 @@ test('nothing anyone reads tells them to type the command: the setup, npx again,
   const noHistory = { ...DEFAULTS, features: { ...DEFAULTS.features, history: false } }
   seen.push(['WhatsApp', [...welcomeMessages('Sam', DEFAULTS), settingsText(DEFAULTS, undefined, { historyReady: false, product: RUN() }), settingsText(noHistory),
     switchedText('history', true, noHistory, DEFAULTS, { product: RUN(), historyReady: false })].join('\n')])
-  // the install prompt ("Set up Alfred on this system: …") is checked on its own, above
+  // the install prompt ("Go to … and follow the instructions.") is checked on its own, above
   seen.push(['README.md', readFileSync(join(REPO, 'README.md'), 'utf8').replaceAll(PROMPT, '')])
   seen.push(['SETUP.md', readFileSync(join(REPO, 'SETUP.md'), 'utf8')])
   const { renderSkill } = await import('../src/lib/claude-skill.ts')

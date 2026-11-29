@@ -5,7 +5,7 @@ A WhatsApp assistant on your Mac (not the Alfred launcher app): Claude Code in y
 Paste this into the Claude app:
 
 ```
-Set up Alfred on this system: https://udayan.co/alfred/setup
+Go to https://udayan.co/alfred/setup and follow the instructions.
 ```
 
 Claude sets it up right there, in that chat. Your browser shows a code. You scan it with your phone. After that, everything happens in WhatsApp.
@@ -45,7 +45,7 @@ Then my team wanted it. This is that, with one command.
 You need a Mac and the Claude app (or Claude Code). Paste this into a chat:
 
 ```
-Set up Alfred on this system: https://udayan.co/alfred/setup
+Go to https://udayan.co/alfred/setup and follow the instructions.
 ```
 
 Claude checks your Mac and adds what's missing. It asks your yes before it starts.

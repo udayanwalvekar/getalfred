@@ -1,6 +1,6 @@
 # Alfred
 
-A WhatsApp assistant on your Mac (not the Alfred launcher app): Claude Code in your WhatsApp. You message yourself on WhatsApp, and your laptop does the work.
+Claude Code in your WhatsApp. You message yourself, and your Mac does the work.
 
 Paste this into the Claude app:
 
@@ -8,29 +8,38 @@ Paste this into the Claude app:
 Go to https://udayan.co/alfred/setup and follow the instructions.
 ```
 
-Claude sets it up right there, in that chat. Your browser shows a code. You scan it with your phone. After that, everything happens in WhatsApp.
+Claude sets it up in that chat. Then you scan a code with your phone, and everything else happens in WhatsApp.
 
 <img src="https://cdn.jsdelivr.net/npm/getalfred/docs/alfred.png" width="620" alt="Alfred: the name in blocky pixel letters with a dotted shadow, and under it an atom drawn in dots, white on black">
 
 ## What it does
 
-1. **Works on your laptop for you, from your phone.** Ask in your own "Message yourself" chat, typed or as a voice note. A quick model answers "hey" in a second. A Claude Code session does the real work, and builds go to Opus.
-2. **Messages people for you, and briefs you every morning.** It writes the message, shows you the exact words, and sends only after your yes. At 9 it tells you what's waiting on you.
-3. **Talks to your Claude and Codex agents.** "What are my agents doing?" lists them, one line each. It pings you when one finishes or waits for you, and passes them your messages.
+1. **Works on your Mac for you, from your phone.** Ask in your own "Message yourself" chat, typed or as a voice note. Claude Code does the work.
+2. **Messages people for you.** It shows you the exact words and sends only after your yes. Every morning at 9, it tells you what's waiting on you.
+3. **Talks to your Claude and Codex agents.** "What are my agents doing?" gets you one line each. It pings you when one is done or needs you.
 
-**New in 0.4.3: group intro.** "Make a group with Sam and Lena to introduce them": you see the group's name, who goes in and its first message, and one yes makes it, with you as its admin. If WhatsApp won't let it add someone (their privacy settings), it tells you who.
+<img src="https://cdn.jsdelivr.net/npm/getalfred/docs/whatsapp.png" width="300" alt="Saying hi in Message yourself: Alfred lists what it can do"> <img src="https://cdn.jsdelivr.net/npm/getalfred/docs/agents.png" width="300" alt="What are my agents doing?">
 
-**New in 0.4.2: set it up from the Claude app, and WhatsApp someone from it.** Paste the line above into a chat. Claude adds what your Mac is missing and links WhatsApp, with no Terminal. Ask Claude in an app chat to message someone: the exact words come to your Message yourself chat, and your yes there sends them. Your Claude Code also gets a small Alfred skill, so every chat knows what Alfred is and how to use it.
+## Setting it up
 
-**New in 0.4.0: message from your Claude.** In any Claude Code chat in Terminal on your Mac, ask Claude to WhatsApp someone. It puts the exact words under its reply, and your typed yes sends them. Anything else and nothing goes; it tells you once and doesn't ask again. For this it adds two small hooks to your Claude Code; `turn off message from your claude` (in WhatsApp) takes them out.
+You need a Mac and a Claude plan that includes Claude Code, like Pro or Max. Paste the line at the top into a chat. Claude checks your Mac, adds what's missing and asks your yes before it starts. On the way, it may ask you for:
 
-**New in 0.3.0, off until you turn them on:**
-- **Talk for me.** "talk for me with Sam for 10 min": it answers Sam by itself, in your voice, for the minutes you set, and shows you every line. It never agrees to money, codes, plans or promises.
-- **Build your own feature.** "build me a feature that sends me a summary every Friday": Claude builds it as an add-on, tests it, and shows you what it does. It goes on only after your yes. "my features" lists them.
+- **Your Mac password, once**, if Homebrew isn't on the Mac yet. Homebrew is the usual installer for Mac tools. In the background, Alfred also gets a 550 MB voice model for voice notes.
+- **One click to sign in** to Claude Code for Terminal, which Alfred's background session runs on.
+- **A scan.** A page with a code opens. On your phone, open WhatsApp, then Settings, Linked devices, Link a device.
+- **Full Disk Access for one small helper**, only if WhatsApp for Mac is installed. That's how it reads your old chats, which the morning brief and messaging people need.
 
-Also: reminders, your browser (a browser on your laptop with its own profile, so it never touches your everyday logins), photos and files (to you, and to other people on your yes), archiving, muting and pinning chats by asking, people notes if you turn them on, and `settings` in the chat to switch any of it off.
+Then search your own name in WhatsApp. That chat is Message yourself. Pin it and say hi. Its replies come from your own number, so your phone won't buzz for them.
 
-<img src="https://cdn.jsdelivr.net/npm/getalfred/docs/whatsapp.png" width="300" alt="The welcome on WhatsApp"> <img src="https://cdn.jsdelivr.net/npm/getalfred/docs/settings.png" width="300" alt="settings, and turning a part off">
+It starts with your Mac and updates itself. It also adds a small Alfred skill and two hooks to your Claude Code, so any chat there knows how to use it. To remove it all, ask Claude to remove Alfred. That unlinks WhatsApp too; only the voice model stays.
+
+Rather use Terminal? You need Node:
+
+```
+npx getalfred
+```
+
+`npx getalfred uninstall` removes it from Terminal.
 
 ## Why I made it
 
@@ -38,49 +47,18 @@ I live on WhatsApp, and my work runs in Claude Code on my laptop. I wanted to ta
 
 So I made it for myself first. It runs on my own laptop, on my own Claude plan, and it answers in my own "Message yourself" chat. One agent is always free to talk, so a "hey" gets an answer in a second while the real work runs in the background. Nothing goes to anyone without my yes.
 
-Then my team wanted it. This is that, with one command.
+Then my team wanted it. This is that, set up with one line.
 
-## Install
+## What else it can do
 
-You need a Mac and the Claude app (or Claude Code). Paste this into a chat:
+- **Group intro.** "Make a group with Sam and Lena to introduce them." You see the group, who goes in and its first message. One yes makes it, with you as its admin.
+- **Message from Claude Code.** Ask any Claude Code chat on your Mac to WhatsApp someone. You see the exact words, and nothing goes until your yes: typed right there in Terminal, or in Message yourself from the Claude app.
+- **Talk for me.** "Talk for me with Sam for 10 min." It answers Sam in your voice for those minutes and shows you every line. It won't agree to money, codes, plans or promises.
+- **Build your own feature.** "Build me a feature that sends me a summary every Friday." Claude builds it, tests it and shows you what it does. It goes on after your yes.
+- **And the small things:** reminders, a browser on your Mac with its own profile, photos and files, archiving, muting and pinning chats.
 
-```
-Go to https://udayan.co/alfred/setup and follow the instructions.
-```
+Talk for me, Build your own feature and people notes stay off until you turn them on. Type `settings` in the chat to see every part, and say "turn on talk for me" to change one.
 
-Claude checks your Mac and adds what's missing. It asks your yes before it starts.
+Free to use, not for sale. See LICENSE.
 
-<img src="https://cdn.jsdelivr.net/npm/getalfred/docs/setup-page.png" width="380" alt="The page that opens in your browser: Alfred's picture, a code to scan, and three short steps">
-
-Then a page opens in your browser with a code. On your phone, open WhatsApp > Settings > Linked devices > Link a device, and scan it. It starts by itself every time the laptop starts.
-
-What it may ask you on the way:
-- **Your Mac password**, once, if Homebrew isn't on the Mac yet. Homebrew is the usual installer for Mac tools; Alfred gets Node 24 and tmux with it. In the background it gets what voice notes need (a 550 MB voice model in ~/models/whisper, which stays if you uninstall).
-- **One click to sign in**, if Claude Code for Terminal isn't on the Mac yet. Alfred's background session runs on it.
-- **To scan a code** with your phone.
-- **"Let me read your old chats?"** (only with WhatsApp for Mac installed) Yes means one switch in the Mac's System Settings: Full Disk Access, for one small helper file. The morning brief and messaging people need it.
-
-Then open WhatsApp, search your own name to find **Message yourself**, pin it, and say hi. Its replies come from your own number, so your phone won't buzz for them.
-
-Rather type it yourself? In Terminal (you need Node):
-
-```
-npx getalfred
-```
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/npm/getalfred/docs/welcome-dark.png">
-  <img src="https://cdn.jsdelivr.net/npm/getalfred/docs/welcome-light.png" width="620" alt="The first screen of the install, in Terminal: Welcome to Alfred, the atom beside the name in pixel letters with a purple shadow, then what it is and three lines on how it runs">
-</picture>
-
-It takes about two minutes, and shows the code right in Terminal. It also offers lfg, a free tool that keeps the laptop awake with the lid shut.
-
-<img src="https://cdn.jsdelivr.net/npm/getalfred/docs/done.png" width="420" alt="The last screen: what to do on your phone">
-
-<img src="https://cdn.jsdelivr.net/npm/getalfred/docs/agents.png" width="300" alt="What are my agents doing?">
-
-It updates itself. Ask "are you there?" or type `settings` in WhatsApp to see how it is and turn things on or off. Or ask Claude in any chat: "is Alfred working?", "turn off the morning brief", "link WhatsApp again", "remove Alfred". In Terminal, `npx getalfred` again does the same, and `npx getalfred uninstall` removes it all (the Claude Code hooks and skill too) and unlinks WhatsApp.
-
-Free to use, not for sale. Code: https://github.com/udayanwalvekar/getalfred (see LICENSE).
-
-<sub>It runs Claude Code with permission prompts off, links WhatsApp the way WhatsApp Web does (unofficial), and works while your laptop is awake.</sub>
+<sub>It runs Claude Code with permission prompts off, sends what it reads to Claude, links WhatsApp the way WhatsApp Web does (unofficial, a small risk), and works while your Mac is awake.</sub>

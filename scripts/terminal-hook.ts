@@ -5,7 +5,8 @@
 //                             bridge renders them, under the reply that just ended.
 //   terminal-hook.ts prompt   UserPromptSubmit hook: what he types next is his answer. The bridge reads it with the
 //                             same closed yes/no list as WhatsApp: yes sends, no drops, anything else lets it go and
-//                             he is told so in one line. With nothing waiting, a prompt that names WhatsApp gets one
+//                             he is told so in one line. A yes that opens a longer prompt ("send it. why is it idea
+//                             dump. build it") is kept: Claude reads the rest and may send on it with --earlier-yes. With nothing waiting, a prompt that names WhatsApp gets one
 //                             note for Claude on how to message from this chat (once per chat).
 //
 // The first user's words, 28 Nov 2026: "If I approve it here, you can send it directly. No." Then: "I already sent
@@ -112,7 +113,8 @@ async function main(): Promise<void> {
         // not a yes: the one line for him, and for the model what happened (never put it up again unasked)
         print({ systemMessage: r.text, hookSpecificOutput: context(String(r.note ?? '')) })
       } else if (r.note) {
-        print({ hookSpecificOutput: context(r.note) })
+        // a yes that opened a longer prompt: the model reads all of it, and has the exact command if it was about the words
+        print({ hookSpecificOutput: context(r.earlierYes ? `${r.note}\nThe command: ${CMD} message --earlier-yes ${r.earlierYes}` : r.note) })
       }
     } catch (e) {
       print({ hookSpecificOutput: context(`A message to ${who} (ref ${waiting.code ?? '?'}) was waiting for their yes in this chat, but ${PRODUCT.title} did not answer in time (${String((e as Error)?.message ?? e).slice(0, 120)}). It refuses a request it gets to late, so what they just typed was not used and nothing was sent from it. If they meant yes, tell them plainly it did not go because ${PRODUCT.title} is not answering, and put it up again only if they ask (it refuses words that already went, so that can't send twice).`) })

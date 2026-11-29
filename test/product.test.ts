@@ -29,7 +29,7 @@ const WELCOME_1 = `⚛️ Hi Sam! I run on your laptop, but you can talk to me h
 
 • Work on your laptop for you
 • Use your browser
-• Message people for you
+• Message people, make group intros
 • Send you a brief every morning
 • Talk to your Claude or Codex agents`
 const WELCOME_2 = '⚛️ You can send me voice notes, photos, anything.\n\nIn any Claude chat on this laptop, you can also ask Claude to WhatsApp someone. You say yes in that chat, or here from the Claude app. For that I added two small hooks to your Claude Code.'
@@ -78,11 +78,27 @@ test('the welcome promises only what is switched on, and works without a name', 
   assert.equal(firstName('📱'), null)
 })
 
+test('group intro in the welcome and settings: said in the messaging bullet while it is on (no extra bullet; gone when it or what it needs is off), its own line in settings, and the names he uses switch it', () => {
+  const [m1] = welcomeMessages('Sam', DEFAULTS)
+  assert.match(m1!, /• Message people, make group intros\n/)
+  assert.equal(m1!.split('\n').filter(l => l.startsWith('• ')).length, welcomeMessages('Sam', off('groupIntro'))[0]!.split('\n').filter(l => l.startsWith('• ')).length, 'no extra bullet for it')
+  assert.match(welcomeMessages('Sam', off('groupIntro'))[0]!, /• Message people for you\n/)
+  assert.doesNotMatch(welcomeMessages('Sam', off('groupIntro'))[0]!, /group/)
+  assert.doesNotMatch(welcomeMessages('Sam', off('sendChecks'))[0]!, /group|Message people/, 'it needs message people for you')
+  assert.match(settingsText(DEFAULTS), /• ✅ Message people for you\n• ✅ Group intro\n/)
+  assert.match(settingsText(off('groupIntro')), /• ⬜ Group intro\n/)
+  for (const said of ['turn off group intro', 'turn off group intros', 'switch off the group intro feature', 'turn on make groups', 'turn on new groups', 'enable intro groups']) {
+    assert.equal(parseSwitch(said)?.feature, 'groupIntro', said)
+  }
+  assert.equal(switchedText('groupIntro', false, DEFAULTS, off('groupIntro')), 'Group intro is off.')
+  assert.equal(switchedText('groupIntro', true, off('sendChecks', 'groupIntro'), off('sendChecks')), "Group intro is on, but it needs Message people for you too. Say 'turn on message people for you'.")
+})
+
 /** Every bullet he switches by or reads in the welcome fits on one line of a phone: at most 37 characters
  *  ("• ✅ " included). The real check at 390 px (headless Chrome, WhatsApp's bubble) is scripts/check-phone-width.ts. */
 test('every bullet in the welcome and the settings fits one line of a phone (no numbers in the settings)', () => {
   const lines = [...welcomeMessages('Sam', DEFAULTS)[0]!.split('\n'), ...settingsText(DEFAULTS).split('\n')].filter(l => l.startsWith('•'))
-  assert.equal(lines.length, 5 + CHAT_LABELS.length)
+  assert.equal(lines.length, 5 + CHAT_LABELS.length) // group intro rides on the messaging bullet
   for (const l of lines) assert.ok([...l].length <= 37, `"${l}" is ${[...l].length} characters`)
   assert.doesNotMatch(settingsText(DEFAULTS), /^\s*\d+\./m)
 })
@@ -129,7 +145,7 @@ test('"turn off old chats" says what else goes with it; "turn off the lights" is
   try {
     say(b, 'O1', 'turn off old chats')
     await until(() => b.sock.toSelf().length >= 1)
-    assert.equal(b.sock.toSelf()[0]!.content.text, '⚛️ Read your old chats is off. So are Morning brief, Message people for you, Message from your Claude and Tidy your chats, since they need it.')
+    assert.equal(b.sock.toSelf()[0]!.content.text, '⚛️ Read your old chats is off. So are Morning brief, Message people for you, Group intro, Message from your Claude and Tidy your chats, since they need it.')
     say(b, 'O2', 'turn off the lights')
     await until(async () => (await toSession(b)).length > 0 as any, 2000)
     await tick(300)
@@ -311,14 +327,14 @@ test('"turn on old chats" before the laptop switch: it says first what it still 
   try {
     say(b, 'H1', 'turn on old chats')
     await until(() => b.sock.toSelf().length >= 1)
-    assert.equal(b.sock.toSelf()[0]!.content.text, `⚛️ Read your old chats is on. It needs one switch on your laptop first: open Terminal and type npx ${readProduct().npm} history. Then Morning brief, Message people for you, Message from your Claude and Tidy your chats work too.`)
+    assert.equal(b.sock.toSelf()[0]!.content.text, `⚛️ Read your old chats is on. It needs one switch on your laptop first: open Terminal and type npx ${readProduct().npm} history. Then Morning brief, Message people for you, Group intro, Message from your Claude and Tidy your chats work too.`)
   } finally { await b.bridge.stop() }
   // one part comes along: "works"
   const one = await startBridge({ deps: { timings: FAST, agentTickMs: 0, features: off('history', 'reminders'), historyReady: () => false } })
   try {
     say(one, 'H2', 'turn on old chats')
     await until(() => one.sock.toSelf().length >= 1)
-    assert.match(one.sock.toSelf()[0]!.content.text, /Then Message people for you, Message from your Claude and Tidy your chats work too\.$/)
+    assert.match(one.sock.toSelf()[0]!.content.text, /Then Message people for you, Group intro, Message from your Claude and Tidy your chats work too\.$/)
   } finally { await one.bridge.stop() }
 })
 
@@ -326,7 +342,7 @@ test('settings tells one truth: a part that waits for old chats is not ticked an
   const noHistory = off('history')
   const t = settingsText(noHistory)
   assert.match(t, /• ⬜ Morning brief at 9/)
-  assert.match(t, /Morning brief, Message people for you, Message from your Claude and Tidy your chats need old chats: say 'turn on old chats'\./)
+  assert.match(t, /Morning brief, Message people for you, Group intro, Message from your Claude and Tidy your chats need old chats: say 'turn on old chats'\./)
   assert.match(t, /Say 'turn off reminders' to change one\.$/, 'the morning brief is off, so the example is another part')
   // old chats switched on, but the laptop switch is not done yet: nothing that needs it is ticked, and he is told
   const waiting = settingsText(DEFAULTS, undefined, { historyReady: false, product: readProduct().name })

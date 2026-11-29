@@ -1100,3 +1100,79 @@ test('two bubbles to one person go out in order with a pause between them, so th
     assert.ok(Date.now() - t0 >= 120, 'the second bubble waited for the first')
   } finally { await s.end() }
 })
+
+// ============================================================================================
+// Group intro (0.4.3), from his phone. His words, 28 Nov 2026: "We should also call this feature something as group
+// intro feature. It would work really well on social media when we launch Alfred properly." (Made-up people.)
+// ============================================================================================
+
+const INTRO_GROUP = { items: [{ to: 'Race Day Crew', group: { name: 'Race Day Crew', members: ['Maya mobile', 'Omar Haddad'] }, messages: ['Connecting you both here. Letting you folks take this ahead.'] }] }
+
+test('group intro from his phone: he reads the name, who goes in and the first message, says yes once, and it is made with the message in it', async () => {
+  const s = await stage()
+  try {
+    const r = await s.b.http('POST', '/drafts', INTRO_GROUP)
+    assert.equal(r.status, 200, JSON.stringify(r.body))
+    const shown = s.me.lastReads()
+    assert.match(shown, /^📤 \*New group: Race Day Crew\*\nWith Maya mobile, Omar Haddad \(and you, as its admin\)/)
+    assert.match(shown, /First message in it:\n> Connecting you both here\. Letting you folks take this ahead\./)
+    assert.match(shown, /Say \*yes\* to make it and send\.$/)
+    assert.equal(s.b.sock.groups.length, 0, 'nothing is made before his yes')
+
+    await s.me.says('yes')
+    await until(() => s.b.sock.toOthers().length > 0, 3000)
+    assert.equal(s.b.sock.groups.length, 1)
+    assert.equal(s.b.sock.groups[0]!.subject, 'Race Day Crew')
+    assert.deepEqual(s.b.sock.groups[0]!.participants, [MAYA, OMAR])
+    assert.deepEqual(s.got(s.b.sock.groups[0]!.id), ['Connecting you both here. Letting you folks take this ahead.'])
+    assert.deepEqual([...s.got(MAYA), ...s.got(OMAR)], [], 'nobody got it one to one')
+    await until(() => /Made the group/.test(s.me.lastReads()), 3000)
+    assert.equal(s.me.lastReads(), '📤 Made the group Race Day Crew with Maya mobile, Omar Haddad and sent the first message ✓')
+    assert.equal(s.me.askedForYes(), 1, 'asked once')
+    assert.ok((await s.assistant.results()).some(t => t.includes('Made the group Race Day Crew')), 'the assistant hears the same line')
+
+    await s.me.says('yes')
+    assert.equal(s.b.sock.groups.length, 1, 'a second yes makes nothing')
+    const again = await s.b.http('POST', '/drafts', INTRO_GROUP)
+    assert.equal(again.status, 400, 'the same group is not put up again the same day')
+    assert.match(again.body.error, /already made/)
+  } finally { await s.end() }
+})
+
+test('found by the review: group intro switched off while a group waits for his yes: his yes then makes nothing, and he is told so', async () => {
+  const s = await stage()
+  try {
+    const r = await s.b.http('POST', '/drafts', INTRO_GROUP)
+    assert.equal(r.status, 200, JSON.stringify(r.body))
+    await s.me.says('turn off group intro')
+    await until(() => /Group intro is off/.test(s.me.lastReads()), 3000)
+    await s.me.says('yes')
+    await until(() => /NOT made/.test(s.me.lastReads()), 3000)
+    assert.equal(s.b.sock.groups.length, 0, 'off is off, also for one already waiting')
+    assert.deepEqual(s.b.sock.toOthers(), [])
+    assert.equal(s.me.lastReads(), "📤 NOT made: the group Race Day Crew (Group intro is switched off on this Mac). Nothing was sent. I won't retry on my own.")
+  } finally { await s.end() }
+})
+
+test('group intro: "turn off group intro" is a bridge word; while it is off a new group is refused and settings shows it off; "turn on make groups" brings it back', async () => {
+  const s = await stage()
+  try {
+    await s.me.says('turn off group intro')
+    await until(() => /Group intro is off/.test(s.me.lastReads()), 3000)
+    assert.equal(s.me.lastReads(), 'Group intro is off.')
+    const r = await s.b.http('POST', '/drafts', INTRO_GROUP)
+    assert.equal(r.status, 400)
+    assert.match(r.body.error, /switched off on this Mac \(he can type "turn on group intro"\)/)
+    assert.ok(!s.me.reads().some(t => /New group/.test(t)), 'nothing reached his chat')
+    await s.me.says('settings')
+    await until(() => /Here's what's on/.test(s.me.lastReads()), 3000)
+    assert.match(s.me.lastReads(), /• ⬜ Group intro\n/)
+    assert.deepEqual(await s.assistant.heard(), [], 'none of it cost a model turn')
+
+    await s.me.says('turn on make groups')
+    await until(() => /Group intro is on/.test(s.me.lastReads()), 3000)
+    const back = await s.b.http('POST', '/drafts', INTRO_GROUP)
+    assert.equal(back.status, 200, JSON.stringify(back.body))
+    assert.match(s.me.lastReads(), /New group: Race Day Crew/)
+  } finally { await s.end() }
+})

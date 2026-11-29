@@ -14,12 +14,14 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { selfMsg, startBridge, tick, tmp } from './helpers.ts'
+import { selfMsg, startBridge, tick, tmp, until } from './helpers.ts'
+import { Store } from '../src/lib/store.ts'
 import { DEFAULTS, type KitSettings, parseSwitch } from '../src/lib/features.ts'
 import { addHooks, hasHooks, hookCommand, removeHooks } from '../src/lib/claude-hooks.ts'
 import { claudeHooks, detect } from '../scripts/kit-config.ts'
 import { welcomeMessages } from '../src/lib/onboarding.ts'
 import { readProduct } from '../src/lib/product.ts'
+import { leadingYes } from '../src/lib/approval.ts'
 
 const P = readProduct()
 const LENA = '15550100002@s.whatsapp.net' // "Lena Ortiz" in the test chats
@@ -90,6 +92,10 @@ async function terminal(o: { at?: number; key?: string | null; transcriptWaitMs?
       return json((await run('scripts/terminal-hook.ts', ['prompt'], env(session), JSON.stringify({ session_id: session, prompt, prompt_id: id, transcript_path: transcript(session) }))).out)
     },
     transcript: () => transcript(session),
+    /** Claude Code writes something else into this chat's record (a tool's output, a message he queued mid-turn) */
+    recordGets: (line: any) => appendFileSync(transcript(session), JSON.stringify(line) + '\n'),
+    /** the model, having read his whole message, says its yes was about the words shown */
+    earlierYes: async (code: string) => { now += 1500; return await run('scripts/message.ts', ['message', '--earlier-yes', code], env(session)) },
     marker: () => existsSync(join(dir, 'terminal', session)),
   })
   const got = (jid: string) => b.sock.toOthers().filter((s: any) => s.jid === jid).map((s: any) => s.content.text as string)
@@ -842,4 +848,666 @@ test('while testing, the hooks are never written outside a temporary folder (a s
   try {
     assert.throws(() => addHooks('/Users/someone-not-here/.claude/settings.json', '/Users/someone-not-here/.alfred'), /refusing to change/)
   } finally { if (was === undefined) delete process.env.CLAUDE_WA_NO_CONFIG; else process.env.CLAUDE_WA_NO_CONFIG = was }
+})
+
+// ============================================================================================
+// Group intro (0.4.3). His words, 28 Nov 2026, after his own assistant learnt to make a WhatsApp group on his one yes:
+// "We should also call this feature something as group intro feature. It would work really well on social media when
+// we launch Alfred properly." Then: "why is it idea dump. build it". One yes makes a new group (him as its admin) with
+// the people named, and sends its first messages in it. Ported from his assistant's stories, with made-up people.
+// ============================================================================================
+
+const FELIX_LID = '777000111@lid' // "Felix" (chat c2) in the test chats, known to WhatsApp for Mac only by his private id
+const FELIX_PHONE = '15550100044'
+const GROUP = 'Coast Trip - Lena and Felix'
+const INTRO = ['Hey both, connecting you here', 'Felix knows the coast well, he will help with the stays']
+const newGroup = (o: { members?: string[]; messages?: string[]; name?: string } = {}) =>
+  ({ items: [{ to: o.name ?? GROUP, group: { name: o.name ?? GROUP, members: o.members ?? ['Lena Ortiz', 'c2'] }, ...(o.messages === undefined ? { messages: INTRO } : o.messages.length ? { messages: o.messages } : {}) }] })
+
+test('group intro: he asks for a group; under the reply he sees its name, who goes in and the first messages; one yes makes it with both and sends them once', async () => {
+  const t = await terminal()
+  try {
+    t.b.sock.lidToPhone.set(FELIX_LID, `${FELIX_PHONE}@s.whatsapp.net`)
+    const here = t.chat()
+    const put = await here.putsUp(newGroup())
+    assert.equal(put.code, 0, put.err)
+    assert.match(put.out, new RegExp(`The group ${GROUP} is not made yet and nothing has been sent\\.`))
+    assert.match(put.out, /"yes" makes the group and sends its first messages/)
+    assert.equal(t.b.sock.groups.length, 0, 'putting it up makes nothing')
+
+    const shown = await here.replyEnds()
+    const lines = shown.systemMessage.split('\n')
+    assert.equal(lines[0], `📤 New group: ${GROUP}`)
+    assert.equal(lines[1], 'With Lena Ortiz, Felix (and you, as its admin)')
+    assert.match(shown.systemMessage, /First 2 messages in it:/)
+    for (const w of INTRO) assert.ok(shown.systemMessage.includes(`> ${w}`), `he sees "${w}"`)
+    assert.match(shown.systemMessage, /Type yes to make it and send\. Type no to drop it\.$/)
+
+    const yes = await here.heTypes('yes')
+    assert.equal(yes.systemMessage, `📤 Got your yes. Making the group ${GROUP} now.`)
+    assert.equal(t.b.sock.groups.length, 1, 'one group')
+    const g = t.b.sock.groups[0]!
+    assert.equal(g.subject, GROUP)
+    assert.deepEqual(g.participants, [LENA, `${FELIX_PHONE}@s.whatsapp.net`], 'Felix is added by his phone number, as WhatsApp\'s own apps do')
+    assert.deepEqual(t.got(g.id), INTRO, 'the first messages, in order, once, in the new group')
+    assert.deepEqual(t.got(LENA), [], 'nothing went to anyone one to one')
+    assert.equal((await here.replyEnds()).systemMessage, `📤 Made the group ${GROUP} with Lena Ortiz, Felix and sent the first 2 messages ✓`)
+    assert.ok(t.hisWhatsApp().some(m => m.includes(`Made the group ${GROUP}`)), 'his WhatsApp keeps the record')
+
+    // he types yes again, and Claude tries to put the same group up again: no second group
+    assert.deepEqual(await here.heTypes('yes'), {})
+    const again = await here.putsUp(newGroup())
+    assert.notEqual(again.code, 0)
+    assert.match(again.err, /already made/)
+    assert.equal(t.b.sock.groups.length, 1)
+  } finally { await t.end() }
+})
+
+test('group intro: "no" makes nothing and sends nothing', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    await here.putsUp(newGroup())
+    await here.replyEnds()
+    const no = await here.heTypes('no')
+    assert.match(no.systemMessage, /Dropped\. Nothing was sent/)
+    await tick(300)
+    assert.equal(t.b.sock.groups.length, 0)
+    assert.deepEqual(t.b.sock.toOthers(), [])
+  } finally { await t.end() }
+})
+
+test('group intro with no first message: his yes makes it and nothing is sent in it', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    const put = await here.putsUp(newGroup({ messages: [] }))
+    assert.equal(put.code, 0, put.err)
+    const shown = await here.replyEnds()
+    assert.ok(!/First message/.test(shown.systemMessage))
+    assert.match(shown.systemMessage, /Type yes to make it\. Type no to drop it\.$/)
+    await here.heTypes('yes')
+    assert.equal(t.b.sock.groups.length, 1)
+    assert.deepEqual(t.b.sock.toOthers(), [])
+    assert.equal((await here.replyEnds()).systemMessage, `📤 Made the group ${GROUP} with Lena Ortiz, Felix ✓`)
+  } finally { await t.end() }
+})
+
+test('group intro: someone whose privacy settings stop him adding them: the group is made, the messages go, and he is told who is missing and how to reach them', async () => {
+  const t = await terminal()
+  try {
+    t.b.sock.cannotAdd.add(LENA)
+    const here = t.chat()
+    await here.putsUp(newGroup())
+    await here.replyEnds()
+    await here.heTypes('yes')
+    const g = t.b.sock.groups[0]!
+    assert.deepEqual(t.got(g.id), INTRO)
+    const told = (await here.replyEnds()).systemMessage
+    assert.match(told, /Made the group .* and sent the first 2 messages, but Lena Ortiz is not in it: WhatsApp did not let me add them \(usually their privacy settings\)/)
+    assert.match(told, /invite link/)
+  } finally { await t.end() }
+})
+
+test('group intro: WhatsApp does not answer while making the group: nothing is sent into it, he is told to look before asking again, and the same group is not put up again', async () => {
+  const t = await terminal()
+  try {
+    t.b.bridge.sendTimeoutMs = 300
+    t.b.sock.groupHangs = true
+    const here = t.chat()
+    await here.putsUp(newGroup())
+    await here.replyEnds()
+    await here.heTypes('yes')
+    await tick(1200)
+    assert.deepEqual(t.b.sock.toOthers(), [], 'nothing sent into a group that may or may not exist')
+    const told = (await here.replyEnds()).systemMessage
+    assert.match(told, /Not sure the group .* was made/)
+    assert.match(told, /Look in your WhatsApp before asking again/)
+    const again = await here.putsUp(newGroup())
+    assert.notEqual(again.code, 0, 'a retry could make a second group')
+  } finally { await t.end() }
+})
+
+test('group intro: WhatsApp refuses to make the group: he is told, nothing is sent, nothing is retried, and asking again is allowed', async () => {
+  const t = await terminal()
+  try {
+    t.b.sock.groupRefused = 403
+    const here = t.chat()
+    await here.putsUp(newGroup())
+    await here.replyEnds()
+    await here.heTypes('yes')
+    assert.deepEqual(t.b.sock.toOthers(), [])
+    assert.match((await here.replyEnds()).systemMessage, /NOT made: the group .*not-authorized.*Nothing was sent/s)
+    // WhatsApp clearly said no, so there is no group: asking again is allowed (and needs his yes again)
+    const again = await here.putsUp(newGroup())
+    assert.equal(again.code, 0, again.err)
+  } finally { await t.end() }
+})
+
+test('group intro: a member who matches no chat, matches two, is a group, is listed twice, or too many, or a name too long: nothing is put up and the error says why', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    const r = await here.putsUp(newGroup({ members: ['Nobody Here', 'Felix', 'Book Club', 'me'] }))
+    assert.notEqual(r.code, 0)
+    assert.match(r.err, /Nobody Here/)
+    assert.match(r.err, /"Felix" matches 2 chats/)
+    assert.match(r.err, /"Book Club" is a group/)
+    const twice = await here.putsUp(newGroup({ members: ['Lena Ortiz', 'c1'] }))
+    assert.match(twice.err, /"c1" is listed twice/)
+    const name = await here.putsUp(newGroup({ name: 'x'.repeat(101) }))
+    assert.match(name.err, /over 100 characters/)
+    const many = await here.putsUp(newGroup({ members: Array.from({ length: 21 }, (_, i) => `Person ${i}`) }))
+    assert.match(many.err, /at most 20 people/)
+    assert.deepEqual(await here.replyEnds(), {}, 'nothing shown under the reply')
+    assert.equal(t.b.sock.groups.length, 0)
+  } finally { await t.end() }
+})
+
+test('group intro goes up alone and on his yes only: mixed with a message to someone else, or with a send time, nothing is put up', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    const mixed = await here.putsUp({ items: [...newGroup().items, { to: 'Lena Ortiz', messages: ['hi'] }] })
+    assert.notEqual(mixed.code, 0)
+    assert.match(mixed.err, /check of its own/)
+    const timed = await here.putsUp({ ...newGroup(), send_at: new Date(Date.now() + 3600_000).toISOString() })
+    assert.notEqual(timed.code, 0)
+    assert.match(timed.err, /not at a set time/)
+    assert.equal(t.b.sock.groups.length, 0)
+  } finally { await t.end() }
+})
+
+test('group intro: the group was made but who got in could not be read back: he is told to have a look', async () => {
+  const t = await terminal()
+  try {
+    t.b.sock.readBackFails = true
+    const here = t.chat()
+    await here.putsUp(newGroup())
+    await here.replyEnds()
+    await here.heTypes('yes')
+    const told = (await here.replyEnds()).systemMessage
+    assert.equal(told, `📤 Made the group ${GROUP} and sent the first 2 messages ✓ I asked for Lena Ortiz, Felix but could not read back who got in: have a look in your WhatsApp.`)
+  } finally { await t.end() }
+})
+
+test('group intro: WhatsApp makes the group but its answer is lost (what Baileys does on a timeout); the bridge finds the group, sends the messages once and says Made', async () => {
+  const t = await terminal()
+  try {
+    t.b.sock.groupAnswerLost = true
+    const here = t.chat()
+    await here.putsUp(newGroup())
+    await here.replyEnds()
+    await here.heTypes('yes')
+    await tick(300)
+    assert.equal(t.b.sock.groups.length, 1)
+    assert.deepEqual(t.got(t.b.sock.groups[0]!.id), INTRO)
+    assert.match((await here.replyEnds()).systemMessage, /^📤 Made the group .* ✓$/)
+  } finally { await t.end() }
+})
+
+test('group intro: the same group waiting on his phone and put up in a Claude Code chat; the newer replaces the older, so his phone yes makes nothing and one group is made', async () => {
+  const t = await terminal()
+  try {
+    const phone = await t.b.http('POST', '/drafts', newGroup({ messages: ['hi all'] }))
+    assert.equal(phone.status, 200, JSON.stringify(phone.body))
+    const here = t.chat()
+    await here.putsUp(newGroup())
+    await here.replyEnds()
+    await here.heTypes('yes')
+    t.b.sock.emit('messages.upsert', { type: 'notify', messages: [selfMsg('HIS-PHONE-YES', 'yes', { ts: Math.floor(Date.now() / 1000) + 60 })] })
+    await tick(500)
+    assert.equal(t.b.sock.groups.length, 1, 'one group')
+    assert.deepEqual(t.b.sock.toOthers().map((s: any) => s.content.text), INTRO, 'only the Claude Code chat\'s went')
+  } finally { await t.end() }
+})
+
+test('group intro: two first messages and the second fails; he reads that the first went and the second did not', async () => {
+  const t = await terminal()
+  try {
+    t.b.sock.failOnText.add(INTRO[1]!)
+    const here = t.chat()
+    await here.putsUp(newGroup())
+    await here.replyEnds()
+    await here.heTypes('yes')
+    assert.deepEqual(t.got(t.b.sock.groups[0]!.id), [INTRO[0]])
+    const told = (await here.replyEnds()).systemMessage
+    assert.match(told, /^📤 Made the group .* with Lena Ortiz, Felix ✓\n✗ Message 2 of 2 was NOT sent \(the ones before it went\)\. I won't retry on my own\.$/)
+  } finally { await t.end() }
+})
+
+test('group intro: WhatsApp lists a member by private id only; he is not reported missing', async () => {
+  const t = await terminal()
+  try {
+    t.b.sock.lidToPhone.set(FELIX_LID, `${FELIX_PHONE}@s.whatsapp.net`)
+    t.b.sock.listedByLid.set(`${FELIX_PHONE}@s.whatsapp.net`, FELIX_LID)
+    t.b.sock.listedByLid.set(LENA, '999000555@lid') // Lena: shown by an id the link can map back
+    t.b.sock.lidToPhone.set('999000555@lid', '15550100002:3@s.whatsapp.net')
+    const here = t.chat()
+    await here.putsUp(newGroup())
+    await here.replyEnds()
+    await here.heTypes('yes')
+    assert.equal((await here.replyEnds()).systemMessage, `📤 Made the group ${GROUP} with Lena Ortiz, Felix and sent the first 2 messages ✓`)
+  } finally { await t.end() }
+})
+
+test('group intro from a chat in the Claude app: the group goes to his WhatsApp for his yes, nothing is made before it, and one yes there makes it', async () => {
+  const t = await terminal()
+  try {
+    const r = await t.chat().putsUp(newGroup(), APP)
+    assert.equal(r.code, 0, r.err)
+    assert.match(r.out, new RegExp(`^Put up on their WhatsApp for their yes \\(ref [A-Z0-9]+\\), because a chat in the Claude app can't show that they typed the yes\\. The group ${GROUP} is not made yet and nothing has been sent\\.`))
+    const shown = t.hisWhatsApp().filter(m => m.includes(`📤 *New group: ${GROUP}*`))
+    assert.equal(shown.length, 1, 'the check is in his Message yourself chat, once')
+    assert.match(shown[0]!, /With Lena Ortiz, Felix \(and you, as its admin\)/)
+    assert.match(shown[0]!, /From a Claude chat on your Mac/)
+    assert.match(shown[0]!, /Say \*yes\* to make it and send\.$/)
+    assert.equal(t.b.sock.groups.length, 0)
+    await onPhone(t, 'yes')
+    await until(() => t.hisWhatsApp().some(m => m.includes('Made the group')), 3000)
+    assert.equal(t.b.sock.groups.length, 1)
+    assert.deepEqual(t.got(t.b.sock.groups[0]!.id), INTRO)
+    const ref = r.out.match(/ref ([A-Z0-9]+)/)![1]!
+    const st = await run('scripts/message.ts', ['message', '--status', ref], { CLAUDE_WA_STATE: t.dir, CLAUDE_WA_PORT: String(t.b.port) })
+    assert.match(st.out, new RegExp(`^Made the group ${GROUP} on their yes\\.`))
+    await onPhone(t, 'yes', 120)
+    assert.equal(t.b.sock.groups.length, 1, 'a second yes makes nothing')
+  } finally { await t.end() }
+})
+
+test('group intro switched off: a new group is refused from a Claude Code chat, from the Claude app and from the assistant; a plain message still goes up', async () => {
+  const t = await terminal({ features: { ...DEFAULTS, features: { ...DEFAULTS.features, groupIntro: false } } })
+  try {
+    const here = t.chat()
+    const r = await here.putsUp(newGroup())
+    assert.notEqual(r.code, 0)
+    assert.match(r.err, /making new groups is switched off on this Mac \(he can type "turn on group intro"\)/)
+    const app = await t.chat(OTHER).putsUp(newGroup(), APP)
+    assert.notEqual(app.code, 0)
+    assert.match(app.err, /switched off/)
+    const own = await t.b.http('POST', '/drafts', newGroup())
+    assert.equal(own.status, 400)
+    assert.match(own.body.error, /turn on group intro/)
+    assert.equal(t.b.sock.groups.length, 0)
+    assert.ok(!t.hisWhatsApp().some(m => /New group/.test(m)), 'nothing reached his chat')
+    const plain = await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })
+    assert.equal(plain.code, 0, plain.err)
+    assert.equal(parseSwitch('turn off group intro')?.feature, 'groupIntro')
+  } finally { await t.end() }
+})
+
+test('group intro: making the group was cut off by a restart: he is told it may exist and to look before asking again; it is not made again', async () => {
+  const dir = tmp()
+  const st = new Store(join(dir, 'bridge.sqlite3'))
+  st.insertDraft({ code: 'GCUT', status: 'sending', createdAt: Date.now(), previewAt: Date.now(), previewMsgId: 'P', approvedByMsgId: 'G',
+    items: [{ kind: 'group', to: GROUP, chatRef: 'newgroup:x', jid: '', name: GROUP, isGroup: true, members: [{ name: 'Lena Ortiz', chatRef: 'c1', jid: LENA }], messages: ['hi'] }] })
+  st.close()
+  const b = await startBridge({ dir })
+  try {
+    assert.equal(b.bridge.store.getDraft('GCUT')!.status, 'partial')
+    await until(() => b.sock.toSelf().some(m => /cut off/.test(m.content.text)))
+    assert.match(b.sock.toSelf().map(m => m.content.text).join('\n'), new RegExp(`📤 Making the group ${GROUP} was cut off by a restart, so I can't tell whether it exists or its first message went\\. Look in your WhatsApp before asking again\\. I won't retry on my own\\.`))
+    assert.equal(b.sock.groups.length, 0, 'never made again by itself')
+    assert.ok(b.bridge.store.groupAlreadyMade('newgroup:x', Date.now() - 3600_000), 'and the same group is not put up again for a day')
+  } finally { await b.bridge.stop() }
+})
+
+// ============================================================================================
+// A yes that says more. His words, 28 Nov 2026, with a group waiting under the reply in his own assistant: "send it.
+// why is it idea dump. build it". The hook let it go because his yes came with more words, and the only road left was
+// showing him the same words again for a second yes: the double confirmation he has asked many times never to see.
+// Ported from his assistant (6ce4f1e, with its fresh review's stories). In Alfred the road is `message --earlier-yes`
+// (`"again": true` already means "put up words he passed over, because he asked").
+// ============================================================================================
+
+const refOf = (out: string) => /\(ref ([A-Z0-9]{4})\)/.exec(out)![1]!
+const LONG_YES = 'send it. why is it idea dump. build it'
+
+test('"send it. why is it idea dump. build it": nothing goes by itself; Claude says it was his yes and it goes once, no second ask', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    const code = refOf((await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })).out)
+    await here.replyEnds()
+    const r = await here.heTypes(LONG_YES)
+    assert.deepEqual(t.got(LENA), [], 'the bridge does not decide it by itself')
+    assert.equal(r.systemMessage, undefined, 'no "Not sent" line: Claude reads the rest first')
+    assert.match(r.hookSpecificOutput.additionalContext, new RegExp(`message --earlier-yes ${code}$`))
+    assert.ok(!/put it up again/.test(r.hookSpecificOutput.additionalContext), 'no road to a second ask')
+    const a = await here.earlierYes(code)
+    assert.equal(a.code, 0, a.err)
+    assert.match(a.out, /^Done on their yes/)
+    assert.deepEqual(t.got(LENA), ['hi lena'], 'it went, once')
+    assert.equal((await here.replyEnds()).systemMessage, SENT, 'he reads how it went under the reply')
+    assert.notEqual((await here.earlierYes(code)).code, 0, 'a second --earlier-yes sends nothing')
+    assert.deepEqual(t.got(LENA), ['hi lena'])
+  } finally { await t.end() }
+})
+
+test('a yes that says more, on a new group: Claude saying so makes the group and sends the intro', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    const code = refOf((await here.putsUp(newGroup())).out)
+    await here.replyEnds()
+    await here.heTypes(LONG_YES)
+    assert.equal(t.b.sock.groups.length, 0)
+    assert.equal((await here.earlierYes(code)).code, 0)
+    assert.equal(t.b.sock.groups.length, 1)
+    assert.deepEqual(t.got(t.b.sock.groups[0]!.id), INTRO)
+    assert.match((await here.replyEnds()).systemMessage, /^📤 Made the group /)
+  } finally { await t.end() }
+})
+
+test('a yes that goes on to ask for a change ("send it. but change lena to lenu") can never be used: corrected words are the road', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    const code = refOf((await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })).out)
+    await here.replyEnds()
+    const r = await here.heTypes('send it. but change lena to lenu')
+    assert.equal(r.systemMessage, NOT_SENT, 'let go, and he is told so in one line, as for any answer that is not a yes')
+    assert.ok(!/earlier-yes/.test(r.hookSpecificOutput?.additionalContext ?? ''))
+    const e = await here.earlierYes(code)
+    assert.notEqual(e.code, 0)
+    assert.match(e.err, /his answer to it was not a yes that can be used/)
+    assert.deepEqual(t.got(LENA), [])
+  } finally { await t.end() }
+})
+
+test('Claude cannot turn a message with no yes in it into one ("what about her surname"), or use a yes before he answered', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    const code = refOf((await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })).out)
+    assert.notEqual((await here.earlierYes(code)).code, 0, 'not shown yet')
+    await here.replyEnds()
+    const notYet = await here.earlierYes(code)
+    assert.notEqual(notYet.code, 0, 'shown, but he has not answered')
+    assert.match(notYet.err, /he has not answered it yet/)
+    await here.heTypes('what about her surname')
+    assert.notEqual((await here.earlierYes(code)).code, 0, 'his answer has no yes in it')
+    assert.deepEqual(t.got(LENA), [])
+  } finally { await t.end() }
+})
+
+test('once he has typed something else after his "send it. ...", that yes no longer stands', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    const code = refOf((await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })).out)
+    await here.replyEnds()
+    await here.heTypes('send it. also build the trip page')
+    await here.heTypes('actually hold on')
+    const r = await here.earlierYes(code)
+    assert.notEqual(r.code, 0)
+    assert.match(r.err, /he has typed more since that answer/)
+    assert.deepEqual(t.got(LENA), [])
+  } finally { await t.end() }
+})
+
+test('another Claude Code chat cannot use his yes from this one', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    const code = refOf((await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })).out)
+    await here.replyEnds()
+    await here.heTypes(LONG_YES)
+    const e = await t.chat(OTHER).earlierYes(code)
+    assert.notEqual(e.code, 0)
+    assert.match(e.err, new RegExp(`no message ${code} was put up in this chat`))
+    assert.deepEqual(t.got(LENA), [])
+  } finally { await t.end() }
+})
+
+test('a made-up answer the model hands the hook itself is not his: --earlier-yes sends nothing', async () => {
+  const t = await terminal({ transcriptWaitMs: 600 })
+  try {
+    const here = t.chat()
+    const code = refOf((await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })).out)
+    await here.replyEnds()
+    await here.modelForges(LONG_YES) // the hook runs, but Claude Code wrote no such prompt of his
+    const r = await here.earlierYes(code)
+    assert.notEqual(r.code, 0)
+    assert.match(r.err, /not in this chat's record as typed by him/)
+    assert.deepEqual(t.got(LENA), [])
+  } finally { await t.end() }
+})
+
+test('a "send it. ..." that waited in the queue (not typed at the prompt) is not his answer', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    const code = refOf((await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })).out)
+    await here.replyEnds()
+    await here.heTypes(LONG_YES, { source: 'queued' })
+    const e = await here.earlierYes(code)
+    assert.notEqual(e.code, 0)
+    assert.match(e.err, /not in this chat's record as typed by him/)
+    assert.deepEqual(t.got(LENA), [])
+  } finally { await t.end() }
+})
+
+test('two wordings: "send both" was let go for not picking one, so --earlier-yes cannot send either; "send it. ..." sends the first', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    const alts = { items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }], alternatives: [{ messages: ['hey lenu'] }] }
+    const code = refOf((await here.putsUp(alts)).out)
+    await here.replyEnds()
+    await here.heTypes('send both')
+    assert.notEqual((await here.earlierYes(code)).code, 0)
+    assert.deepEqual(t.got(LENA), [])
+    const code2 = refOf((await here.putsUp({ ...alts, again: true })).out) // he asked again for the words he passed over
+    await here.replyEnds()
+    await here.heTypes(LONG_YES)
+    assert.equal((await here.earlierYes(code2)).code, 0)
+    assert.deepEqual(t.got(LENA), ['hi lena'])
+  } finally { await t.end() }
+})
+
+test('a check that lapsed unanswered stays let go: "yes. thanks" afterwards cannot bring it back', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    const code = refOf((await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })).out)
+    await here.replyEnds()
+    await t.clock.passes(7 * 3600_000)
+    await here.heTypes('yes. thanks')
+    const e = await here.earlierYes(code)
+    assert.notEqual(e.code, 0)
+    assert.match(e.err, /his answer to it was not a yes that can be used/)
+    assert.deepEqual(t.got(LENA), [])
+  } finally { await t.end() }
+})
+
+test('corrected words went up after his "send it. ...": the old ones stay let go, and his yes to the new ones sends them once', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    const code = refOf((await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })).out)
+    await here.replyEnds()
+    await here.heTypes(LONG_YES)
+    await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena!'] }] })
+    const r = await here.earlierYes(code)
+    assert.notEqual(r.code, 0)
+    assert.match(r.err, /newer words were put up in this chat/)
+    await here.replyEnds()
+    await here.heTypes('yes')
+    assert.deepEqual(t.got(LENA), ['hi lena!'], 'once, the corrected words')
+  } finally { await t.end() }
+})
+
+test('Claude puts the very same words up again instead: refused, and told that his earlier yes is the road, not a second ask', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    const code = refOf((await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })).out)
+    await here.replyEnds()
+    await here.heTypes(LONG_YES)
+    const r = await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })
+    assert.notEqual(r.code, 0)
+    assert.match(r.err, new RegExp(`opened with a yes\\. If that yes was about them, send them on it with: message --earlier-yes ${code}`))
+    assert.equal((await here.earlierYes(code)).code, 0)
+    assert.deepEqual(t.got(LENA), ['hi lena'], 'once, never asked twice')
+  } finally { await t.end() }
+})
+
+test('the same words waiting on his WhatsApp: --earlier-yes sends nothing, so one yes cannot make two sends', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    const code = refOf((await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })).out)
+    await here.replyEnds()
+    await here.heTypes(LONG_YES)
+    const phone = await t.b.http('POST', '/drafts', { items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })
+    assert.equal(phone.status, 200, JSON.stringify(phone.body))
+    const r = await here.earlierYes(code)
+    assert.notEqual(r.code, 0)
+    assert.match(r.err, /already waiting or gone elsewhere/)
+    assert.deepEqual(t.got(LENA), [])
+  } finally { await t.end() }
+})
+
+test('a long turn of tool output after his "send it. ..." does not hide what he typed next', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    const big = { type: 'user', sessionId: HERE, message: { role: 'user', content: [{ type: 'tool_result', content: 'x'.repeat(1_200_000) }] } }
+    const code = refOf((await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })).out)
+    await here.replyEnds()
+    await here.heTypes(LONG_YES)
+    here.recordGets(big)
+    here.recordGets(big)
+    await here.heTypes('yes. go on with the build') // a later prompt, after the big output: his first answer no longer stands
+    const e = await here.earlierYes(code)
+    assert.notEqual(e.code, 0)
+    assert.match(e.err, /he has typed more since that answer/)
+    assert.deepEqual(t.got(LENA), [])
+  } finally { await t.end() }
+})
+
+test('his "send it. ..." stays usable behind a long turn of tool output', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    const code = refOf((await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })).out)
+    await here.replyEnds()
+    await here.heTypes(LONG_YES)
+    for (let i = 0; i < 3; i++) here.recordGets({ type: 'user', sessionId: HERE, message: { role: 'user', content: [{ type: 'tool_result', content: 'x'.repeat(600_000) }] } })
+    assert.equal((await here.earlierYes(code)).code, 0)
+    assert.deepEqual(t.got(LENA), ['hi lena'])
+  } finally { await t.end() }
+})
+
+test('a message he queued while the turn ran ("wait, don\'t send it") counts as typing more: --earlier-yes sends nothing', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    const code = refOf((await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })).out)
+    await here.replyEnds()
+    await here.heTypes(LONG_YES)
+    // the shape Claude Code really writes for a message queued mid-turn (found by the review, checked on real records):
+    // the origin sits inside the attachment, not at the top of the line
+    here.recordGets({ type: 'attachment', sessionId: HERE, attachment: { type: 'queued_command', prompt: "wait, don't send it", commandMode: 'prompt', origin: { kind: 'human' } } })
+    const e = await here.earlierYes(code)
+    assert.notEqual(e.code, 0)
+    assert.match(e.err, /he has typed more since that answer/)
+    assert.match(e.err, /put the same words up again with "again": true/, 'and the way out, if he still wants it')
+    assert.deepEqual(t.got(LENA), [])
+  } finally { await t.end() }
+})
+
+test('a background task\'s notification queued after his "send it. ..." is not him typing more: it still goes on his yes', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    const code = refOf((await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })).out)
+    await here.replyEnds()
+    await here.heTypes(LONG_YES)
+    here.recordGets({ type: 'attachment', sessionId: HERE, attachment: { type: 'queued_command', prompt: '<task-notification>done</task-notification>', commandMode: 'task-notification', origin: { kind: 'task-notification' } } })
+    assert.equal((await here.earlierYes(code)).code, 0)
+    assert.deepEqual(t.got(LENA), ['hi lena'])
+  } finally { await t.end() }
+})
+
+test('found by the review: once his earlier yes no longer stands, Claude is not sent round in a circle; the words go up again only with "again": true', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    const code = refOf((await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })).out)
+    await here.replyEnds()
+    await here.heTypes(LONG_YES)
+    await here.heTypes('also, how long will the build take') // his yes no longer stands
+    const e = await here.earlierYes(code)
+    assert.match(e.err, /he has typed more since that answer[\s\S]*"again": true/)
+    const same = await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })
+    assert.notEqual(same.code, 0)
+    assert.doesNotMatch(same.err, /earlier-yes/, 'not pointed back at a yes that cannot be used')
+    assert.match(same.err, /if he did ask, add "again": true/)
+    const asked = await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }], again: true })
+    assert.equal(asked.code, 0, asked.err)
+    await here.replyEnds()
+    await here.heTypes('yes')
+    assert.deepEqual(t.got(LENA), ['hi lena'], 'once, on his new yes')
+  } finally { await t.end() }
+})
+
+test('found by the review: a group from the Claude app that WhatsApp refused: --status says it was not made, not "only part of it went"', async () => {
+  const t = await terminal()
+  try {
+    t.b.sock.groupRefused = 403
+    const r = await t.chat().putsUp(newGroup(), APP)
+    const ref = r.out.match(/ref ([A-Z0-9]+)/)![1]!
+    await onPhone(t, 'yes')
+    await until(() => t.hisWhatsApp().some(m => m.includes('NOT made')), 3000)
+    const st = await run('scripts/message.ts', ['message', '--status', ref], { CLAUDE_WA_STATE: t.dir, CLAUDE_WA_PORT: String(t.b.port) })
+    assert.match(st.out, new RegExp(`^The group ${GROUP} was not made, and nothing was sent: they were told on WhatsApp\\.`))
+    assert.equal(t.b.sock.groups.length, 0)
+  } finally { await t.end() }
+})
+
+test('"send it. ..." typed before the words were on his screen is not kept as his yes', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    const code = refOf((await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })).out)
+    await here.replyEnds()
+    await here.heTypes('send it. then fix the tests', { gapMs: 200 })
+    const e = await here.earlierYes(code)
+    assert.notEqual(e.code, 0)
+    assert.match(e.err, /he has not answered it yet/)
+    assert.deepEqual(t.got(LENA), [])
+  } finally { await t.end() }
+})
+
+test('a message set for later: "send it now. ..." changes its time, so --earlier-yes cannot use it', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    const at = new Date(Date.now() + 3 * 3600_000).toISOString()
+    const code = refOf((await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }], send_at: at })).out)
+    await here.replyEnds()
+    await here.heTypes('send it now. why is it idea dump')
+    const e = await here.earlierYes(code)
+    assert.notEqual(e.code, 0)
+    assert.match(e.err, /his answer to it was not a yes that can be used/)
+    assert.deepEqual(t.got(LENA), [])
+  } finally { await t.end() }
+})
+
+test('message from your Claude switched off: --earlier-yes is refused like every other route of it', async () => {
+  const t = await terminal({ features: { ...DEFAULTS, features: { ...DEFAULTS.features, fromClaude: false } } })
+  try {
+    const r = await t.chat().earlierYes('ABCD')
+    assert.notEqual(r.code, 0)
+    assert.match(r.err, /switched off/)
+  } finally { await t.end() }
+})
+
+test('which openings with a yes can be used: only when the rest neither takes it back nor changes, picks or times the words', () => {
+  for (const t of [LONG_YES, 'yes go\nalso build the trip page', 'send it. and then push the PR']) assert.ok(leadingYes(t), t)
+  for (const t of ['send it. nvm', 'send it. nah', 'send it. never mind', 'send it. forget it', 'send it. scratch that', 'send it. jk', 'send it. make it hey lenu',
+    'send it. add her surname', 'send it. fix her name', 'send it. lekin naam badlo', 'send it. tomorrow 9am', 'send it. the second one', 'send it. go with 2',
+    'send it. but change the time', 'send it. actually wait', 'send it? and build', 'ok. build it', 'send it']) assert.equal(leadingYes(t), null, t)
 })

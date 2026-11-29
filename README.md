@@ -18,6 +18,8 @@ Claude sets it up right there, in that chat. Your browser shows a code. You scan
 2. **Messages people for you, and briefs you every morning.** It writes the message, shows you the exact words, and sends only after your yes. At 9 it tells you what's waiting on you.
 3. **Talks to your Claude and Codex agents.** "What are my agents doing?" lists them, one line each. It pings you when one finishes or waits for you, and passes them your messages.
 
+**New in 0.4.3: group intro.** "Make a group with Sam and Lena to introduce them": you see the group's name, who goes in and its first message, and one yes makes it, with you as its admin. If WhatsApp won't let it add someone (their privacy settings), it tells you who.
+
 **New in 0.4.2: set it up from the Claude app, and WhatsApp someone from it.** Paste the line above into a chat. Claude adds what your Mac is missing and links WhatsApp, with no Terminal. Ask Claude in an app chat to message someone: the exact words come to your Message yourself chat, and your yes there sends them. Your Claude Code also gets a small Alfred skill, so every chat knows what Alfred is and how to use it.
 
 **New in 0.4.0: message from your Claude.** In any Claude Code chat in Terminal on your Mac, ask Claude to WhatsApp someone. It puts the exact words under its reply, and your typed yes sends them. Anything else and nothing goes; it tells you once and doesn't ask again. For this it adds two small hooks to your Claude Code; `turn off message from your claude` (in WhatsApp) takes them out.

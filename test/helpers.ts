@@ -36,6 +36,8 @@ export class FakeSock implements SockLike {
   sent: { jid: string; content: any; opts?: any; id: string }[] = []
   presence: string[] = []
   failFor = new Set<string>()
+  /** sends of exactly this text fail */
+  failOnText = new Set<string>()
   inFlight = 0
   maxInFlight = 0
   delayMs = 0
@@ -47,7 +49,7 @@ export class FakeSock implements SockLike {
     this.maxInFlight = Math.max(this.maxInFlight, this.inFlight)
     try {
       if (this.delayMs) await new Promise(r => setTimeout(r, this.delayMs))
-      if (this.failFor.has(jid)) throw new Error('boom')
+      if (this.failFor.has(jid) || this.failOnText.has(content?.text)) throw new Error('boom')
       const id = `OUT${++this.n}`
       this.sent.push({ jid, content, opts, id })
       return { key: { id, remoteJid: jid, fromMe: true } }
@@ -61,6 +63,41 @@ export class FakeSock implements SockLike {
   chatMods: { jid: string; mod: any }[] = []
   async readMessages(keys: any[]) { this.reads.push({ keys }) }
   async chatModify(mod: any, jid: string) { this.chatMods.push({ jid, mod }) }
+  // ---- group intro: Baileys' group calls, the way WhatsApp answers them ----
+  /** groups made: name, the jids asked for, the new group's jid */
+  groups: { subject: string; participants: string[]; id: string }[] = []
+  /** jids whose privacy settings don't let him add them (WhatsApp still answers "made") */
+  cannotAdd = new Set<string>()
+  /** private ids the link knows the phone number of */
+  lidToPhone = new Map<string, string>()
+  /** WhatsApp says no: Baileys throws a Boom carrying the error node's code as a number */
+  groupRefused: number | null = null
+  /** no answer and nothing made */
+  groupHangs = false
+  /** WhatsApp makes the group but the answer is lost: Baileys' query times out quietly and groupCreate throws a plain error */
+  groupAnswerLost = false
+  readBackFails = false
+  /** the group's info lists these members (phone jid -> private id) by private id only, with no phone number */
+  listedByLid = new Map<string, string>()
+  signalRepository = { lidMapping: { getPNForLID: async (lid: string) => this.lidToPhone.get(lid) ?? null } }
+  async groupCreate(subject: string, participants: string[]) {
+    if (this.groupHangs) await new Promise(() => {})
+    if (this.groupRefused) throw Object.assign(new Error('not-authorized'), { isBoom: true, data: this.groupRefused })
+    const id = `1203630000000000${90 + this.groups.length}@g.us`
+    this.groups.push({ subject, participants, id })
+    if (this.groupAnswerLost) throw Object.assign(new Error('Invalid group metadata response: missing <group> node'), { isBoom: true })
+    // like WhatsApp: the create answer lists everyone asked for, even those it could not add
+    return { id, participants: [{ id: SELF_JID }, ...participants.map(p => ({ id: p }))] }
+  }
+  async groupMetadata(id: string) {
+    if (this.readBackFails) throw new Error('item-not-found')
+    const g = this.groups.find(x => x.id === id)!
+    return { id, participants: [{ id: SELF_JID }, ...g.participants.filter(p => !this.cannotAdd.has(p)).map(p => ({ id: this.listedByLid.get(p) ?? p }))] }
+  }
+  async groupFetchAllParticipating() {
+    const now = Math.floor(Date.now() / 1000)
+    return Object.fromEntries(this.groups.map(g => [g.id, { id: g.id, subject: g.subject, creation: now, owner: SELF_JID }]))
+  }
   end() {}
   /** what reached people other than him */
   toOthers() { return this.sent.filter(s => s.jid !== SELF_JID && !s.content.react) }

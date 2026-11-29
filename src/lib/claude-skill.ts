@@ -44,6 +44,7 @@ export function isOurSkill(dir: string, p: Product = PRODUCT): boolean {
 export const SKILL_LINES: Record<Feature, string> = {
   headsUp: 'every morning at 9, a short WhatsApp note on what is waiting on them',
   sendChecks: 'in WhatsApp, "tell Sam I\'m running late": it shows the exact words and sends them only after their yes',
+  groupIntro: '"make a group with Sam and Lena": a new WhatsApp group to introduce people, made (them as its admin) with its first message only after their yes',
   fromClaude: 'from any Claude chat on this Mac: in Terminal they say yes right in the chat, in the Claude app the words wait for their yes on WhatsApp (see "Message someone" below)',
   history: 'search and read their WhatsApp chats ("what did Sam say about Friday?"); needs WhatsApp for Mac and one Mac switch',
   tidy: 'archive, mute or pin a chat, quote-reply and forward, just by asking in WhatsApp',

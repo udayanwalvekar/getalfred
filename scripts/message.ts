@@ -12,11 +12,18 @@
 //   <name> message --me "text"       to their own WhatsApp (Message yourself): nobody else gets it, no yes needed
 //   <name> chats NAME                the exact chat names that match (people and groups)
 //   <name> message --status [REF]    what became of words put up for their yes on WhatsApp (no ref: the recent ones)
+//   <name> message --earlier-yes REF their answer in this chat opened with a yes and went on about other things ("send
+//                                    it. why is it idea dump. build it"): only when you are told to, and only if that yes
+//                                    was about these words; it goes on that yes, no second ask
 //
 // Optional fields: "note" (one line shown above the words, sent to nobody), "send_at" (ISO time with an offset: their
 // one yes approves it and it goes then), "alternatives" ([{"messages":[...]}], other wordings they pick by number),
 // "again": true (only when they asked for words they had passed over to be put up again). Items can also be
 // {"to","react":{...}}, {"to","read":true} or {"to","file":"/full/path","caption":"..."}, as in the WhatsApp send check.
+//
+// Group intro (a new group to introduce people, with "Group intro" on): one item, alone, never at a set time:
+//   <name> message '{"items":[{"to":"Group name","group":{"name":"Group name","members":["Exact Name","Exact Name"]},"messages":["first message in it"]}]}'
+// They see the group's name, who goes in (and them, as its admin) and the first messages; one yes makes it and sends them.
 
 import { readFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -52,6 +59,7 @@ let mode = argv[0] === 'chats' ? 'chats' : 'send'
 let rest = argv.slice(1)
 if (mode === 'send' && rest[0] === '--me') { mode = 'me'; rest = rest.slice(1) }
 if (mode === 'send' && rest[0] === '--status') { mode = 'status'; rest = rest.slice(1) }
+if (mode === 'send' && rest[0] === '--earlier-yes') { mode = 'earlier'; rest = rest.slice(1) }
 if ((['-h', '--help', 'help'].includes(rest[0] ?? '') && mode !== 'me') || (mode === 'send' && !rest.length && process.stdin.isTTY)) { process.stdout.write(HELP); process.exit(0) }
 // the assistant's own session has its own send check (on WhatsApp): this is for the person's other Claude Code chats
 if (process.env.CLAUDE_WA_ASSISTANT === '1') die('this is the assistant\'s own session: use send_check (he answers on WhatsApp).')
@@ -82,6 +90,21 @@ if (mode === 'status') {
   process.exit(0)
 }
 
+if (mode === 'earlier') {
+  // their answer opened with a yes and went on ("send it. why is it idea dump. build it"): the bridge checks it is
+  // theirs, typed in this chat right after the words, with nothing typed since, then sends as if they had typed "yes"
+  const session = process.env.CLAUDE_CODE_SESSION_ID ?? ''
+  const code = String(rest[0] ?? '').trim().toUpperCase()
+  if (!/^[A-Z0-9]{3,8}$/.test(code)) die('give the ref it printed: message --earlier-yes REF')
+  if (!session || (process.env.CLAUDE_CODE_ENTRYPOINT ?? 'cli') !== 'cli') die('only in the Claude Code chat in Terminal where the words were shown.')
+  const out = await bridge('POST', '/terminal/earlier-yes', { code, session })
+  // the Stop hook looks only in chats with a marker: it shows how it went under the reply
+  mkdirSync(join(STATE_DIR, 'terminal'), { recursive: true, mode: 0o700 })
+  writeFileSync(join(STATE_DIR, 'terminal', session), JSON.stringify({ code, to: out.to ?? '', at: Date.now() }) + '\n', { mode: 0o600 })
+  console.log(`Done on their yes (ref ${code}). Claude Code shows them how it went under your reply when it ends: don't say it went, and don't repeat it.`)
+  process.exit(0)
+}
+
 if (mode === 'me') {
   const text = rest.join(' ').trim() || (process.stdin.isTTY ? '' : readFileSync(0, 'utf8').trim())
   if (!text) die('give the text: message --me "text"')
@@ -98,6 +121,9 @@ try { req = JSON.parse(arg ?? readFileSync(0, 'utf8')) } catch (e) { die(`the ar
 if (!Array.isArray(req?.items) || !req.items.length) die('give "items": [{"to": "exact chat name", "messages": ["..."]}]')
 const body = { items: req.items, note: req.note, sendAt: req.send_at ?? req.sendAt, alternatives: req.alternatives, again: req.again === true }
 const to = [...new Set(req.items.map((i: any) => String(i.to)))].join(', ')
+// group intro: nothing is made until their yes, and the words go to nobody before then
+const isGroup = req.items.some((i: any) => i?.group != null)
+const nothingYet = isGroup ? `The group ${to} is not made yet and nothing has been sent.` : `Nothing has been sent to ${to}.`
 
 /**
  * The phone check: the words go to their own WhatsApp, and their one yes there sends them. For every chat that can't
@@ -107,7 +133,7 @@ const to = [...new Set(req.items.map((i: any) => String(i.to)))].join(', ')
 async function phone(why: string): Promise<never> {
   const out = await bridge('POST', '/terminal/phone', { ...body, session })
   process.stdout.write([
-    `Put up on their WhatsApp for their yes (ref ${out.code}), because ${why}. Nothing has been sent to ${to}.`,
+    `Put up on their WhatsApp for their yes (ref ${out.code}), because ${why}. ${nothingYet}`,
     'Their own "Message yourself" chat now shows them these exact words:',
     '',
     out.preview,
@@ -136,11 +162,11 @@ mkdirSync(join(STATE_DIR, 'terminal'), { recursive: true, mode: 0o700 })
 writeFileSync(join(STATE_DIR, 'terminal', session), JSON.stringify({ code: out.code, to, at: Date.now() }) + '\n', { mode: 0o600 })
 
 process.stdout.write([
-  `Put up for their yes in this chat (ref ${out.code}). Nothing has been sent.`,
+  `Put up for their yes in this chat (ref ${out.code}). ${isGroup ? `The group ${to} is not made yet and nothing has been sent.` : 'Nothing has been sent.'}`,
   'When your reply ends, Claude Code shows them these exact words under it:',
   '',
   out.preview,
   '',
-  `End your reply now. Don't paste the words again, and don't ask or offer anything else in this reply: their next message is read as the answer. "yes" sends it, "no" drops it, and anything else leaves it unsent (they are told so in one line; then don't put it up again unless they ask). ${PRODUCT.title} tells them what happened; don't repeat it.`,
+  `End your reply now. Don't paste the words again, and don't ask or offer anything else in this reply: their next message is read as the answer. "yes" ${isGroup ? 'makes the group and sends its first messages' : 'sends it'}, "no" drops it, and anything else leaves it unsent (they are told so in one line; then don't put it up again unless they ask). ${PRODUCT.title} tells them what happened; don't repeat it.`,
   '',
 ].join('\n'))

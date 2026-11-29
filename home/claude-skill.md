@@ -1,6 +1,6 @@
 ---
 name: {{SKILL_NAME}}
-description: {{TITLE}}, the WhatsApp assistant on this Mac (Claude Code in the person's WhatsApp). Use it whenever they mention {{TITLE}}, ask to WhatsApp or message someone, ask whether {{TITLE}} is running or working, want a part of it switched on or off (the morning brief, people notes, talk for me and the rest), ask what it can do or what is new, or want to fix it, link WhatsApp again or remove it.
+description: {{TITLE}}, the WhatsApp assistant on this Mac (Claude Code in the person's WhatsApp). Use it whenever they mention {{TITLE}}, ask to WhatsApp or message someone or make a WhatsApp group to introduce people, ask whether {{TITLE}} is running or working, want a part of it switched on or off (the morning brief, people notes, talk for me and the rest), ask what it can do or what is new, or want to fix it, link WhatsApp again or remove it.
 ---
 {{MARKER}}
 
@@ -25,6 +25,9 @@ description: {{TITLE}}, the WhatsApp assistant on this Mac (Claude Code in the p
 - Did it go? `{{CLI}} message --status` lists the recent ones (or `--status REF`, with the ref it printed). Say the answer in plain words.
 - To their own WhatsApp only (nobody else gets it): `{{CLI}} message --me "text"`.
 - A send time, other wordings, a file: `{{CLI}} message --help`.
+<!-- feature: groupIntro -->
+- **Group intro**, a new group to introduce people ("make a group with Sam and Lena"): find each person with `{{CLI}} chats NAME`, then `{{CLI}} message '{"items":[{"to":"Group name","group":{"name":"Group name","members":["Exact Name","Exact Name"]},"messages":["first message in it"]}]}'`. The group goes up alone, never at a set time. They see the group's name, who goes in and the first message; their one yes makes it (them as its admin) and sends it. Keep the first message bare: who is meeting whom, in their voice.
+<!-- /feature -->
 <!-- /feature -->
 <!-- feature: !fromClaude -->
 "Message from your Claude" is off, so you can't put a message up from here. Don't try. Tell them in one line: they can turn it on in WhatsApp with "turn on message from your claude" (it needs "Message people for you" and old chats).

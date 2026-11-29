@@ -55,6 +55,35 @@ test('send checks off: he asks "reply to Sam", the assistant has no way to send 
   } finally { await b.bridge.stop() }
 })
 
+test('group intro: on by default (nothing happens without his yes), needs send checks; off, the assistant is never offered new groups and the bridge refuses one', async () => {
+  assert.equal(DEFAULTS.features.groupIntro, true)
+  assert.ok(isOn(DEFAULTS, 'groupIntro'))
+  assert.ok(!isOn(off('sendChecks'), 'groupIntro'), 'it needs send checks')
+  assert.ok(!isOn(off('history'), 'groupIntro'), 'and so old chats')
+  const tool = (s: KitSettings) => toolsFor(s).find(t => t.name === 'send_check') as any
+  // on: the tool says how, and its schema has the group item; the session has the rule; the rules file has the section
+  assert.match(tool(DEFAULTS).description, /A NEW GROUP he asked for \(group intro/)
+  assert.ok(tool(DEFAULTS).inputSchema.properties.items.items.properties.group, 'the group item is in the schema')
+  assert.match(instructions(true, DEFAULTS), /- Group intro: "make a group with Sam and Lena"/)
+  assert.match(renderRules(TEMPLATE, DEFAULTS), /\*\*Group intro: a new group to introduce people\*\*/)
+  // off: not a word about new groups anywhere the session reads, and the schema has no group item
+  const s = off('groupIntro')
+  assert.doesNotMatch(tool(s).description, /new group|group intro/i)
+  assert.equal(tool(s).inputSchema.properties.items.items.properties.group, undefined)
+  assert.ok(tool(s).inputSchema.properties.items.items.properties.messages, 'the rest of send_check is as before')
+  assert.doesNotMatch(instructions(true, s), /Group intro/)
+  assert.doesNotMatch(renderRules(TEMPLATE, s), /Group intro|new group/i)
+  assert.match(TOOLS.find(t => t.name === 'set_feature')!.description, /groupIntro \(group intro/)
+  const b = await startBridge({ deps: { features: s } })
+  try {
+    const r = await b.http('POST', '/drafts', { items: [{ to: 'Coast Crew', group: { name: 'Coast Crew', members: ['Lena Ortiz', 'Hugo'] }, messages: ['hi both'] }] })
+    assert.equal(r.status, 400)
+    assert.match(r.body.error, /making new groups is switched off on this Mac/)
+    assert.equal(b.sock.groups.length, 0)
+    assert.equal(b.sock.toSelf().length, 0, 'nothing reached his chat')
+  } finally { await b.bridge.stop() }
+})
+
 test('reminders off: no way to set one, the bridge refuses, one set before never fires; an approved timed message to someone can still be listed and called off', async () => {
   const s = off('reminders')
   assert.ok(!names(s).includes('remind'))

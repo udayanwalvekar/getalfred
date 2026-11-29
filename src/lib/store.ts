@@ -30,6 +30,16 @@ export type DraftItem =
       keys: { remoteJid: string; id: string; fromMe: boolean; participant?: string }[]
       /** secs; timestamp of keys[0] (needed for the chat-level "read" sync) */
       lastTs: number }
+  /**
+   * Group intro: a new group he asked for ("make a group with Sam and Lena"), made on his yes with him as its admin,
+   * then its first messages go into it. `chatRef` is "newgroup:<name>" (there is no chat yet) and `jid` is empty
+   * until it exists.
+   */
+  | { kind: 'group'; to: string; chatRef: string; jid: string; name: string; isGroup: true
+      /** the people to add, as resolved when the check was made (never him: he is in it as its maker) */
+      members: { name: string; chatRef: string; jid: string }[]
+      /** the first messages in the new group; may be empty */
+      messages: string[] }
 
 /** 'scheduled' = he approved it and it waits for its send time (it never expires like an unanswered preview) */
 export type DraftStatus = 'pending' | 'scheduled' | 'sending' | 'sent' | 'partial' | 'cancelled' | 'superseded' | 'expired'
@@ -102,6 +112,12 @@ export class Store {
     // A check put up from a Claude Code chat, shown under a reply there: when, and whether his next prompt has come since.
     // state: shown -> answered (his yes, being checked and sent) | passed (anything else he typed); result = the line for him
     this.db.exec("CREATE TABLE IF NOT EXISTS terminal_shown (code TEXT NOT NULL, session TEXT NOT NULL, at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'shown', result TEXT, reported INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(code, session))")
+    // A prompt of his that passed the check over but opened with a yes (`message --earlier-yes` may use it, once): which
+    // prompt, its words, the wording it picked, when, and where the chat's record ended when it came (his line is after it).
+    const tcols = (this.db.prepare('PRAGMA table_info(terminal_shown)').all() as any[]).map(c => c.name)
+    for (const [c, t] of [['yes_prompt_id', 'TEXT'], ['yes_prompt', 'TEXT'], ['yes_items', 'TEXT'], ['yes_at', 'INTEGER'], ['yes_from', 'INTEGER']]) {
+      if (!tcols.includes(c!)) this.db.exec(`ALTER TABLE terminal_shown ADD COLUMN ${c} ${t}`)
+    }
     this.db.exec('CREATE TABLE IF NOT EXISTS preview_msgs (msg_id TEXT PRIMARY KEY, code TEXT NOT NULL)')
   }
 
@@ -246,6 +262,23 @@ export class Store {
       } catch { return false }
     })
   }
+  /**
+   * A group of this name may exist from a check since `since`: one yes, one group. Counts checks being sent or set for a
+   * time, sent ones, and partial ones unless making the group itself clearly failed (WhatsApp said no: then there is none).
+   * `except`: the check asking (it is 'sending' itself).
+   */
+  groupAlreadyMade(chatRef: string, since: number, except?: string): boolean {
+    const rows = this.db.prepare("SELECT code,status,items FROM drafts WHERE status IN ('sent','sending','scheduled','partial') AND created_at>=?").all(since) as any[]
+    return rows.some(r => {
+      if (r.code === except) return false
+      let idx = -1
+      try { idx = (JSON.parse(r.items) as DraftItem[]).findIndex(i => i.kind === 'group' && i.chatRef === chatRef) } catch { return false }
+      if (idx < 0) return false
+      if (r.status !== 'partial') return true
+      const made = this.db.prepare('SELECT status FROM receipts WHERE code=? AND idx=? AND part=0').get(r.code, idx) as any
+      return made?.status !== 'failed'
+    })
+  }
   // ---- checks put up from a Claude Code chat (origin "terminal:<session>") ----
   /** checks put up from this Claude Code chat that still wait for his yes, newest first */
   terminalPending(session: string): Draft[] {
@@ -274,6 +307,25 @@ export class Store {
   /** his next prompt came: whatever it was, a later prompt is not an answer to these words */
   passTerminal(code: string, session: string): void {
     this.db.prepare("UPDATE terminal_shown SET state='passed' WHERE code=? AND session=? AND state='shown'").run(code, session)
+  }
+  /** his prompt passed it over but opened with a yes: keep which one, for `message --earlier-yes` (only on a passed row, only once) */
+  setTerminalYes(code: string, session: string, y: { promptId: string; prompt: string; items: DraftItem[] | null; at: number; from: number }): void {
+    this.db.prepare("UPDATE terminal_shown SET yes_prompt_id=?, yes_prompt=?, yes_items=?, yes_at=?, yes_from=? WHERE code=? AND session=? AND state='passed' AND yes_prompt_id IS NULL")
+      .run(y.promptId, y.prompt, JSON.stringify(y.items), y.at, y.from, code, session)
+  }
+  terminalYes(code: string, session: string): { promptId: string; prompt: string; items: DraftItem[] | null; at: number; from: number } | null {
+    const r = this.db.prepare('SELECT yes_prompt_id, yes_prompt, yes_items, yes_at, yes_from FROM terminal_shown WHERE code=? AND session=?').get(code, session) as any
+    if (!r?.yes_prompt_id) return null
+    let items: DraftItem[] | null = null
+    try { items = JSON.parse(r.yes_items) } catch { return null }
+    return { promptId: String(r.yes_prompt_id), prompt: String(r.yes_prompt ?? ''), items, at: Number(r.yes_at), from: Number(r.yes_from ?? 0) }
+  }
+  /** the very same message waiting or going anywhere else (his WhatsApp, another chat): one yes must not make two sends */
+  sameWordsElsewhere(code: string, items: DraftItem[], since: number): boolean {
+    const key = (ds: DraftItem[]) => JSON.stringify(ds.map(i => (i.kind === 'text' ? [i.chatRef, i.messages] : i.kind === 'group' ? [i.chatRef, i.members.map(m => m.chatRef), i.messages] : [i.chatRef, i.kind])))
+    const want = key(items)
+    const rows = this.db.prepare("SELECT code, items FROM drafts WHERE code<>? AND (status IN ('pending','scheduled','sending') OR (status IN ('sent','partial') AND created_at>=?))").all(code, since) as any[]
+    return rows.some(r => { try { return key(JSON.parse(r.items)) === want } catch { return false } })
   }
   /** his yes: the bridge is checking it and sending */
   answerTerminal(code: string, session: string): void {

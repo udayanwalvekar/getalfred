@@ -18,7 +18,7 @@
 // (The stored object and its table are still called "draft"; "send check" is what the feature is called
 // everywhere a person or the session reads about it.)
 
-import { type Pick, type Strength, type Verdict, type When, classify, nearYes, newCode, normalize } from './approval.ts'
+import { type Pick, type Strength, type Verdict, type When, classify, leadingYes, nearYes, newCode, normalize } from './approval.ts'
 import { sayWhen } from './reminders.ts'
 import type { ResolvedChat } from './history.ts'
 import type { Draft, DraftItem, FileInfo, Store } from './store.ts'
@@ -43,6 +43,9 @@ const MAX_ITEMS = 60
 const MAX_MESSAGES_PER_PERSON = 6
 const MAX_MESSAGE_CHARS = 2000
 const MAX_OPTIONS = 5
+/** WhatsApp's own limit on a group's name */
+export const MAX_GROUP_NAME = 100
+const MAX_GROUP_MEMBERS = 20
 
 export type DraftRequestItem = {
   to: string // exact chat name or c-ref
@@ -56,6 +59,8 @@ export type DraftRequestItem = {
   caption?: string
   /** forward this message (m-ref, from any chat) to `to` */
   forward?: string
+  /** group intro: make a new group with these people (exact chat names or c-refs of one-to-one chats); `messages` (optional) go into it */
+  group?: { name: string; members: string[] }
 }
 
 /** What the bridge looked up before building (files and media are read off the main thread, with a deadline). */
@@ -65,10 +70,14 @@ export type Prepared = {
   media?: Map<string, FileInfo>
   /** quote-replies and forwards (the chat tidy-up switch) */
   tidy?: boolean
+  /** new groups (the group intro switch) */
+  groups?: boolean
 }
 
 export type Resolver = {
   resolveChat(nameOrRef: string): ResolvedChat
+  /** his own "Message yourself" chat (never a member of a group he makes: he is in it as its admin) */
+  selfChat?(): ResolvedChat
   messageKey(ref: string): { chat: ResolvedChat; key: { remoteJid: string; id: string; fromMe: boolean; participant?: string }; text: string; media?: string }
   unreadKeys(nameOrRef: string): { chat: ResolvedChat; unread: number; keys: { remoteJid: string; id: string; fromMe: boolean; participant?: string }[]; lastTs: number }
 }
@@ -83,6 +92,11 @@ export type Sender = {
   react(key: { remoteJid: string; id: string; fromMe: boolean; participant?: string }, emoji: string): Promise<string | null>
   /** Read receipts for exactly these messages + the chat-level "read" sync. Returns a warning if only part worked. */
   markRead(jid: string, keys: { remoteJid: string; id: string; fromMe: boolean; participant?: string }[], lastTs: number, chatRef: string): Promise<string | null>
+  /**
+   * Makes the group (him as its admin) and says who is really in it afterwards: `missing` = the asked jids WhatsApp
+   * left out (usually their privacy settings), `checked` = false when it was made but who got in could not be read back.
+   */
+  createGroup?(name: string, jids: string[]): Promise<{ jid: string; missing: string[]; checked: boolean }>
 }
 
 export class DraftError extends Error {}
@@ -92,7 +106,11 @@ type ReactItem = Extract<DraftItem, { kind: 'react' }>
 type ReadItem = Extract<DraftItem, { kind: 'read' }>
 type FileItem = Extract<DraftItem, { kind: 'file' }>
 type ForwardItem = Extract<DraftItem, { kind: 'forward' }>
+type GroupItem = Extract<DraftItem, { kind: 'group' }>
 const MAX_CAPTION_CHARS = 1000
+
+/** A new group has no chat yet: its place in the checks is its name, so a corrected check replaces the waiting one. */
+export const newGroupRef = (name: string) => `newgroup:${normalize(name)}`
 
 function cleanMessages(messages: unknown): string[] {
   const msgs = (Array.isArray(messages) ? messages : []).map(m => String(m).trim()).filter(Boolean)
@@ -110,6 +128,14 @@ export function buildItems(req: DraftRequestItem[], r: Resolver, pre: Prepared =
   req.forEach((it, i) => {
     try {
       const hasMsgs = Array.isArray(it.messages) && it.messages.length > 0
+      if (it.group != null) {
+        if (!pre.groups) throw new DraftError('making new groups is switched off on this Mac (he can type "turn on group intro")')
+        if (it.react || it.read === true || it.file || it.forward || it.reply_to || it.caption != null) {
+          throw new DraftError('a new group takes only messages (its first messages): no react, read, file, forward or reply_to')
+        }
+        items.push(buildGroup(it, hasMsgs, r))
+        return
+      }
       if ([hasMsgs, !!it.react, it.read === true, !!it.file, !!it.forward].filter(Boolean).length !== 1) {
         throw new DraftError('give exactly one of messages, react, read: true, file or forward')
       }
@@ -165,7 +191,38 @@ export function buildItems(req: DraftRequestItem[], r: Resolver, pre: Prepared =
     }
   })
   if (errors.length) throw new DraftError(errors.join('\n'))
+  if (items.length > 1 && items.some(i => i.kind === 'group')) throw new DraftError('a new group goes in a send check of its own')
   return items
+}
+
+/**
+ * Group intro (28 Nov 2026, the first user: "We should also call this feature something as group intro feature").
+ * The name as WhatsApp allows it; the people as exact one-to-one chats, each once; never him (he is its admin).
+ */
+function buildGroup(it: DraftRequestItem, hasMsgs: boolean, r: Resolver): GroupItem {
+  const name = String(it.group?.name ?? '').replace(/\s+/g, ' ').trim()
+  if (!name) throw new DraftError('group.name is empty')
+  if ([...name].length > MAX_GROUP_NAME) throw new DraftError(`group.name is over ${MAX_GROUP_NAME} characters (WhatsApp's limit)`)
+  const asked = Array.isArray(it.group?.members) ? it.group!.members.map(m => String(m).trim()).filter(Boolean) : []
+  if (!asked.length) throw new DraftError('group.members is empty: give the exact chat names of the people to add')
+  if (asked.length > MAX_GROUP_MEMBERS) throw new DraftError(`at most ${MAX_GROUP_MEMBERS} people in a new group from here`)
+  let self: string | null = null
+  try { self = r.selfChat?.().ref ?? null } catch { /* his own chat is not known yet: nothing to compare */ }
+  const members: GroupItem['members'] = []
+  const bad: string[] = []
+  for (const m of asked) {
+    try {
+      const c = r.resolveChat(m)
+      if (c.isGroup) { bad.push(`"${m}" is a group, not a person`); continue }
+      if (c.ref === self) { bad.push(`"${m}" is his own chat: he is in the group anyway, as its admin`); continue }
+      if (members.some(x => x.chatRef === c.ref)) { bad.push(`"${m}" is listed twice`); continue }
+      members.push({ name: c.name, chatRef: c.ref, jid: c.jid })
+    } catch (e) {
+      bad.push((e as Error).message)
+    }
+  }
+  if (bad.length) throw new DraftError(`group.members: ${bad.join('; ')}`)
+  return { kind: 'group', to: name, chatRef: newGroupRef(name), jid: '', name, isGroup: true, members, messages: hasMsgs ? cleanMessages(it.messages) : [] }
 }
 
 /**
@@ -244,11 +301,20 @@ export function renderPreview(d: Draft, now = Date.now(), alsoGoing: Draft[] = [
   const reads = d.items.filter(i => i.kind === 'read') as ReadItem[]
   const files = d.items.filter(i => i.kind === 'file') as FileItem[]
   const fwds = d.items.filter(i => i.kind === 'forward') as ForwardItem[]
+  const groups = d.items.filter(i => i.kind === 'group') as GroupItem[]
   const when = d.sendAt ? sayWhen(d.sendAt, now) : ''
   const goes = when ? ` · goes ${when}` : ''
   const parts: string[] = []
   let ask: string
-  if (d.options?.length) {
+  if (groups.length) {
+    // group intro: alone in its check, and never at a set time (createDraft refuses both)
+    const g = groups[0]!
+    parts.push(`${SEND_MARK} *New group: ${plain(g.name, MAX_GROUP_NAME)}*`)
+    parts.push(`With ${g.members.map(m => plain(m.name, 60)).join(', ')} (and you, as its admin)`)
+    if (d.note) parts.push(`_${plain(d.note, 240)}_`)
+    if (g.messages.length) parts.push(`\n${g.messages.length > 1 ? `First ${g.messages.length} messages in it` : 'First message in it'}:\n${bubbles(g.messages)}`)
+    ask = g.messages.length ? 'Say *yes* to make it and send.' : 'Say *yes* to make it.'
+  } else if (d.options?.length) {
     const n = d.options.length
     const first = d.options[0]![0] as TextItem
     parts.push(`${SEND_MARK} *To ${who(first)}* · ${n} options${goes}${replying(first)}`)
@@ -319,6 +385,8 @@ export function renderPreview(d: Draft, now = Date.now(), alsoGoing: Draft[] = [
 
 /** One line for "which one?" and for the session's notes: who and the first words. */
 export function summaryOf(d: Draft): string {
+  const g = d.items.find(i => i.kind === 'group') as GroupItem | undefined
+  if (g) return `New group "${plain(g.name, 60)}" with ${list(g.members.map(m => plain(m.name, 40)))}${g.messages.length ? `, first message "${plain(g.messages[0]!, 60)}"` : ''}`
   const t = d.items.find(i => i.kind === 'text') as TextItem | undefined
   const names = list(namesOf(d))
   if (t) return `To ${names}: "${plain(t.messages[0] ?? '', 60)}"${d.options?.length ? ` (the first of ${d.options.length} options)` : ''}`
@@ -375,8 +443,12 @@ export type TerminalOutcome =
   | { kind: 'told'; text: string }
   /** not a yes: let go. `text` is his one line ("Not sent to Lena"), `note` tells the model not to put it up again */
   | { kind: 'passed'; text: string; note: string }
-  /** not an answer to it at all; `note` tells the model what happened */
-  | { kind: 'none'; note?: string }
+  /**
+   * not an answer to it at all; `note` tells the model what happened. `claim`: his prompt opened with a yes and went on
+   * about other things ("send it. why is it idea dump. build it"): kept as the one yes `message --earlier-yes` may use,
+   * with the wording it picked (null = as shown)
+   */
+  | { kind: 'none'; note?: string; claim?: { items: DraftItem[] | null } }
 
 /** A yes that comes sooner than this after the words appeared was typed (queued) before he could read them. */
 export const TERMINAL_READ_MS = 1500
@@ -423,7 +495,18 @@ export function readTerminalAnswer(store: Store, d: Draft, session: string, prom
     }
   }
   if (v.kind === 'deny') return drop(store, [d]) as TerminalOutcome // the words were the last thing on his screen
-  if (v.kind !== 'approve') return passed('that is not a yes to the message.')
+  if (v.kind !== 'approve') {
+    // "send it. why is it idea dump. build it" (28 Nov 2026): a yes, then other things. Only the model read all of it,
+    // so the bridge does not send on it by itself; it keeps this prompt (and the wording it picks) as the one yes
+    // `message --earlier-yes` may use, so he is never asked a second time for words he already said yes to.
+    const claim = d.status === 'pending' ? terminalClaim(text, d, now) : null
+    if (!claim) return passed('that is not a yes to the message.')
+    store.transition(d.code, 'pending', 'expired')
+    return {
+      kind: 'none', claim,
+      note: `He typed ${SAID(text)} while the message ${summaryOf(d)} was waiting for his yes in this chat (ref ${d.code}). It opens with a yes but says more, so nothing was sent yet. First decide what his yes was about. If he meant this message and asked for no change to its words, run the message command with --earlier-yes ${d.code} now, before you put anything else up: it goes out on this yes, no second ask, and he sees how it went under your reply. If he wants the words changed, put up the corrected words instead. If his yes was about something else, leave it, and tell him in one line that the words for ${to} were not sent.`,
+    }
+  }
   // "ok" or a thumbs-up can be about the reply above the words; the line under them says "Type yes".
   if (v.strength === 'ack') return passed('that reads as an acknowledgement of your reply, not a yes to send.')
   if (v.when && d.sendAt) return passed(`he said when, and the message is set for ${sayWhen(d.sendAt, now)}. If he asks for it at his time, put the same words up again with that time.`)
@@ -443,6 +526,32 @@ export function readTerminalAnswer(store: Store, d: Draft, session: string, prom
   return { kind: 'yes', items: null }
 }
 
+/**
+ * A yes the bridge does not act on by itself in a Claude Code chat ("send it. why is it idea dump. build it"): it
+ * opens his message, or the message is yes-like and asks for no change. Decided when his prompt comes, from that
+ * prompt alone, with the same rules as a plain yes: the wording it picks (none picked = the first, as for "yes"),
+ * no time against a set time, no pick the check doesn't have. Null = his prompt can never be used as the yes.
+ */
+export function terminalClaim(text: string, d: Draft, now: number): { items: DraftItem[] | null } | null {
+  let v = leadingYes(text, d.items.map(i => i.name))
+  if (!v) {
+    const near = nearYes(text)
+    if (!near || near.time || near.pick) return null
+    v = { kind: 'approve', strength: 'yes' }
+  }
+  if (v.kind !== 'approve') return null
+  if (v.when && d.sendAt) return null
+  if (d.sendAt && now - d.sendAt > LATE_MS) return null
+  const nOpts = d.options?.length ?? 0
+  if (nOpts) {
+    if (v.pick === 'all') return null
+    const k = typeof v.pick === 'number' ? v.pick : 1
+    return k >= 1 && k <= nOpts ? { items: d.options![k - 1]! } : null
+  }
+  if (v.pick != null && v.pick !== 1) return null
+  return { items: null }
+}
+
 /** His yes, checked against the transcript: move it out of waiting, once. Null = it changed state meanwhile. */
 export function approveTerminal(store: Store, d: Draft, items: DraftItem[] | null, byId: string, now: number): { draft: Draft; later: boolean } | null {
   return approve(store, d, items, byId, now)
@@ -455,6 +564,7 @@ export function wordsOf(items: DraftItem[]): string {
     if (i.kind === 'file') return [i.chatRef, 'file', i.file.from ?? i.file.name, i.file.size, i.caption ?? null]
     if (i.kind === 'forward') return [i.chatRef, 'forward', i.fromRef]
     if (i.kind === 'react') return [i.chatRef, 'react', i.messageRef, i.emoji]
+    if (i.kind === 'group') return [i.chatRef, 'group', i.members.map(m => m.chatRef), i.messages]
     return [i.chatRef, i.kind]
   }))
 }
@@ -463,6 +573,7 @@ export function createDraft(
   store: Store, items: DraftItem[], now = Date.now(), rand: () => number = Math.random, sendAt: number | null = null,
   more: { options?: DraftItem[][] | null; note?: string | null; origin?: string | null } = {},
 ): Draft {
+  if (sendAt != null && items.some(i => i.kind === 'group')) throw new DraftError('a new group is made on his yes, not at a set time: leave send_at out')
   if (sendAt != null) {
     if (!Number.isFinite(sendAt)) throw new DraftError('send_at is not a time I can read')
     if (sendAt < now + MIN_SCHEDULE_AHEAD_MS) throw new DraftError(`send_at (${sayWhen(sendAt, now)}) is not at least 2 minutes from now (it is ${sayWhen(now, now)}); leave it out to send on his yes`)
@@ -481,8 +592,10 @@ export function createDraft(
   // waiting in the other place (one yes must not leave a second copy armed); and, in a Claude Code chat, its earlier
   // check (one at a time there: the conversation moved on). A WhatsApp check is never replaced by different
   // words put up in a Claude Code chat, or the other way round.
+  // A new group replaces a waiting check for a group of the same name in ANY place: two armed checks would be two groups.
   const replaced = store.pendingDrafts().filter(p =>
-    (here(p) && p.items.some(i => mine.has(i.chatRef))) || wordsOf(p.items) === wordsOf(items) || (!!origin && p.origin === origin))
+    (here(p) && p.items.some(i => mine.has(i.chatRef))) || wordsOf(p.items) === wordsOf(items) || (!!origin && p.origin === origin)
+    || p.items.some(i => i.kind === 'group' && mine.has(i.chatRef)))
   const left = waiting.filter(p => !replaced.some(r => r.code === p.code))
   if (left.length >= MAX_WAITING) {
     throw new DraftError(`${left.length} messages are already waiting for his yes (${left.map(summaryOf).join('; ')}). Let him answer those first, or drop one with send_check_drop.`)
@@ -1000,7 +1113,14 @@ export function renderScheduled(drafts: Draft[], now: number): string {
   }).join('\n')
 }
 
-export type SendResult = { name: string; isGroup: boolean; kind: 'text' | 'react' | 'read' | 'file' | 'forward'; state: 'ok' | 'failed' | 'unknown'; emoji?: string; warning?: boolean; file?: string; why?: string }
+export type SendResult = {
+  name: string; isGroup: boolean; kind: 'text' | 'react' | 'read' | 'file' | 'forward' | 'group'; state: 'ok' | 'failed' | 'unknown'; emoji?: string; warning?: boolean; file?: string; why?: string
+  /**
+   * group only: the people WhatsApp left out, who was asked for, how its first messages went (`went` of `total`; the
+   * one after the last that went is the one that failed or may not have arrived), and why making it failed
+   */
+  missing?: string[]; members?: string[]; messages?: 'ok' | 'failed' | 'unknown' | 'none'; went?: number; total?: number; checked?: boolean; error?: string
+}
 export type SendReport = { code: string; ok: number; failed: number; results: SendResult[] }
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
@@ -1017,6 +1137,12 @@ export async function executeDraft(store: Store, d: Draft, sender: Sender, gapMs
   const results: SendResult[] = []
   for (const [idx, item] of d.items.entries()) {
     const base = { name: item.name, isGroup: item.isGroup }
+    if (item.kind === 'group') {
+      const r = await makeGroup(store, d.code, idx, item, sender, gapMs, d.createdAt - 24 * 3600_000)
+      r.state === 'ok' && !r.missing?.length && (r.messages === 'ok' || r.messages === 'none') ? ok++ : failed++
+      results.push(r)
+      continue
+    }
     if (item.kind === 'text') {
       let state: SendResult['state'] = 'ok'
       for (const [part, text] of item.messages.entries()) {
@@ -1085,10 +1211,79 @@ export async function executeDraft(store: Store, d: Draft, sender: Sender, gapMs
 }
 
 /**
+ * Makes the group (receipt part 0, its id = the new group's jid), then sends the first messages into it (parts 1..n).
+ * Never retried. If WhatsApp did not answer clearly whether it was made, nothing is sent into it: a second try could
+ * make a second group.
+ */
+async function makeGroup(store: Store, code: string, idx: number, g: GroupItem, sender: Sender, gapMs: number, since: number): Promise<SendResult> {
+  const base = { name: g.name, isGroup: true, kind: 'group' as const, members: g.members.map(m => m.name), total: g.messages.length }
+  const skipMessages = () => g.messages.forEach((_, p) => store.addReceipt(code, idx, p + 1, 'not_attempted', null, null))
+  // The same group from another check (his WhatsApp and a Claude chat both said yes): never a second one.
+  if (store.groupAlreadyMade(g.chatRef, since, code)) {
+    const error = 'a group with this name was already made from another check'
+    store.addReceipt(code, idx, 0, 'failed', null, error)
+    skipMessages()
+    return { ...base, state: 'failed', messages: g.messages.length ? 'failed' : 'none', error, went: 0 }
+  }
+  let made: { jid: string; missing: string[]; checked: boolean }
+  try {
+    if (!sender.createGroup) throw new Error('making groups is not supported by this WhatsApp connection')
+    made = await sender.createGroup(g.name, g.members.map(m => m.jid))
+    if (!made?.jid) throw Object.assign(new Error('WhatsApp did not say which group it made'), { maybeDone: true })
+  } catch (e) {
+    // Only a clear no from WhatsApp means there is no group. Anything else (no answer, the link dropped) may have made it.
+    const unknown = (e as Error)?.name === 'SendTimeout' || (e as any)?.maybeDone === true
+    const error = String((e as Error)?.message ?? e).slice(0, 200)
+    store.addReceipt(code, idx, 0, unknown ? 'unknown' : 'failed', null, error)
+    skipMessages()
+    return { ...base, state: unknown ? 'unknown' : 'failed', messages: g.messages.length ? 'failed' : 'none', went: 0, ...(unknown ? {} : { error }) }
+  }
+  const missing = g.members.filter(m => made.missing.includes(m.jid)).map(m => m.name)
+  store.addReceipt(code, idx, 0, 'sent', made.jid, missing.length ? `not added: ${missing.join(', ')}`.slice(0, 200) : null)
+  let messages: SendResult['messages'] = g.messages.length ? 'ok' : 'none'
+  let went = 0
+  for (const [part, text] of g.messages.entries()) {
+    try {
+      if (gapMs > 0) await sleep(part === 0 ? Math.max(gapMs, 1000) : gapMs) // the new group settles on his phones first
+      const id = await sender.sendText(made.jid, text)
+      store.addReceipt(code, idx, part + 1, id ? 'sent' : 'unknown', id, null)
+      if (!id) { messages = 'unknown'; for (let p = part + 1; p < g.messages.length; p++) store.addReceipt(code, idx, p + 1, 'not_attempted', null, null); break }
+      went++
+    } catch (e) {
+      const unknown = (e as Error)?.name === 'SendTimeout'
+      store.addReceipt(code, idx, part + 1, unknown ? 'unknown' : 'failed', null, String((e as Error).message ?? e).slice(0, 200))
+      messages = unknown ? 'unknown' : 'failed'
+      for (let p = part + 1; p < g.messages.length; p++) store.addReceipt(code, idx, p + 1, 'not_attempted', null, null)
+      break
+    }
+  }
+  return { ...base, state: 'ok', missing, messages, went, checked: made.checked }
+}
+
+/** What he reads after a new group: one line when it all went, else what did not, and that nothing is retried. */
+function groupReport(x: SendResult): string {
+  const name = plain(x.name, MAX_GROUP_NAME)
+  const total = x.total ?? 0
+  const sent = x.messages === 'ok' ? (total > 1 ? ` and sent the first ${total} messages` : ' and sent the first message') : ''
+  if (x.state === 'failed') return `${SEND_MARK} NOT made: the group ${name}${x.error ? ` (${plain(x.error.replace(/[<>]/g, ''), 120)})` : ''}. Nothing was sent. I won't retry on my own.`
+  if (x.state === 'unknown') return `${SEND_MARK} Not sure the group ${name} was made: WhatsApp did not answer clearly. Look in your WhatsApp before asking again. Nothing was sent in it.`
+  const lines = [`${SEND_MARK} Made the group ${name} with ${list(x.members ?? [])}${sent} ✓`]
+  if (x.missing?.length) lines[0] = `${SEND_MARK} Made the group ${name}${sent}, but ${list(x.missing)} ${x.missing.length === 1 ? 'is' : 'are'} not in it: WhatsApp did not let me add them (usually their privacy settings). An invite link from the group's info would reach them.`
+  else if (x.checked === false) lines[0] = `${SEND_MARK} Made the group ${name}${sent} ✓ I asked for ${list(x.members ?? [])} but could not read back who got in: have a look in your WhatsApp.`
+  const which = total > 1 ? `Message ${(x.went ?? 0) + 1} of ${total}` : 'The first message'
+  const before = (x.went ?? 0) > 0 ? ' (the ones before it went)' : ''
+  if (x.messages === 'failed') lines.push(`✗ ${which} was NOT sent${before}. I won't retry on my own.`)
+  if (x.messages === 'unknown') lines.push(`? Not sure ${total > 1 ? `message ${(x.went ?? 0) + 1} of ${total}` : 'the first message'} arrived${before}. I won't retry on my own.`)
+  return lines.join('\n')
+}
+
+/**
  * The one line he gets when it has gone. `setFor`: it was approved earlier for this time.
  * `words`: it went on a yes he gave before it was put up as a check, so this line is where he sees who and what.
  */
 export function renderReport(r: SendReport, setFor?: string, words?: string[]): string {
+  const g = r.results.find(x => x.kind === 'group')
+  if (g) return groupReport(g)
   if (words?.length && !r.failed) return `${SEND_MARK} Sent to ${list(r.results.map(who))} ✓\n${bubbles(words)}`
   const what = (x: SendResult) => (x.kind === 'text' ? `sent to ${who(x)}` : x.kind === 'react' ? `${x.emoji ?? 'reaction'} for ${who(x)}`
     : x.kind === 'file' ? `📎 ${plain(x.file ?? 'file', 60)} sent to ${who(x)}` : x.kind === 'forward' ? `forwarded to ${who(x)}` : `marked read: ${who(x)}`)

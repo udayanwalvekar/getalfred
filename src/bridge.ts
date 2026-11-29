@@ -11,14 +11,15 @@
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { randomBytes } from 'node:crypto'
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+import { chmodSync, closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { readFile, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path'
 import { type InboundEvent, decide, tsOf } from './lib/inbound.ts'
 import { normalize } from './lib/approval.ts'
 import { extract } from './lib/text.ts'
-import { type Me, bareUser, meFromSockUser, redact } from './lib/jid.ts'
+import { type Me, bareUser, domainOf, meFromSockUser, redact } from './lib/jid.ts'
 import { chunk, toWhatsApp } from './lib/format.ts'
 import { type Draft, type DraftItem, type FileInfo, type HeldRow, Store, type SentKind } from './lib/store.ts'
 import { Board, type Snapshot, progressLine, renderBoard } from './lib/board.ts'
@@ -27,7 +28,7 @@ import { ReminderError, Reminders, parseAt, renderReminders, sayWhen } from './l
 import { History, HistoryError } from './lib/history.ts'
 import {
   BRIDGE_MARK, CLAIM_MS, DraftError, PASSED_MS, SEEN_MS, SEND_MARK, TERMINAL_SESSION, WAIT_MS, WHICH_MS, approveTerminal, buildItems, buildOptions,
-  cancelScheduled, claimNew, claimWaiting, createDraft, executeDraft, lapse, namesOf, plain, readAnswer, readTerminalAnswer, renderPreview, renderReport,
+  cancelScheduled, claimNew, claimWaiting, createDraft, executeDraft, lapse, namesOf, plain, readAnswer, readTerminalAnswer, renderPreview, renderReport, terminalClaim,
   renderScheduled, renderTerminal, renderWhich, summaryOf, terminalOrigin, waitingChecks, wordsOf, isPhone, isTerminal, phoneOrigin,
   type Ctx, type Outcome, type Sender, type Unclaimed, type Which,
 } from './lib/drafts.ts'
@@ -53,6 +54,8 @@ const MAX_CHUNK = 4000
 const SEND_TIMEOUT_MS = 60_000
 /** a Claude Code hook's request older than this when the bridge gets to it is not acted on (the hook has given up) */
 const TERMINAL_FRESH_MS = 5_000
+/** `message --earlier-yes`: his answer can be used for this long (a long turn of work can sit between his message and it) */
+const TERMINAL_AGAIN_MS = 3 * 3600_000
 /** the Stop hook waits this long for a send still under way, so the Sent line lands under that reply */
 const TERMINAL_RESULT_WAIT_MS = 8_000
 /** messages to his own WhatsApp from his Claude Code chats: at most this many in ten minutes */
@@ -176,6 +179,11 @@ export type SockLike = {
   sendPresenceUpdate?(type: string, jid?: string): Promise<void>
   readMessages?(keys: any[]): Promise<void>
   chatModify?(mod: any, jid: string): Promise<void>
+  /** group intro: Baileys' own group calls, and the link's private-id (LID) to phone-number mapping */
+  groupCreate?(subject: string, participants: string[]): Promise<{ id: string; participants?: { id: string; phoneNumber?: string; lid?: string }[] }>
+  groupMetadata?(jid: string): Promise<{ id: string; participants?: { id: string; phoneNumber?: string; lid?: string }[] }>
+  groupFetchAllParticipating?(): Promise<Record<string, { id: string; subject?: string; creation?: number; owner?: string; ownerPn?: string; participants?: { id: string; phoneNumber?: string; lid?: string }[] }>>
+  signalRepository?: { lidMapping?: { getPNForLID?(lid: string): Promise<string | null> } }
   end?(err?: Error): void
   requestPairingCode?(phone: string): Promise<string>
   authState?: any
@@ -511,8 +519,11 @@ export class Bridge {
       if (!this.store.transition(d.code, 'sending', 'partial')) continue
       const receipts = this.store.receipts(d.code)
       const done = receipts.filter(r => r.status === 'sent' || r.status === 'read').length
-      const total = d.items.reduce((n, i) => n + (i.kind === 'text' ? i.messages.length : 1), 0)
-      const text = `${SEND_MARK} A send to ${namesOf(d).join(', ')} was cut off by a restart: ${done} of ${total} went, the rest did not or I can't tell. I won't retry on my own.`
+      const total = d.items.reduce((n, i) => n + (i.kind === 'text' ? i.messages.length : i.kind === 'group' ? 1 + i.messages.length : 1), 0)
+      const g = d.items.find(i => i.kind === 'group')
+      const text = g
+        ? `${SEND_MARK} Making the group ${plain(g.name, 100)} was cut off by a restart, so I can't tell whether it exists or its first message went. Look in your WhatsApp before asking again. I won't retry on my own.`
+        : `${SEND_MARK} A send to ${namesOf(d).join(', ')} was cut off by a restart: ${done} of ${total} went, the rest did not or I can't tell. I won't retry on my own.`
       this.store.enqueue('draft_result', { code: d.code, ok: done, failed: total - done, summary: `${text}\n${this.resultNote(d.code)}` })
       this.stuckReports.push(text)
       log('draft_cut_off', { code: d.code, done, total })
@@ -2005,9 +2016,73 @@ export class Bridge {
     if (sock?.sendPresenceUpdate && jid && this.status === 'connected') await sock.sendPresenceUpdate('composing', jid).catch(() => {})
   }
 
+  /**
+   * Group intro, on his yes. People WhatsApp for Mac knows by their private id (…@lid) are added by phone number when
+   * the link knows it, as WhatsApp's own apps do. WhatsApp quietly leaves out anyone whose privacy settings don't let
+   * him add them, so who is in it is read back from WhatsApp itself afterwards. Baileys swallows its own query timeout
+   * (a lost answer arrives as a plain error), so only an error node from WhatsApp is a clear no: anything else means
+   * looking for the group before saying anything.
+   */
+  private async createGroup(name: string, jids: string[]): Promise<{ jid: string; missing: string[]; checked: boolean }> {
+    // switched off after the check went up: off is off, also for one already waiting (a clear "NOT made")
+    if (!this.on('groupIntro')) throw new Error('Group intro is switched off on this Mac')
+    const sock = this.requireSock()
+    if (!sock.groupCreate) throw new Error('making groups is not supported by this WhatsApp connection')
+    const lidMap = sock.signalRepository?.lidMapping
+    const phoneOf = async (lid: string): Promise<string | null> => {
+      if (domainOf(lid) !== 'lid' || !lidMap?.getPNForLID) return null
+      try { const pn = await lidMap.getPNForLID(lid); return pn ? `${bareUser(pn)}@s.whatsapp.net` : null } catch { return null }
+    }
+    const want = await Promise.all(jids.map(async asked => ({ asked, use: (await phoneOf(asked)) ?? asked })))
+    const uses = [...new Set(want.map(w => w.use))] // one person with a phone chat and a private-id chat goes in once
+    const since = Math.floor(Date.now() / 1000) - 120
+    let meta: { id: string } | null = null
+    try {
+      meta = await this.serial(() => sock.groupCreate!(name, uses))
+    } catch (e) {
+      // A clear no from WhatsApp (an error node: Baileys gives its code as a number) means there is no group.
+      const b = e as any
+      if (b?.isBoom && (typeof b.data === 'number' || b.data?.tag === 'error')) throw e
+      // Anything else (no answer in time, the link dropped mid-way) may have made it: look before saying anything.
+      log('group_create_unclear', { error: String(b?.message ?? e).slice(0, 200) })
+      meta = await this.findNewGroup(sock, name, since)
+      if (!meta) throw Object.assign(new Error(`WhatsApp did not answer clearly (${String(b?.message ?? e).slice(0, 120)})`), { maybeDone: true })
+      log('group_found_after_unclear_answer', { group: redact(meta.id) })
+    }
+    const jid = meta?.id
+    if (!jid) throw Object.assign(new Error('WhatsApp did not say which group it made'), { maybeDone: true })
+    log('group_made', { group: redact(jid), asked: jids.length })
+    let parts: { id: string; phoneNumber?: string; lid?: string }[] | null = null
+    try { parts = (await withDeadline(Promise.resolve(sock.groupMetadata?.(jid)), 15_000, () => new Error('group info timed out')))?.participants ?? null } catch (e) {
+      log('group_readback_failed', { error: String((e as Error)?.message ?? e).slice(0, 200) })
+    }
+    if (!parts) return { jid, missing: [], checked: false }
+    // WhatsApp may list a member by private id only: their phone number comes from the link's own mapping.
+    const ids = await Promise.all(parts.map(async p => [p.id, p.phoneNumber, p.lid, p.phoneNumber ? null : await phoneOf(p.id)]))
+    const inIt = new Set(ids.flat().filter((x): x is string => !!x).map(bareUser))
+    const missing = want.filter(w => !inIt.has(bareUser(w.use)) && !inIt.has(bareUser(w.asked))).map(w => w.asked)
+    if (missing.length) log('group_members_missing', { group: redact(jid), n: missing.length })
+    return { jid, missing, checked: true }
+  }
+
+  /** The group he just made, if WhatsApp made it without saying so: his own, this name, made in the last two minutes. */
+  private async findNewGroup(sock: SockLike, name: string, since: number): Promise<{ id: string } | null> {
+    if (!sock.groupFetchAllParticipating) return null
+    try {
+      const all = await withDeadline(sock.groupFetchAllParticipating(), 20_000, () => new Error('group list timed out'))
+      const mine = (g: { owner?: string; ownerPn?: string }) => [g.owner, g.ownerPn].some(o => !!o && !!this.me && [this.me.phone, this.me.lid].includes(bareUser(o)))
+      const hits = Object.values(all ?? {}).filter(g => g.subject === name && (g.creation ?? 0) >= since && mine(g))
+      return hits.sort((a, b) => (b.creation ?? 0) - (a.creation ?? 0))[0] ?? null
+    } catch (e) {
+      log('group_lookup_failed', { error: String((e as Error)?.message ?? e).slice(0, 200) })
+      return null
+    }
+  }
+
   private othersSender(): Sender {
     return {
       // No prefix and no reformatting: other people get exactly the approved text.
+      createGroup: (name, jids) => this.createGroup(name, jids),
       sendText: (jid, text, quote) => this.rawSend(jid, { text }, quote ? { quoted: { key: quote.key, message: { conversation: quote.text } } } : undefined, 'other'),
       // A text message forwarded: WhatsApp shows "Forwarded" on it (Baileys copies the words and marks it).
       forward: (jid, key, text) => this.rawSend(jid, { forward: { key, message: { conversation: text } }, force: true }, undefined, 'other'),
@@ -2104,7 +2179,7 @@ export class Bridge {
     }
   }
   /** Files and forwarded media in a send check, looked up before the check is built. */
-  private async prepare(items: any[]): Promise<{ files: Map<string, FileInfo>; media: Map<string, FileInfo>; tidy: boolean }> {
+  private async prepare(items: any[]): Promise<{ files: Map<string, FileInfo>; media: Map<string, FileInfo>; tidy: boolean; groups: boolean }> {
     const files = new Map<string, FileInfo>()
     const media = new Map<string, FileInfo>()
     for (const it of Array.isArray(items) ? items.slice(0, 60) : []) {
@@ -2121,7 +2196,7 @@ export class Bridge {
         }
       }
     }
-    return { files, media, tidy: this.on('tidy') }
+    return { files, media, tidy: this.on('tidy'), groups: this.on('groupIntro') }
   }
 
   /**
@@ -2202,6 +2277,7 @@ export class Bridge {
     try {
       const built = buildItems(items, this.d.history, await this.prepare(items))
       const options = buildOptions(built, more.alternatives)
+      this.refuseRepeatedGroup(built)
       if (u && !options) {
         // Everything the claim rests on comes from the bridge's own record of his chat, never from the session.
         const now = this.now()
@@ -2244,6 +2320,18 @@ export class Bridge {
     return sendAt ? { ...shown, sendAt, when: sayWhen(sendAt, this.now()) } : shown
   }
 
+  /**
+   * One yes, one group (group intro): a group of this name made from here in the last day (or being made, or not known
+   * to have failed) is not put up again; he looks in his WhatsApp first. A group WhatsApp clearly refused does not count.
+   */
+  private refuseRepeatedGroup(built: DraftItem[]): void {
+    for (const g of built) {
+      if (g.kind === 'group' && this.store.groupAlreadyMade(g.chatRef, this.now() - 24 * 3600_000)) {
+        throw new DraftError(`a group called "${g.name}" was already made (or is being made) from here in the last day; nothing was put up. He should look in his WhatsApp first`)
+      }
+    }
+  }
+
   // -------------------------------------------------------------------------------------------
   // Message from your Claude (0.4.0): a check put up from one of his Claude Code chats, answered there.
 
@@ -2277,12 +2365,24 @@ export class Bridge {
     try {
       const built = buildItems(body?.items, this.d.history, await this.prepare(body?.items))
       const options = buildOptions(built, body?.alternatives)
+      this.refuseRepeatedGroup(built)
       for (const t of built) {
         if (t.kind === 'text' && this.store.alreadyGoing(t.chatRef, t.messages, this.now() - 24 * 3600_000)) {
           throw new DraftError(`exactly these words already went (or are set to go) to ${t.name} in the last day; nothing was put up`)
         }
       }
-      if (body?.again !== true && this.store.terminalPassed(session, this.now() - PASSED_MS).some(p => wordsOf(p.items) === wordsOf(built))) {
+      const passedSame = body?.again === true ? [] : this.store.terminalPassed(session, this.now() - PASSED_MS).filter(p => wordsOf(p.items) === wordsOf(built))
+      // his answer to them opened with a yes ("send it. why is it ..."): the road is that yes, never a second ask
+      // only while that yes can still be used (fresh, unused, the newest check here, nothing he typed since); otherwise
+      // the model would be sent round in a circle between two refusals
+      let kept: Draft | undefined
+      for (const p of passedSame) {
+        const y = p.status === 'expired' && this.store.terminalLatest(session)?.code === p.code ? this.store.terminalYes(p.code, session) : null
+        if (!y || this.now() - y.at > TERMINAL_AGAIN_MS || this.store.getMeta(`terminal_prompt:${y.promptId}`)) continue
+        if (await this.stillHisLatest(session, y.promptId, y.prompt, y.from) === 'ok') { kept = p; break }
+      }
+      if (kept) throw new DraftError(`his answer to exactly these words (ref ${kept.code}) opened with a yes. If that yes was about them, send them on it with: message --earlier-yes ${kept.code} (no second ask). Don't put them up again`)
+      if (passedSame.length) {
         throw new DraftError('he already passed over exactly these words in this chat (what he typed was not a yes), and he was told they are unsent. Don\'t put them up again unless he asks for it; if he did ask, add "again": true')
       }
       if (sendAt && sendAt - this.now() > OUTBOX_KEEP_MS - 24 * 3600_000 && built.some(i => i.kind === 'file' || (i.kind === 'forward' && i.file))) {
@@ -2349,7 +2449,7 @@ export class Bridge {
    * go: he is told in one line (`text`), and the model is told not to put it up again unasked (`note`).
    * `text` is shown to him under his prompt; `note` goes to the model only.
    */
-  async terminalAnswer(session: string, prompt: string, promptId: string, transcriptPath: string, sentAt = Date.now()): Promise<{ handled: boolean; pending: boolean; text?: string; note?: string }> {
+  async terminalAnswer(session: string, prompt: string, promptId: string, transcriptPath: string, sentAt = Date.now()): Promise<{ handled: boolean; pending: boolean; text?: string; note?: string; earlierYes?: string }> {
     // never waits on anything slow here: the hook gives up after a few seconds and tells the model nothing was sent
     void this.letGoStale().catch(e => log('let_go_failed', { error: String(e) }))
     const d = this.store.terminalLatest(session)
@@ -2359,7 +2459,21 @@ export class Bridge {
       const p = this.store.terminalPending(session)[0]
       return !!p && this.store.terminalShown(p.code, session)?.state !== 'passed'
     }
-    if (out.kind === 'none') return { handled: false, pending: pending(), ...(out.note ? { note: out.note } : {}) }
+    if (out.kind === 'none') {
+      // a yes that opened a longer prompt: kept (only while the hook still waits for this answer) as the one yes
+      // `message --earlier-yes` may use, with where the chat's record ended now (his prompt is written after it)
+      if (out.claim && promptId && Date.now() - sentAt <= TERMINAL_FRESH_MS) {
+        this.store.setTerminalYes(d.code, session, { promptId, prompt: prompt.trim(), items: out.claim.items, at: this.now(), from: this.transcriptEnd(session, transcriptPath) })
+        log('terminal_yes_kept', { code: d.code })
+        return { handled: false, pending: pending(), earlierYes: d.code, ...(out.note ? { note: out.note } : {}) }
+      }
+      if (out.claim && !promptId) {
+        // nothing to tie it to in the chat's record: let go, as for any answer that is not a plain yes
+        const to = namesOf(d).join(', ')
+        return { handled: false, pending: pending(), text: `${SEND_MARK} Not sent to ${to}. Ask me again if you still want it.`, note: `He typed ${JSON.stringify(prompt.trim().slice(0, 60))}: it is not a plain yes, so the message to ${to} (ref ${d.code}) was NOT sent and has been let go. Do NOT put it up again unless he asks for it in so many words.` }
+      }
+      return { handled: false, pending: pending(), ...(out.note && !out.claim ? { note: out.note } : {}) }
+    }
     if (out.kind === 'passed') {
       log('terminal_passed', { code: d.code })
       return { handled: false, pending: pending(), text: out.text, note: out.note }
@@ -2390,13 +2504,85 @@ export class Bridge {
     }).finally(() => this.terminalSending.delete(d.code))
     const text = d.sendAt && d.sendAt > this.now()
       ? `${SEND_MARK} Got your yes. It goes to ${to} ${sayWhen(d.sendAt, this.now())}, by itself.`
-      : `${SEND_MARK} Got your yes. Sending to ${to} now.`
+      : d.items[0]?.kind === 'group' ? `${SEND_MARK} Got your yes. Making the group ${to} now.` : `${SEND_MARK} Got your yes. Sending to ${to} now.`
     return { handled: true, pending: true, text }
   }
 
-  /** The send behind a yes in a Claude Code chat: first the transcript, then the send, then the line he reads. */
-  private async terminalSend(session: string, code: string, items: DraftItem[] | null, prompt: string, promptId: string, transcriptPath: string, from: number): Promise<void> {
-    const typed = await this.typedInTranscript(session, promptId, prompt, transcriptPath, from)
+  /**
+   * `message --earlier-yes CODE` (28 Nov 2026, his "send it. why is it idea dump. build it" opened with a clear yes, and
+   * the only road left was asking him again): his prompt opened with a yes and went on about other things, and the model,
+   * which read all of it, says that yes was about the words shown. Usable only if the bridge kept that prompt as such a
+   * yes when it came (the hook's answer, with the wording it picked), and still: this check is the newest one put up in
+   * this chat, the prompt is in Claude Code's record as typed by him after the words were shown, he has typed nothing
+   * since, it is fresh, its id was never used, and the same message is not waiting or gone anywhere else. Then it goes
+   * exactly as if he had typed "yes", and the outcome shows under the reply.
+   */
+  async useEarlierYes(session: string, code: string): Promise<{ ok: true; code: string; to: string }> {
+    const d = this.store.getDraft(code)
+    if (!d || d.origin !== terminalOrigin(session)) throw new BridgeError(404, `no message ${code} was put up in this chat`)
+    const shown = this.store.terminalShown(code, session)
+    if (!shown) throw new BridgeError(409, 'those words were never shown to him: nothing to go on')
+    if (shown.state === 'shown') throw new BridgeError(409, 'he has not answered it yet: end your reply and wait for his message')
+    if (shown.state === 'answered') throw new BridgeError(409, 'his yes to it was already used')
+    const yes = this.store.terminalYes(code, session)
+    if (!yes) throw new BridgeError(409, 'his answer to it was not a yes that can be used (it may ask for a change, pick, or time it). Nothing was sent: put up the corrected words, or ask him')
+    if (d.status !== 'expired') throw new BridgeError(409, `message ${code} is ${d.status}: nothing to send`)
+    // the same reading again, from his words alone: the kept wording must be exactly what they give
+    const again = terminalClaim(yes.prompt, d, this.now())
+    if (!again || JSON.stringify(again.items) !== JSON.stringify(yes.items)) throw new BridgeError(409, 'his answer does not read as a yes to these words now. Nothing was sent')
+    if (this.store.terminalLatest(session)?.code !== code) throw new BridgeError(409, 'newer words were put up in this chat since his answer, so this one stays let go. Nothing was sent')
+    if (this.now() - yes.at > TERMINAL_AGAIN_MS) throw new BridgeError(409, 'his answer is too old to act on. Nothing was sent. If he still wants it, put the same words up again with "again": true')
+    if (this.store.sameWordsElsewhere(code, yes.items ?? d.items, this.now() - 24 * 3600_000)) throw new BridgeError(409, 'the same message is already waiting or gone elsewhere. Nothing was sent')
+    if (this.store.getMeta(`terminal_prompt:${yes.promptId}`)) throw new BridgeError(409, 'that answer of his was already used. Nothing was sent')
+    const latest = await this.stillHisLatest(session, yes.promptId, yes.prompt, yes.from)
+    if (latest === 'missing') throw new BridgeError(409, "his answer is not in this chat's record as typed by him. Nothing was sent")
+    if (latest === 'more') throw new BridgeError(409, 'he has typed more since that answer, so it may not stand any more. Nothing was sent. If he still wants it, put the same words up again with "again": true')
+    this.store.setMeta(`terminal_prompt:${yes.promptId}`, String(this.now()))
+    if (!this.store.transition(code, 'expired', 'pending')) throw new BridgeError(409, `message ${code} changed state`)
+    this.store.answerTerminal(code, session)
+    log('terminal_earlier_yes', { code })
+    this.terminalSending.add(code)
+    try { await this.terminalSend(session, code, yes.items, yes.prompt, yes.promptId, '', 0, true) } finally { this.terminalSending.delete(code) }
+    return { ok: true, code, to: namesOf(d).join(', ') }
+  }
+
+  /**
+   * Is this prompt in Claude Code's record of the chat as typed by him (typed, or a suggestion he took; written after
+   * `from`), with these words, and has he typed nothing since (a prompt, or a message he queued while a turn ran, which
+   * Claude Code records as an attachment)? Read from `from` to the end, streamed: a long turn of tool output can sit
+   * between his prompt and now, and a chat's record can be very large.
+   */
+  private async stillHisLatest(session: string, promptId: string, prompt: string, from: number): Promise<'ok' | 'missing' | 'more'> {
+    const f = this.transcriptFile(session, '')
+    if (!f) return 'missing'
+    let found = false
+    const input = createReadStream(f, { encoding: 'utf8', start: Math.max(0, from) })
+    try {
+      for await (const line of createInterface({ input, crlfDelay: Infinity })) {
+        if (!line.includes('"human"')) continue
+        let e: any
+        try { e = JSON.parse(line) } catch { continue }
+        // a prompt has its origin at the top; a message he queued while a turn ran is an attachment carrying its own
+        // (measured on real records, 28 Nov 2026: {type: "attachment", attachment: {type: "queued_command", origin:
+        // {kind: "human"}}}, no top-level origin; a task notification is queued the same way with another kind)
+        if ((e?.origin?.kind ?? e?.attachment?.origin?.kind) !== 'human') continue
+        if (!found) {
+          if (e.origin?.kind !== 'human' || e.type !== 'user' || e.promptId !== promptId || e.sessionId !== session) continue
+          if (e.promptSource !== 'typed' && e.promptSource !== 'suggestion_accepted') continue
+          const c = e.message?.content
+          const text = typeof c === 'string' ? c : Array.isArray(c) ? c.filter((x: any) => x?.type === 'text').map((x: any) => x.text).join('') : ''
+          if (text.trim() === prompt.trim()) found = true
+          continue
+        }
+        return 'more'
+      }
+    } catch { return 'missing' } finally { input.destroy() }
+    return found ? 'ok' : 'missing'
+  }
+
+  /** The send behind a yes in a Claude Code chat: first the transcript, then the send, then the line he reads. `checked`: the transcript was already checked. */
+  private async terminalSend(session: string, code: string, items: DraftItem[] | null, prompt: string, promptId: string, transcriptPath: string, from: number, checked = false): Promise<void> {
+    const typed = checked || await this.typedInTranscript(session, promptId, prompt, transcriptPath, from)
     const d0 = this.store.getDraft(code)!
     const to = namesOf(d0).join(', ')
     if (!typed) {
@@ -2443,8 +2629,9 @@ export class Bridge {
     const to = namesOf(d).join(', ')
     let line: string
     if (d.status === 'pending' && this.store.transition(code, 'pending', 'expired')) line = `${SEND_MARK} Not sent to ${to}: I restarted before I could send it. Ask me again if you still want it.`
-    else if (d.status === 'sent') line = `${SEND_MARK} Sent to ${to} ✓`
+    else if (d.status === 'sent') line = d.items[0]?.kind === 'group' ? `${SEND_MARK} Made the group ${to} ✓` : `${SEND_MARK} Sent to ${to} ✓`
     else if (d.status === 'scheduled') line = `${SEND_MARK} Approved. It goes to ${to} ${sayWhen(d.sendAt ?? this.now(), this.now())}, by itself.`
+    else if ((d.status === 'sending' || d.status === 'partial') && d.items[0]?.kind === 'group') line = `${SEND_MARK} Making the group ${to} was cut off by a restart, so I can't tell whether it exists. Look in your WhatsApp before asking again.`
     else if (d.status === 'sending' || d.status === 'partial') line = `${SEND_MARK} The message to ${to} may have gone out only in part: I restarted while sending. Check your WhatsApp chat with them before trying again.`
     else line = `${SEND_MARK} Not sent to ${to}.`
     log('terminal_yes_settled', { code, status: d.status })
@@ -2573,6 +2760,7 @@ export class Bridge {
     try {
       const built = buildItems(body?.items, this.d.history, await this.prepare(body?.items))
       const options = buildOptions(built, body?.alternatives)
+      this.refuseRepeatedGroup(built)
       for (const t of built) {
         if (t.kind === 'text' && this.store.alreadyGoing(t.chatRef, t.messages, this.now() - 24 * 3600_000)) {
           throw new DraftError(`exactly these words already went (or are set to go) to ${t.name} in the last day; nothing was put up`)
@@ -2614,7 +2802,7 @@ export class Bridge {
     return Object.entries(this.phoneChecks()).sort((a, b) => b[1] - a[1]).slice(0, 8).flatMap(([code]) => {
       const d = this.store.getDraft(code)
       if (!d) return []
-      return [{ ...this.phoneStatus(code), to: namesOf(d).join(', '), words: plain(d.items.flatMap(i => (i.kind === 'text' ? i.messages : [])).join(' / '), 120) }]
+      return [{ ...this.phoneStatus(code), to: namesOf(d).join(', '), words: plain(d.items.flatMap(i => (i.kind === 'text' || i.kind === 'group' ? i.messages : [])).join(' / '), 120) }]
     })
   }
 
@@ -2623,11 +2811,16 @@ export class Bridge {
     if (!this.isPhoneCheck(code)) throw new BridgeError(404, 'no such message put up from a Claude chat (checks are kept two days)')
     const d = this.store.getDraft(code)!
     const to = namesOf(d).join(', ')
+    // a group: "partial" can mean not made at all, so the line follows what happened to the group itself (part 0)
+    const made = d.items[0]?.kind === 'group' ? this.store.receipts(code).find(r => r.idx === 0 && r.part === 0)?.status : undefined
+    const groupPartial = made === 'failed' ? `The group ${to} was not made, and nothing was sent: they were told on WhatsApp.`
+      : made === 'unknown' ? `Not sure the group ${to} was made (WhatsApp did not answer clearly): they were told on WhatsApp to look first.`
+        : `Made the group ${to}, but not everything went (someone could not be added, or a first message did not go): they were told on WhatsApp.`
     const text = {
       pending: `Waiting for their yes on WhatsApp. Nothing has been sent to ${to}.`,
-      sending: `Sending to ${to} now.`,
-      sent: `Sent to ${to} on their yes.`,
-      partial: `Only part of it went to ${to}: they were told on WhatsApp.`,
+      sending: d.items[0]?.kind === 'group' ? `Making the group ${to} now.` : `Sending to ${to} now.`,
+      sent: d.items[0]?.kind === 'group' ? `Made the group ${to} on their yes.` : `Sent to ${to} on their yes.`,
+      partial: d.items[0]?.kind === 'group' ? groupPartial : `Only part of it went to ${to}: they were told on WhatsApp.`,
       failed: `It did not go to ${to}: they were told on WhatsApp.`,
       scheduled: `Approved; it goes to ${to} ${sayWhen(d.sendAt ?? this.now(), this.now())}, by itself.`,
       cancelled: `Not sent: they said no (or called it off). Nothing went to ${to}.`,
@@ -2911,6 +3104,11 @@ export class Bridge {
       }
       case 'POST /terminal/show':
         return json(res, 200, await this.terminalShow(this.terminalSession(req, body)))
+      case 'POST /terminal/earlier-yes': {
+        const session = String(body?.session ?? '')
+        if (!TERMINAL_SESSION.test(session)) throw new BridgeError(400, 'session must be the Claude Code session id ($CLAUDE_CODE_SESSION_ID)')
+        return json(res, 200, await this.useEarlierYes(session, String(body?.code ?? '').toUpperCase()))
+      }
       case 'POST /terminal/answer':
         return json(res, 200, await this.terminalAnswer(this.terminalSession(req, body), String(body.prompt ?? ''), String(body.promptId ?? '').slice(0, 64), String(body.transcriptPath ?? ''), Number(body.sentAt) || Date.now()))
       case 'POST /people/notice': {

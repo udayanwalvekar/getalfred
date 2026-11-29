@@ -27,6 +27,22 @@ export class StandinSock {
   async readMessages() {}
   /** archive / mute / pin: his own chat list (kept, so /sent shows what changed) */
   async chatModify(mod: any, jid: string) { this.sent.push({ jid, content: { chatModify: mod }, id: `STANDIN-MOD${++this.n}`, at: Date.now() }) }
+  /** group intro: a made-up group (kept, so /sent shows it); everyone asked for gets in */
+  groups: { id: string; subject: string; participants: string[]; at: number }[] = []
+  async groupCreate(subject: string, participants: string[]) {
+    const id = `120363555${String(Date.now()).slice(-6)}${this.groups.length}@g.us`
+    this.groups.push({ id, subject, participants, at: Date.now() })
+    this.sent.push({ jid: id, content: { groupCreate: { subject, participants } }, id: `STANDIN-GROUP${++this.n}`, at: Date.now() })
+    return { id, participants: [{ id: SELF }, ...participants.map(p => ({ id: p }))] }
+  }
+  async groupMetadata(id: string) {
+    const g = this.groups.find(x => x.id === id)
+    if (!g) throw new Error('item-not-found')
+    return { id, subject: g.subject, participants: [{ id: SELF }, ...g.participants.map(p => ({ id: p }))] }
+  }
+  async groupFetchAllParticipating() {
+    return Object.fromEntries(this.groups.map(g => [g.id, { id: g.id, subject: g.subject, creation: Math.floor(g.at / 1000), owner: SELF, participants: [] }]))
+  }
   async logout() { this.loggedOut = true; this.emit('connection.update', { connection: 'close', lastDisconnect: { error: { output: { statusCode: 401 } } } }) }
   end() {}
 }
@@ -61,6 +77,7 @@ export function standinControl(sock: StandinSock, port: number, token: string, o
           at: x.at, toSelf: x.jid === SELF, ...(x.jid === SELF ? {} : { to: x.jid }),
           ...(x.content.react ? { react: x.content.react.text }
             : x.content.chatModify ? { chatModify: x.content.chatModify }
+              : x.content.groupCreate ? { groupCreate: x.content.groupCreate }
               : x.content.forward ? { forwarded: x.content.forward.message?.conversation ?? '' }
                 : { text: x.content.text ?? x.content.caption ?? (x.content.document || x.content.image ? `[file ${x.content.fileName ?? 'photo'}]` : '[file]') }),
           ...(x.opts?.quoted ? { quoting: x.opts.quoted.key?.id } : {}),

@@ -161,14 +161,44 @@ export function classify(text: string, names: Iterable<string> = []): Verdict {
  * by itself. With a message waiting, the session is handed it and may say "that was his yes" (the words
  * and the person stay exactly the ones he was shown); `time` = he also said when.
  */
-export function nearYes(text: string): { time: boolean } | null {
+export function nearYes(text: string): { time: boolean; pick: boolean } | null {
   const raw = String(text ?? '').trim()
   if (!raw || raw.includes('?')) return null
   const words = normalize(raw).split(' ').filter(Boolean)
   if (!words.length || words.length > 14) return null
   if (words.some(w => CHANGE.has(w))) return null
   if (!words.some(w => SEND.has(w) || (YES.has(w) && w !== 'do'))) return null
-  return { time: words.some(w => TIME.has(w) || /^\d/.test(w)) }
+  return { time: words.some(w => TIME.has(w) || /^\d/.test(w)), pick: words.some(w => w in PICKS || /\d/.test(w)) }
+}
+
+/**
+ * Words in the rest of a message that may take the yes back, change the words, or pick or time them: every CHANGE
+ * word except the plain question words (his own "why is it idea dump" is about something else), reversals, and
+ * Hindi for change. Too wide on purpose: a miss here only means one more ask.
+ */
+const QUESTION = new Set(['why', 'what', 'how', 'who', 'which'])
+const EDITS = new Set([
+  ...[...CHANGE].filter(w => !QUESTION.has(w)),
+  'nvm', 'nevermind', 'never', 'mind', 'nah', 'nope', 'forget', 'scratch', 'jk', 'kidding', 'actually', 'undo', 'later', 'lekin', 'par',
+  'badlo', 'badal', 'badle', 'hata', 'hatao', 'ruk', 'ruko', 'reword', 'tweak', 'correct', 'name', 'spelling', 'cut', 'drop', 'skip',
+])
+/** Times in the rest of a message (the short words like "in", "at", "by" are too common to count there). */
+const STRONG_TIME = new Set([...TIME].filter(w => !['in', 'at', 'by', 'after', 'before', 'next', 'day', 'days', 'week'].includes(w)))
+
+/**
+ * His message opens with a plain yes as a sentence of its own, then goes on about something else: "send it.
+ * why is it idea dump. build it" (the first user, 28 Nov 2026). The bridge never sends on this by itself; the
+ * session says whether the yes was about the words shown. Null when the rest may take it back, change the words,
+ * pick a wording or name a time.
+ */
+export function leadingYes(text: string, names: Iterable<string> = []): Verdict | null {
+  const m = /^([^.!?\n]+)[.!\n]+\s*(\S[\s\S]*)$/.exec(String(text ?? '').trim())
+  if (!m) return null
+  const v = classify(m[1]!, names)
+  if (v.kind !== 'approve' || v.strength === 'ack' || v.bare) return null
+  const rest = normalize(m[2]!).split(' ').filter(Boolean)
+  if (rest.some(w => EDITS.has(w) || STRONG_TIME.has(w) || w in PICKS || /\d/.test(w))) return null
+  return v
 }
 
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'

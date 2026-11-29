@@ -20,7 +20,8 @@ export function firstName(pushName: unknown): string | null {
 export function welcomeMessages(name: string | null, s: KitSettings): string[] {
   const can: string[] = ['Work on your laptop for you']
   if (isOn(s, 'browser')) can.push('Use your browser')
-  if (isOn(s, 'sendChecks')) can.push('Message people for you')
+  // group intro (0.4.3) rides on the messaging bullet: his rule is a few simple bullets, not one per part ("four", 27 Nov 2026)
+  if (isOn(s, 'sendChecks')) can.push(isOn(s, 'groupIntro') ? 'Message people, make group intros' : 'Message people for you')
   if (isOn(s, 'headsUp')) can.push('Send you a brief every morning')
   if (isOn(s, 'agents')) can.push('Talk to your Claude or Codex agents')
   return [

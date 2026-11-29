@@ -18,6 +18,7 @@ export const FEATURES = {
   talker: 'quick talker: a fast model answers "hey", "done?" and "on it" while the session works; "stop" works at once',
   reactions: 'reactions: 👀 on every message at once, then a fitting emoji',
   sendChecks: 'send checks: messages, files, reactions and mark-read for other people, timed sends, each on his one yes',
+  groupIntro: 'group intro: a new WhatsApp group with the people he names (him as its admin) and its first messages, made on his one yes, for introductions (needs send checks)',
   tidy: 'chat tidy-up: quote-replies and forwards (each on his one yes, like any message), and archiving, muting and pinning his own chats',
   reminders: 'reminders and timed tasks',
   headsUp: 'the 9:00 morning heads-up (needs reminders and chat history)',
@@ -36,7 +37,7 @@ export type Feature = keyof typeof FEATURES
 export const FEATURE_NAMES = Object.keys(FEATURES) as Feature[]
 
 /** What a feature cannot work without (directly; needsAll follows the chain). */
-export const NEEDS: Partial<Record<Feature, Feature[]>> = { sendChecks: ['history'], fromClaude: ['sendChecks'], headsUp: ['reminders', 'history'], agentPings: ['agents'], tidy: ['history'], people: ['history'], talkForMe: ['history'] }
+export const NEEDS: Partial<Record<Feature, Feature[]>> = { sendChecks: ['history'], fromClaude: ['sendChecks'], groupIntro: ['sendChecks'], headsUp: ['reminders', 'history'], agentPings: ['agents'], tidy: ['history'], people: ['history'], talkForMe: ['history'] }
 
 /**
  * How each part is named in the chat ("settings" lists these; every line fits on one line of a phone, about 35
@@ -45,6 +46,7 @@ export const NEEDS: Partial<Record<Feature, Feature[]>> = { sendChecks: ['histor
 export const CHAT_LABELS: [Feature, string][] = [
   ['headsUp', 'Morning brief at 9'],
   ['sendChecks', 'Message people for you'],
+  ['groupIntro', 'Group intro'],
   ['fromClaude', 'Message from your Claude'],
   ['history', 'Read your old chats'],
   ['tidy', 'Tidy your chats'],
@@ -67,6 +69,7 @@ export const ALIASES: Record<Feature, string[]> = {
   sendChecks: ['message people', 'message people for you', 'messaging people', 'messages to people', 'sending messages', 'send checks'],
   fromClaude: ['message from your claude', 'message from claude', 'message from claude code', 'messages from your claude', 'messages from claude',
     'whatsapp from claude', 'whatsapp from your claude', 'claude to whatsapp', 'send from claude', 'terminal checks', 'terminal send checks'],
+  groupIntro: ['group intro', 'group intros', 'group intro feature', 'make groups', 'new groups', 'intro groups'],
   history: ['old chats', 'read old chats', 'read your old chats', 'reading old chats', 'chat history', 'history'],
   tidy: ['tidy', 'tidy your chats', 'tidy chats', 'chat tidy-up', 'chat tidy up', 'tidy-up', 'tidy up', 'archive, mute and pin', 'archive mute and pin', 'archive mute pin', 'quote replies and forwards'],
   people: ['people notes', 'people note', 'notes on people', 'notes about people', 'people', 'personal crm', 'crm', 'contact notes'],

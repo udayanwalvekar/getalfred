@@ -1,6 +1,11 @@
 # What's new
 One section per release. After an update, the first lines of its section reach the person once on WhatsApp.
 
+## 0.4.3
+- New: group intro. "Make a group with Sam and Lena to introduce them": you see the group and its first message, and one yes makes it.
+- You're its admin. If WhatsApp won't let me add someone (their privacy settings), I tell you who.
+- In a Claude Code chat, "send it. and then …" now counts as your yes. No second ask.
+
 ## 0.4.2
 - New: ask Claude in any chat to WhatsApp someone. From the Claude app, the words come here, and your yes sends them.
 - Your Claude Code now knows me (a small skill). Ask any chat "is Alfred working?" or "turn off the morning brief".

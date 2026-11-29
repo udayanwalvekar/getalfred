@@ -218,6 +218,20 @@ test('the assistant\'s own background session never loads the skill (its setting
   assert.match(text, /If you have WhatsApp tools of your own \(reply, send_check\), you are Alfred: ignore this skill\./)
 })
 
+test('group intro in the skill: how to put a new group up from a Claude chat while it is on; listed as off, with how to turn it on, while it is off', () => {
+  const tpl = readFileSync(join(REPO, 'home', 'claude-skill.md'), 'utf8')
+  const o = { cli: '~/.alfred/current/bin/cli', version: '0.4.3', appDir: '~/.alfred' }
+  const on = renderSkill(tpl, DEFAULTS, o)
+  assert.match(on, /- \*\*Group intro\*\*, a new group to introduce people/)
+  assert.match(on, /~\/\.alfred\/current\/bin\/cli message '\{"items":\[\{"to":"Group name","group":\{"name":"Group name","members":\["Exact Name","Exact Name"\]\},"messages":\["first message in it"\]\}\]\}'/)
+  assert.match(on, /- \*\*Group intro\*\*: "make a group with Sam and Lena"/, 'and in the list of what is on')
+  assert.match(on, /make a WhatsApp group to introduce people/, 'the description brings the skill in for it')
+  const offS = { ...DEFAULTS, features: { ...DEFAULTS.features, groupIntro: false } }
+  const off = renderSkill(tpl, offS, o)
+  assert.doesNotMatch(off, /"group":/)
+  assert.match(off, /- Group intro: off\. In WhatsApp: "turn on group intro"\./)
+})
+
 test('switches by the names he uses: "morning brief", "Morning brief at 9", "the people notes"', () => {
   const m = mac()
   for (const [said, part] of [['morning brief', 'headsUp'], ['Morning brief at 9', 'headsUp'], ['the people notes', 'people'], ['talker', 'talker']]) {

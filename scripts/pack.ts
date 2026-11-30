@@ -31,6 +31,9 @@ export const FILES = [
   // the PolyForm Strict License 1.0.0, unaltered, under one "Required Notice:" line (his yes, 30 Nov 2026: "yes for
   // polyform"; "free to use, but cannot sell, cannot use commercially ... I don't want anyone to fork it and use it")
   'LICENSE',
+  // his written permission on top of it (30 Nov 2026): his company's team may use Alfred for their work there for six
+  // months; it travels with the licence it adds to
+  'PERMISSIONS.md',
   'docs/addons.md', 'docs/setup-page.png', 'docs/alfred.png', 'docs/whatsapp.png', 'docs/settings.png', 'docs/agents.png', 'docs/done.png', 'docs/welcome-dark.png', 'docs/welcome-light.png',
 ]
 

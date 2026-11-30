@@ -37,7 +37,7 @@ const deps: any = {
   features: readSettings(stateDir),
   // never the Mac owner's own Claude Code and Codex sessions: a sim's agents live in its own state folder
   // (28 Nov 2026: a sim with the real folders pinged the stand-in phone about one of his real agents)
-  agentSources: { claudeDir: join(stateDir, 'agents', 'claude'), codexDir: join(stateDir, 'agents', 'codex') },
+  agentSources: { claudeDir: join(stateDir, 'agents', 'claude'), codexDir: join(stateDir, 'agents', 'codex'), antigravityDir: join(stateDir, 'agents', 'antigravity'), antigravityOpen: () => new Map(), terminalClis: () => [] },
 }
 // add-ons: the session's files are re-made by the run's own script; here only their tasks and the yes matter
 deps.afterAddons = async () => { log('sim_after_addons', {}) }

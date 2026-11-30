@@ -30,7 +30,7 @@ const WELCOME_1 = `⚛️ Hi Sam! I run on your laptop, but you can talk to me h
 • Work on your laptop, browser too
 • Message people, make group intros
 • Send you a brief every morning
-• Talk to your Claude or Codex agents
+• Talk to your other AI agents
 • Build any feature you want`
 const WELCOME_2 = '⚛️ You can send me voice notes, photos, anything.\n\nIn any Claude chat on this laptop, you can also ask Claude to WhatsApp someone. You say yes in that chat, or here from the Claude app. For that I added two small hooks to your Claude Code.'
 

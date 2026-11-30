@@ -371,7 +371,9 @@ export function claudeSkill(c: KitConfig, s: KitSettings): string[] {
     const template = readFileSync(join(c.KIT_DIR, 'home', 'claude-skill.md'), 'utf8')
     const home = homedir()
     const short = (p: string) => (p.startsWith(home + '/') ? '~' + p.slice(home.length) : p)
-    const o = { cli: cliPath(c.APP_DIR, home), version: CODE_VERSION, appDir: short(c.APP_DIR) }
+    // Alfred's A2A address and its token's file (the bridge's port + 2: src/lib/a2a-gateway.ts)
+    const a2a = { url: `http://127.0.0.1:${Number(c.CLAUDE_WA_PORT) + 2}`, tokenFile: short(join(c.CLAUDE_WA_STATE, 'a2a-token')) }
+    const o = { cli: cliPath(c.APP_DIR, home), version: CODE_VERSION, appDir: short(c.APP_DIR), a2a }
     const r = installSkill(c.CLAUDE_CONFIG_DIR, name => renderSkill(template, s, { ...o, name }), c.CLAUDE_WA_STATE)
     if (r.theirs.length) console.error(`kit-config: a skill of theirs is called ${r.theirs.join(' and ')}; it is left as it is${r.path ? '' : ', so the product\'s own skill was not added'}`)
     return r.changed && r.path ? [r.path] : []

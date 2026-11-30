@@ -16,7 +16,7 @@ Claude sets it up in that chat. Then you scan a code with your phone, and everyt
 
 1. **Works on your Mac for you, from your phone.** Ask in your own "Message yourself" chat, typed or as a voice note. Claude Code does the work.
 2. **Messages people for you.** It shows you the exact words and sends only after your yes. Every morning at 9, it tells you what's waiting on you.
-3. **Talks to your Claude and Codex agents.** "What are my agents doing?" gets you one line each. It pings you when one is done or needs you.
+3. **Talks to your other AI agents on your Mac.** Your Claude Code and Codex sessions, and Gemini (Antigravity), Gemini CLI and Cursor's CLI open in Terminal. "What are my agents doing?" gets you one line each, "tell <name> to …" passes one a message, and it pings you when one is done or needs you. Claude Code gets it through its own messaging and Codex through its own queue; for Antigravity, Gemini CLI and Cursor's CLI, which have no way in, it types your words into their Terminal tab. Alfred speaks the agent-to-agent protocol. By default only Alfred uses it: your agents can talk to Alfred, not to each other through it. You can extend that in settings. Agents can over-communicate, so Alfred keeps each one to a small talk budget: 10 A2A messages an hour each way, and 3 back-and-forths without you before it stops and tells you in one line.
 
 <img src="https://cdn.jsdelivr.net/npm/getalfred/docs/whatsapp.png" width="300" alt="Saying hi in Message yourself: Alfred lists what it can do"> <img src="https://cdn.jsdelivr.net/npm/getalfred/docs/agents.png" width="300" alt="What are my agents doing?">
 
@@ -62,6 +62,8 @@ Talk for me and people notes stay off until you turn them on. Type `settings` in
 <sub>It runs Claude Code with permission prompts off, sends what it reads to Claude, links WhatsApp the way WhatsApp Web does (unofficial, a small risk), and works while your Mac is awake.</sub>
 
 Free for personal use under the PolyForm Strict License 1.0.0 (see LICENSE). Not for commercial use, cold messages or promotions (see Use policy).
+
+GrowthX has written permission to use it for work until 31 May 2027 (see PERMISSIONS.md).
 
 ## Use policy
 

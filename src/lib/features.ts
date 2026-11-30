@@ -26,8 +26,10 @@ export const FEATURES = {
   voice: 'voice notes turned into text on this Mac',
   freshChat: 'a fresh chat after 2 quiet hours, and the topic notebook',
   browser: 'a browser of its own on this Mac (its own profile, not his everyday browser), for looking things up and filling pages',
-  agents: 'his Claude Code and Codex sessions on this Mac: what each is doing, and passing a message to one',
-  agentPings: 'a ping on WhatsApp when one of his Claude Code or Codex sessions finishes a long job or waits for him (needs agents)',
+  agents: 'his other AI agents on this Mac: Claude Code, Codex and Antigravity (Gemini) sessions, Gemini CLI and Cursor CLI open in Terminal, and A2A agents he connects; what each is doing, and passing a message to one (Claude Code: its own messaging; Codex: codex queue; Antigravity, Gemini CLI, Cursor CLI: typed into their Terminal tab; A2A agents: over A2A)',
+  agentPings: 'a ping on WhatsApp when one of his Claude Code, Codex or Antigravity sessions finishes a long job or waits for him (needs agents)',
+  a2aGateway: 'agent-to-agent (A2A): Alfred speaks the agent-to-agent protocol on this Mac (127.0.0.1 only, a token needed). Alfred only by default: his agents can message Alfred (shown to him) and Alfred can message agents that speak A2A, never one agent another through Alfred; each agent keeps to a talk budget (needs agents)',
+  agentRelay: 'agents talking to each other: lets his agents reach each other (and his sessions) through Alfred\'s A2A address, each its own way; off by default (agents can over-communicate), and the talk budget still applies (needs agent-to-agent)',
   people: 'people notes: a private page about each person he really talks to and each group he takes part in, read once from his chat history and kept up to date every night (off by default: the first read uses part of his Claude plan; needs chat history)',
   talkForMe: 'talk for me: for the minutes he sets, the assistant replies by itself to one person he names, in his voice; every line is shown to him (off by default; needs chat history)',
   fromClaude: 'message from your Claude: in any Claude chat on this Mac, Claude can put a WhatsApp message to someone up for his yes: typed in a Claude Code chat in Terminal (two small hooks in his Claude Code settings), or here on WhatsApp from the Claude app (needs send checks)',
@@ -37,7 +39,7 @@ export type Feature = keyof typeof FEATURES
 export const FEATURE_NAMES = Object.keys(FEATURES) as Feature[]
 
 /** What a feature cannot work without (directly; needsAll follows the chain). */
-export const NEEDS: Partial<Record<Feature, Feature[]>> = { sendChecks: ['history'], fromClaude: ['sendChecks'], groupIntro: ['sendChecks'], headsUp: ['reminders', 'history'], agentPings: ['agents'], tidy: ['history'], people: ['history'], talkForMe: ['history'] }
+export const NEEDS: Partial<Record<Feature, Feature[]>> = { sendChecks: ['history'], fromClaude: ['sendChecks'], groupIntro: ['sendChecks'], headsUp: ['reminders', 'history'], agentPings: ['agents'], a2aGateway: ['agents'], agentRelay: ['a2aGateway'], tidy: ['history'], people: ['history'], talkForMe: ['history'] }
 
 /**
  * How each part is named in the chat ("settings" lists these; every line fits on one line of a phone, about 35
@@ -56,8 +58,10 @@ export const CHAT_LABELS: [Feature, string][] = [
   ['reminders', 'Reminders'],
   ['voice', 'Voice notes'],
   ['browser', 'Use your browser'],
-  ['agents', 'Your Claude and Codex agents'],
+  ['agents', 'Your AI agents'],
   ['agentPings', 'Ping me when an agent is done'],
+  ['a2aGateway', 'Agent-to-agent (A2A)'],
+  ['agentRelay', 'Agents talking to each other'],
   ['reactions', 'Emoji reactions'],
   ['talker', 'Quick replies while I work'],
   ['freshChat', 'Fresh chat after 2 quiet hours'],
@@ -76,7 +80,10 @@ export const ALIASES: Record<Feature, string[]> = {
   reminders: ['reminders'],
   voice: ['voice notes', 'voice note', 'voice'],
   browser: ['browser', 'use your browser', 'browsing'],
-  agents: ['agents', 'claude and codex agents', 'your claude and codex agents', 'claude agents', 'codex agents', 'terminal agents'],
+  agents: ['agents', 'your agents', 'ai agents', 'your ai agents', 'other agents', 'claude and codex agents', 'your claude and codex agents', 'claude agents', 'codex agents', 'terminal agents',
+    'gemini agents', 'antigravity agents', 'cursor agents', 'a2a agents'],
+  agentRelay: ['agents talking to each other', 'agents talk to each other', 'agents talking', 'agent relay', 'relay', 'agents to each other', 'agent to agent relay', 'agents messaging each other'],
+  a2aGateway: ['agent-to-agent', 'agent to agent', 'agent-to-agent (a2a)', 'agent to agent protocol', 'agent-to-agent protocol', 'a2a', 'a2a gateway', 'a2a address', 'a2a protocol', 'a2a server'],
   agentPings: ['agent pings', 'pings', 'ping me when an agent is done', 'agent done pings', 'agent notifications', 'pings when an agent is done'],
   reactions: ['reactions', 'emoji reactions', 'emoji', 'emojis'],
   talker: ['quick replies', 'quick replies while i work', 'quick talker', 'talker'],
@@ -128,7 +135,9 @@ export type KitSettings = {
  * switch (kit-config), so an install whose file says a part is off keeps it off after an update. Only a part the file
  * has no line for (a new install, or a part newer than the file) gets its default.
  */
-export const OFF_BY_DEFAULT: Feature[] = ['people', 'talkForMe']
+// agents talking to each other through Alfred too (his words, 30 Nov 2026: "have this agent-to-agent protocol limitation
+// only for Alfred, unless the user wants to extend this permission later"): Alfred's own A2A use is on, the relay is not
+export const OFF_BY_DEFAULT: Feature[] = ['people', 'talkForMe', 'agentRelay']
 
 export const DEFAULTS: KitSettings = {
   version: SETTINGS_VERSION,
@@ -212,7 +221,7 @@ export function renderRules(template: string, s: KitSettings): string {
   const lines: string[] = []
   const stack: boolean[] = []
   for (const line of template.split('\n')) {
-    const open = line.match(/^\s*<!-- feature: ([!A-Za-z+]+) -->\s*$/)
+    const open = line.match(/^\s*<!-- feature: ([!A-Za-z0-9+]+) -->\s*$/)
     if (open) { stack.push(keep(open[1]!)); continue }
     if (/^\s*<!-- \/feature -->\s*$/.test(line)) {
       if (!stack.length) throw new Error('the rules template closes a feature block it never opened')

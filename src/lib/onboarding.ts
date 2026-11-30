@@ -4,6 +4,7 @@
 // The words are the first user's (27 Nov 2026, round 4 of the product scope); the bridge adds the reply prefix (⚛️).
 
 import { CHAT_LABELS, type Feature, type KitSettings, NEEDS, isOn, needsAll } from './features.ts'
+import { TALK } from './talk-budget.ts'
 
 /** "Sam Rivera" -> "Sam"; anything that is not a plain name -> null (then: "Hi!"). */
 /** "A and B", "A, B and C": parts named in one sentence */
@@ -24,7 +25,8 @@ export function welcomeMessages(name: string | null, s: KitSettings): string[] {
   // group intro (0.4.3) rides on the messaging bullet: his rule is a few simple bullets, not one per part ("four", 27 Nov 2026)
   if (isOn(s, 'sendChecks')) can.push(isOn(s, 'groupIntro') ? 'Message people, make group intros' : 'Message people for you')
   if (isOn(s, 'headsUp')) can.push('Send you a brief every morning')
-  if (isOn(s, 'agents')) can.push('Talk to your Claude or Codex agents')
+  // his "talk to any agent on your claude codex cursor or gemini" (30 Nov 2026); the tools are named in settings and the README (one line at 390 px)
+  if (isOn(s, 'agents')) can.push('Talk to your other AI agents')
   if (isOn(s, 'addons')) can.push('Build any feature you want')
   return [
     `Hi${name ? ` ${name}` : ''}! I run on your laptop, but you can talk to me here. I can:\n\n${can.map(c => `• ${c}`).join('\n')}`,
@@ -50,10 +52,17 @@ export function settingsText(s: KitSettings, briefAt?: string, o: { historyReady
   if (historyWaits) notes.push(`Read your old chats needs one switch on your laptop: open Terminal and type ${o.product ?? 'npx getalfred'} history.`)
   else if (waiting.length) notes.push(`${waiting.map(labelOf).reduce(andList, '')} ${waiting.length > 1 ? 'need' : 'needs'} old chats: say 'turn on old chats'.`)
   // never "turn off build your own feature": it is the part to try (the first user, 30 Nov 2026: "highlight ... proactively")
+  // agent-to-agent, in his words for it (30 Nov 2026): only Alfred by default, how to extend it, and the talk budget
+  if (working('a2aGateway')) notes.push(A2A_WORDS(working('agentRelay')))
   const example = CHAT_LABELS.find(([f]) => working(f) && f !== 'addons')
   const how = !example ? `Say 'turn on reminders' to change one.` : example[0] === 'headsUp' ? `Say 'turn off morning brief' to change one.` : `Say 'turn off ${example[1].toLowerCase()}' to change one.`
   return [`Here's what's on:`, '', ...rows, '', ...notes, ...(notes.length ? [''] : []), how].join('\n')
 }
+
+/** What settings (and SETUP.md, the README) say about agent-to-agent. */
+export const A2A_WORDS = (relay: boolean) => relay
+  ? `Alfred speaks the agent-to-agent protocol. You let your agents talk to each other through it too ('turn off agents talking to each other' to go back to Alfred only). Agents can over-communicate, so Alfred keeps each one to a small talk budget: ${TALK.perHour} A2A messages an hour each way, and ${TALK.rounds} back-and-forths without you, then one line to you.`
+  : `Alfred speaks the agent-to-agent protocol. By default only Alfred uses it: your agents can talk to Alfred, not to each other through it. Say 'turn on agents talking to each other' to extend it. Agents can over-communicate, so Alfred keeps each one to a small talk budget: ${TALK.perHour} A2A messages an hour each way, and ${TALK.rounds} back-and-forths without you, then one line to you.`
 
 /** What he types to switch a part: its name in the chat, or the short form people say ("old chats"). */
 const sayName = (f: Feature) => f === 'history' ? 'old chats' : labelOf(f).toLowerCase()
@@ -85,12 +94,18 @@ export function switchedText(f: Feature, on: boolean, before: KitSettings, after
   const alsoOn = CHAT_LABELS.map(([g]) => g).filter(g => g !== f && !isOn(before, g) && isOn(after, g))
   const also = alsoOn.length ? ` So ${alsoOn.length > 1 ? 'are' : 'is'} ${alsoOn.map(labelOf).reduce(andList, '')}.` : ''
   if (missing.length) return `${name} is on, but it needs ${missing.map(labelOf).reduce(andList, '')} too. Say 'turn on ${sayName(missing[0]!)}'.`
+  // his words, 30 Nov 2026: "Please note that agents to over communicate or something. And they should respect of how much they talk."
+  if (f === 'agentRelay') return `${name} is on: your agents can now reach each other through Alfred. ${RELAY_WARNING}${also}`
   if (f === 'history' && o.historyReady === false) {
     const then = alsoOn.length ? ` Then ${alsoOn.map(labelOf).reduce(andList, '')} ${alsoOn.length > 1 ? 'work' : 'works'} too.` : ''
     return `${name} is on. It needs one switch on your laptop first: open Terminal and type ${o.product} history.${then}`
   }
-  return `${name} is on.${also}`
+  // the relay came on with another part (agent-to-agent switched on after it): the warning still comes
+  return `${name} is on.${also}${alsoOn.includes('agentRelay') ? ` ${RELAY_WARNING}` : ''}`
 }
+
+/** What he is told whenever agents may now reach each other through Alfred. */
+const RELAY_WARNING = `Agents can over-communicate, so each one still keeps to its talk budget (${TALK.perHour} A2A messages an hour each way; ${TALK.rounds} back-and-forths without you, then one line to you).`
 
 /** A plain greeting: after the welcome, nothing more needs saying. */
 export function isGreeting(text: string): boolean {

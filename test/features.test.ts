@@ -21,7 +21,7 @@ test('the settings file: a version, every part on by default, the Sonnet session
   const dir = tmp()
   assert.deepEqual(readSettings(dir), DEFAULTS, 'no file yet: everything on')
   assert.equal(DEFAULTS.version, 1)
-  assert.deepEqual(FEATURE_NAMES.filter(f => !DEFAULTS.features[f]), ['people', 'talkForMe'], 'every part on except people notes and talk for me')
+  assert.deepEqual(FEATURE_NAMES.filter(f => !DEFAULTS.features[f]), ['agentRelay', 'people', 'talkForMe'], 'every part on except agents talking to each other (Alfred only by default), people notes and talk for me')
   assert.equal(DEFAULTS.features.addons, true, 'build your own feature is on by default (his words, 30 Nov 2026: "let\'s turn it on, no, by default")')
   assert.equal(DEFAULTS.model, 'sonnet'); assert.equal(DEFAULTS.effort, 'medium'); assert.equal(DEFAULTS.replyPrefix, '⚛️ ')
   writeSettings(dir, off('reminders'))

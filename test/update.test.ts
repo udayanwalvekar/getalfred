@@ -86,8 +86,8 @@ test('build your own feature is on for a new install; an install whose saved set
   // made by a version from before the change: its setup saved every switch, build your own feature off
   const before = setUp('0.1.0', root => {
     const f = join(root, 'src', 'lib', 'features.ts'), text = readFileSync(f, 'utf8')
-    assert.ok(text.includes("OFF_BY_DEFAULT: Feature[] = ['people', 'talkForMe']"))
-    writeFileSync(f, text.replace("OFF_BY_DEFAULT: Feature[] = ['people', 'talkForMe']", "OFF_BY_DEFAULT: Feature[] = ['people', 'talkForMe', 'addons']"))
+    assert.ok(text.includes("OFF_BY_DEFAULT: Feature[] = ['people', 'talkForMe', 'agentRelay']"))
+    writeFileSync(f, text.replace("OFF_BY_DEFAULT: Feature[] = ['people', 'talkForMe', 'agentRelay']", "OFF_BY_DEFAULT: Feature[] = ['people', 'talkForMe', 'agentRelay', 'addons']"))
   })
   const was = saved(before)
   assert.equal(JSON.parse(was).features.addons, false, 'the old version saved it off')

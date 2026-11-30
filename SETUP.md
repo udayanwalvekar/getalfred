@@ -142,6 +142,12 @@ Run `~/.alfred/current/bin/cli status`. When WhatsApp is connected, say:
 - "Every Claude Code chat here now knows Alfred too." (Only if the log says it added a skill.)
 - "You can ask me to WhatsApp someone from here. The words wait for your yes in Message yourself." (Only if the log
   says any Claude chat can now WhatsApp someone.)
+- "Your other AI agents on this Mac (Claude Code, Codex, Antigravity, Gemini CLI, Cursor's CLI) can be reached from
+  WhatsApp now." Nothing to set up.
+- "Alfred speaks the agent-to-agent protocol.
+  By default only Alfred uses it: your agents can talk to Alfred, not to each other through it. You can extend that in settings. Agents can over-communicate, so Alfred keeps each one to a small talk budget." Nothing to set up.
+- "The first time Alfred passes a message to an agent in a Terminal tab, your Mac asks once whether "node" may control
+  Terminal. That's Alfred. Say OK."
 
 If something failed, say what the log says in one plain line, and offer to try again.
 

@@ -20,7 +20,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync
 import { join } from 'node:path'
 import { SETUP_PROMPT, readProduct } from '../src/lib/product.ts'
 import { FILES, pack, packageJson } from '../scripts/pack.ts'
-import { COPYRIGHT_SHA256, scan } from '../scripts/privacy-scan.ts'
+import { ALLOWED_LINES, COPYRIGHT_SHA256, scan } from '../scripts/privacy-scan.ts'
 import { tmp } from './helpers.ts'
 
 const REPO = new URL('..', import.meta.url).pathname.replace(/\/$/, '')
@@ -88,6 +88,35 @@ test('the package: only what runs and its tests, a command named after the produ
   const modes = execFileSync('/usr/bin/tar', ['-tvzf', r.tgz], { encoding: 'utf8' })
   assert.match(modes, /^-rwxr-xr-x .* package\/bin\/cli$/m)
   assert.match(modes, /^-rwxr-xr-x .* package\/bin\/alfred$/m)
+})
+
+/** The company with his written permission, read from the README's line (so this file names nobody). */
+const PERMIT_LINE = /^(\S+) has written permission to use it for work until 31 May 2027 \(see PERMISSIONS\.md\)\.$/m
+const permitted = (readme: string) => readme.match(PERMIT_LINE)?.[1] ?? ''
+const reEsc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+test('his written permission for his company\'s team: in the package, dated, on top of the licence, ending 31 May 2027, and in the README under the licence line', () => {
+  // his words, 30 Nov 2026: a written okay for his company to use Alfred at work for the next six months. Under PolyForm
+  // Strict, work at a company is commercial use; this is the extra permission he gives outside the licence text
+  // (LICENSE stays unaltered)
+  const readme = readFileSync(join(REPO, 'README.md'), 'utf8')
+  const co = permitted(readme)
+  assert.ok(co, 'the README line, word for word, with the end date')
+  assert.match(readme, new RegExp(`\\(see Use policy\\)\\.\\n\\n${reEsc(co)} has written permission`), 'right under the licence line')
+  const r = pack(tmp(), source('0.4.0'))
+  assert.ok(r.files.includes('PERMISSIONS.md'), 'the permission travels with the licence it adds to')
+  const perm = execFileSync('/usr/bin/tar', ['-xzOf', r.tgz, 'package/PERMISSIONS.md'], { encoding: 'utf8' })
+  assert.equal(perm, readFileSync(join(REPO, 'PERMISSIONS.md'), 'utf8'), 'the same words as the repo\'s')
+  assert.match(perm, /^30 November 2026$/m, 'dated')
+  assert.match(perm, /in addition to the PolyForm Strict License 1\.0\.0 \(see LICENSE\)/, 'on top of the licence, not instead of it')
+  assert.doesNotMatch(perm, /refers to/, 'PolyForm Strict never mentions a written permission: nothing says it does')
+  assert.match(perm, new RegExp(`^- \\*\\*Who gets it:\\*\\* ${reEsc(co)} and the people who work there\\.$`, 'm'))
+  assert.match(perm, new RegExp(`^- \\*\\*What it covers:\\*\\* using Alfred for their work at ${reEsc(co)}\\.$`, 'm'))
+  // six months, then it lapses by itself: a later date here is a new decision of his, never a quiet edit
+  assert.match(perm, /^- \*\*How long:\*\* from 30 November 2026 until 31 May 2027\. It ends on its own after that, unless he renews it in writing\.$/m)
+  assert.deepEqual([...perm.matchAll(/\b\d{1,2} \w+ 20\d\d\b/g)].map(m => m[0]).sort(), ['30 November 2026', '30 November 2026', '31 May 2027'], 'no other date in it')
+  assert.match(perm, /^- \*\*What still applies:\*\* everything else in the licence .*and the README's use policy \(no cold messages or promotions\)\.$/m)
+  assert.doesNotMatch(perm, /open[ -]source|\bMIT\b/i)
 })
 
 test('the package can be made into a folder named relative to where it runs (the release workflow does "out")', () => {
@@ -234,6 +263,47 @@ test('the scan itself: a home folder, a private word, an address, a real chat id
   assert.ok(scan(dir, { words: his, sessions }).length > 0, 'a changed notice line is no exemption')
   writeFileSync(join(dir, 'other.md'), `${line}\n`); rmSync(join(dir, 'LICENSE'))
   assert.ok(scan(dir, { words: his, sessions }).length > 0, 'the copyright line in another file')
+  rmSync(join(dir, 'other.md'))
+  // his written permission for his company's team (30 Nov 2026): the README's one line about it and the lines of
+  // PERMISSIONS.md that name him or the company are let through, each exactly and only in its own file
+  const readme = readFileSync(join(REPO, 'README.md'), 'utf8'), perm = readFileSync(join(REPO, 'PERMISSIONS.md'), 'utf8')
+  const co = permitted(readme), coLine = readme.match(PERMIT_LINE)?.[0] ?? ''
+  assert.ok(co && !his.has(co.toLowerCase()), 'the company, from the README line')
+  const named = new Set([...his, co.toLowerCase()])
+  const permLines = perm.split('\n').filter(l => [...named].some(w => l.toLowerCase().includes(w)))
+  assert.equal(permLines.length, 3, 'the lines of PERMISSIONS.md that name him or the company')
+  const flagged = (f: string) => scan(dir, { words: named, sessions }).filter(p => p.startsWith(`${f}: `))
+  const put = (f: string, text: string) => { mkdirSync(join(dir, f, '..'), { recursive: true }); writeFileSync(join(dir, f), text) }
+  put('README.md', `# Alfred\n\n${coLine}\n`); put('PERMISSIONS.md', perm)
+  assert.deepEqual(scan(dir, { words: named, sessions }), [], 'the README line, and the real PERMISSIONS.md')
+  // a reworded line is no exemption
+  put('README.md', `# Alfred\n\n${coLine.replace('31 May 2027', '31 May 2028')}\n`)
+  assert.ok(flagged('README.md').length > 0, 'the README line with a later end date')
+  put('README.md', `# Alfred\n\n${coLine}\n`)
+  for (const [i, l] of permLines.entries()) {
+    put('PERMISSIONS.md', perm.replace(l, `${l} Also its partners.`))
+    assert.ok(flagged('PERMISSIONS.md').length > 0, `PERMISSIONS.md, named line ${i + 1}, reworded`)
+  }
+  put('PERMISSIONS.md', perm)
+  assert.deepEqual(scan(dir, { words: named, sessions }), [], 'back to the real lines: clean again')
+  // the same line in another file is no exemption: a new file, the same name in a subfolder, the other permitted file,
+  // or LICENSE
+  for (const [i, l] of [coLine, ...permLines].entries()) {
+    for (const f of ['other.md', 'docs/README.md', 'docs/PERMISSIONS.md', 'LICENSE']) {
+      put(f, `${l}\n`)
+      assert.ok(flagged(f).length > 0, `line ${i + 1} in ${f}`)
+      rmSync(join(dir, f))
+    }
+  }
+  put('README.md', `# Alfred\n\n${coLine}\n${permLines[0]}\n`)
+  assert.ok(flagged('README.md').length > 0, 'a PERMISSIONS.md line in the README')
+  put('README.md', `# Alfred\n\n${coLine}\n`); put('PERMISSIONS.md', `${perm}\n${coLine}\n`)
+  assert.ok(flagged('PERMISSIONS.md').length > 0, 'the README line in PERMISSIONS.md')
+  put('PERMISSIONS.md', `${perm}\n${line}\n`)
+  assert.ok(flagged('PERMISSIONS.md').length > 0, 'the copyright line in PERMISSIONS.md')
+  // and nothing that imports the scan can add a line or a file to what it lets through
+  assert.ok(Object.isFrozen(ALLOWED_LINES) && Object.values(ALLOWED_LINES).every(l => Object.isFrozen(l)), 'the allowed lines are fixed')
+  assert.deepEqual(Object.keys(ALLOWED_LINES).sort(), ['LICENSE', 'PERMISSIONS.md', 'README.md'])
 })
 
 /** A throwaway Mac with version v set up the way the setup leaves it (minus WhatsApp and services). */

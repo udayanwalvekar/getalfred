@@ -9,7 +9,7 @@ import { DEFAULTS } from '../src/lib/features.ts'
 import { settingsText, welcomeMessages } from '../src/lib/onboarding.ts'
 
 const messages = [...welcomeMessages('Sam', DEFAULTS), settingsText(DEFAULTS)].map(m => '⚛️ ' + m)
-const extra = ['• Talk to your Claude or Codex agents (app or terminal)'] // his longer wording, measured too
+const extra = ['• Talk to your Claude, Codex, Gemini agents'] // the longer wording, measured too (two lines at 17 px: not shipped)
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;')
 const page = (px: number) => `<!doctype html><meta charset="utf-8"><style>
 *{box-sizing:border-box;margin:0;padding:0}

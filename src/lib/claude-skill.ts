@@ -54,15 +54,17 @@ export const SKILL_LINES: Record<Feature, string> = {
   reminders: '"remind me at 6 to call Sam", and tasks at a time',
   voice: 'they can talk instead of typing; it hears the voice note',
   browser: 'a browser of its own on this Mac (its own profile, never their everyday logins), to look things up and fill in pages',
-  agents: '"what are my agents doing?": their Claude Code and Codex chats on this Mac, one line each, and passing one a message',
-  agentPings: 'a ping when one of their Claude Code or Codex chats finishes a long job or waits for them',
+  agents: '"what are my agents doing?": their Claude Code, Codex and Antigravity (Gemini) chats on this Mac, Gemini CLI and Cursor CLI open in Terminal, and A2A agents they connected, one line each, and passing one a message',
+  agentPings: 'a ping when one of their Claude Code, Codex or Antigravity chats finishes a long job or waits for them',
+  a2aGateway: 'Alfred speaks the agent-to-agent (A2A) protocol on this Mac; by default only Alfred uses it: their agents (you too) can talk to Alfred, not to each other through it (see "Alfred over A2A" below)',
+  agentRelay: 'their agents can reach each other through Alfred\'s A2A address too (agents can over-communicate, so each keeps to a small talk budget)',
   reactions: 'an emoji on every message, so they know it was heard',
   talker: 'a quick answer in a second, while the real work runs',
   freshChat: 'it starts clean after a quiet spell, and keeps a notebook of topics',
 }
 
 /** home/claude-skill.md with this Mac's values and what is on. */
-export function renderSkill(template: string, s: KitSettings, o: { cli: string; version: string; appDir: string; name?: string }, p: Product = PRODUCT): string {
+export function renderSkill(template: string, s: KitSettings, o: { cli: string; version: string; appDir: string; name?: string; a2a?: { url: string; tokenFile: string } }, p: Product = PRODUCT): string {
   const on = CHAT_LABELS.filter(([f]) => isOn(s, f))
   const off = CHAT_LABELS.filter(([f]) => !isOn(s, f))
   const line = ([f, label]: [Feature, string]) => `- **${label}**: ${SKILL_LINES[f]}.`
@@ -77,6 +79,8 @@ export function renderSkill(template: string, s: KitSettings, o: { cli: string; 
     .replaceAll('{{CLI}}', o.cli)
     .replaceAll('{{APP}}', o.appDir)
     .replaceAll('{{VERSION}}', o.version)
+    .replaceAll('{{A2A_URL}}', o.a2a?.url ?? `http://127.0.0.1:${p.port + 2}`)
+    .replaceAll('{{A2A_TOKEN}}', o.a2a?.tokenFile ?? `~/.${p.name}/state/a2a-token`)
     .replaceAll('{{ON}}', on.map(line).join('\n') || '- Nothing is on right now.')
     .replaceAll('{{OFF}}', off.map(offLine).join('\n') || '- Nothing is off.')
 }

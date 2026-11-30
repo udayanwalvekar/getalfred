@@ -28,7 +28,8 @@ export const FILES = [
   // the page Claude reads when someone pastes the install prompt (product.json "setup" redirects to
   // https://unpkg.com/<package>/SETUP.md, the newest version's)
   'SETUP.md',
-  // free to use, not for sale (his words, 28 Nov 2026: "They can use it, but they cannot sell it or anything of that sort")
+  // the PolyForm Strict License 1.0.0, unaltered, under one "Required Notice:" line (his yes, 30 Nov 2026: "yes for
+  // polyform"; "free to use, but cannot sell, cannot use commercially ... I don't want anyone to fork it and use it")
   'LICENSE',
   'docs/addons.md', 'docs/setup-page.png', 'docs/alfred.png', 'docs/whatsapp.png', 'docs/settings.png', 'docs/agents.png', 'docs/done.png', 'docs/welcome-dark.png', 'docs/welcome-light.png',
 ]

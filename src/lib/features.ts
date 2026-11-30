@@ -31,7 +31,7 @@ export const FEATURES = {
   people: 'people notes: a private page about each person he really talks to and each group he takes part in, read once from his chat history and kept up to date every night (off by default: the first read uses part of his Claude plan; needs chat history)',
   talkForMe: 'talk for me: for the minutes he sets, the assistant replies by itself to one person he names, in his voice; every line is shown to him (off by default; needs chat history)',
   fromClaude: 'message from your Claude: in any Claude chat on this Mac, Claude can put a WhatsApp message to someone up for his yes: typed in a Claude Code chat in Terminal (two small hooks in his Claude Code settings), or here on WhatsApp from the Claude app (needs send checks)',
-  addons: 'build your own feature: "build me a feature that …" has a helper build an add-on (skills, rules, scheduled tasks, a connection his Claude Code already has), tested, switched on only after his yes (off by default)',
+  addons: 'build your own feature: "build me a feature that …" has a helper build an add-on (skills, rules, scheduled tasks, a connection his Claude Code already has), tested, switched on only after his yes',
 } as const
 export type Feature = keyof typeof FEATURES
 export const FEATURE_NAMES = Object.keys(FEATURES) as Feature[]
@@ -82,7 +82,7 @@ export const ALIASES: Record<Feature, string[]> = {
   talker: ['quick replies', 'quick replies while i work', 'quick talker', 'talker'],
   freshChat: ['fresh chat', 'fresh chats', 'fresh chat after 2 quiet hours', 'notebook', 'topic notebook'],
   talkForMe: ['talk for me', 'talk for me feature', 'reply for me', 'talking for me'],
-  addons: ['build your own feature', 'build your own features', 'build my own feature', 'build your own', 'add-ons', 'addons', 'add ons', 'my own features', 'custom features'],
+  addons: ['build your own feature', 'build your own features', 'build my own feature', 'build your own', 'build any feature', 'build any feature you want', 'add-ons', 'addons', 'add ons', 'my own features', 'custom features'],
 }
 
 /** "turn off the morning brief" -> { feature: 'headsUp', on: false }; anything else -> null (it goes to the session). */
@@ -123,13 +123,18 @@ export type KitSettings = {
   effort: string
 }
 
-/** Parts that start switched off: he turns them on himself, in the chat. */
-export const OFF_BY_DEFAULT: Feature[] = ['people', 'talkForMe', 'addons']
+/**
+ * Parts that start switched off: he turns them on himself, in the chat. A saved switch always wins: setup saves every
+ * switch (kit-config), so an install whose file says a part is off keeps it off after an update. Only a part the file
+ * has no line for (a new install, or a part newer than the file) gets its default.
+ */
+export const OFF_BY_DEFAULT: Feature[] = ['people', 'talkForMe']
 
 export const DEFAULTS: KitSettings = {
   version: SETTINGS_VERSION,
-  // every part on, except people notes (their first read uses a real part of his Claude plan) and the two launch
-  // features of 0.3.0, talk for me and build your own feature: he turns those on himself
+  // every part on, except people notes (their first read uses a real part of his Claude plan) and talk for me (it
+  // answers someone by itself): he turns those on himself. Build your own feature is on since 30 Nov 2026 (the first
+  // user: "let's turn it on, no, by default. Why is it turned off?"); each add-on still goes on only on his yes.
   features: Object.fromEntries(FEATURE_NAMES.map(f => [f, !OFF_BY_DEFAULT.includes(f)])) as Record<Feature, boolean>,
   replyPrefix: '⚛️ ',
   model: 'sonnet',

@@ -18,12 +18,14 @@ export function firstName(pushName: unknown): string | null {
 
 /** The welcome: one short message with what it can do, then one more. Only what is switched on is promised. */
 export function welcomeMessages(name: string | null, s: KitSettings): string[] {
-  const can: string[] = ['Work on your laptop for you']
-  if (isOn(s, 'browser')) can.push('Use your browser')
+  // the browser rides on the first bullet, so build your own feature gets one of its own and the welcome stays at five
+  // (his "highlight the build any feature you want proactively", 30 Nov 2026; a bullet is at most 37 characters)
+  const can: string[] = [isOn(s, 'browser') ? 'Work on your laptop, browser too' : 'Work on your laptop for you']
   // group intro (0.4.3) rides on the messaging bullet: his rule is a few simple bullets, not one per part ("four", 27 Nov 2026)
   if (isOn(s, 'sendChecks')) can.push(isOn(s, 'groupIntro') ? 'Message people, make group intros' : 'Message people for you')
   if (isOn(s, 'headsUp')) can.push('Send you a brief every morning')
   if (isOn(s, 'agents')) can.push('Talk to your Claude or Codex agents')
+  if (isOn(s, 'addons')) can.push('Build any feature you want')
   return [
     `Hi${name ? ` ${name}` : ''}! I run on your laptop, but you can talk to me here. I can:\n\n${can.map(c => `• ${c}`).join('\n')}`,
     `You can send me ${isOn(s, 'voice') ? 'voice notes, photos, anything' : 'messages, photos, anything'}.`
@@ -47,7 +49,8 @@ export function settingsText(s: KitSettings, briefAt?: string, o: { historyReady
   const notes: string[] = []
   if (historyWaits) notes.push(`Read your old chats needs one switch on your laptop: open Terminal and type ${o.product ?? 'npx getalfred'} history.`)
   else if (waiting.length) notes.push(`${waiting.map(labelOf).reduce(andList, '')} ${waiting.length > 1 ? 'need' : 'needs'} old chats: say 'turn on old chats'.`)
-  const example = CHAT_LABELS.find(([f]) => working(f))
+  // never "turn off build your own feature": it is the part to try (the first user, 30 Nov 2026: "highlight ... proactively")
+  const example = CHAT_LABELS.find(([f]) => working(f) && f !== 'addons')
   const how = !example ? `Say 'turn on reminders' to change one.` : example[0] === 'headsUp' ? `Say 'turn off morning brief' to change one.` : `Say 'turn off ${example[1].toLowerCase()}' to change one.`
   return [`Here's what's on:`, '', ...rows, '', ...notes, ...(notes.length ? [''] : []), how].join('\n')
 }

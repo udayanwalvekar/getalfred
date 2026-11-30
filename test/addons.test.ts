@@ -160,7 +160,7 @@ test('"my features", "turn off X", "turn on X", "remove X"', async () => {
     assert.ok(!existsSync(join(s.addons, 'weekly-summary')))
     assert.equal(readdirSync(join(s.addons, '.removed')).length, 1)
     await s.says('my features')
-    assert.match(s.hisChat().at(-1)!, /No features built for you yet/)
+    assert.equal(s.hisChat().at(-1), '🧩 No features built for you yet. Say "build me a feature that …" and I\'ll make one. Type settings for everything else.')
     // a part of the assistant itself always wins over an add-on's words; anything else goes to the session
     await s.says('remove the dentist appointment from my calendar')
     assert.equal(s.rows('message').length, 1)
@@ -216,9 +216,26 @@ test('changed after his yes: skipped until he says yes again', async () => {
   } finally { await s.b.bridge.stop() }
 })
 
-test('switched off (the default): no add-on tools, no tasks, "my features" is the settings list', async () => {
-  assert.equal(DEFAULTS.features.addons, false)
+test('on by default (his words, 30 Nov 2026: "let\'s turn it on, no, by default"); each add-on still goes on only on his yes', async () => {
+  assert.equal(DEFAULTS.features.addons, true)
   const s = await stage({ features: DEFAULTS })
+  try {
+    makeAddon(s.addons, 'weekly-summary')
+    assert.equal((await s.b.http('POST', '/addons/ready', { name: 'weekly-summary' })).status, 200)
+    assert.match(s.hisChat().at(-1)!, /^🧩 Your new feature is ready: \*Weekly summary\*[\s\S]*Say yes to switch it on\.$/)
+    assert.equal(readApprovals(s.dir)['weekly-summary']?.on, false, 'shown, not on')
+    assert.equal(s.addonTasks().length, 0, 'nothing runs before his yes')
+    await s.says('no')
+    assert.equal(readApprovals(s.dir)['weekly-summary']?.on, false, 'his no leaves it off')
+    assert.equal(s.addonTasks().length, 0)
+    await s.says('turn on weekly summary')
+    assert.match(s.hisChat().at(-1)!, /^🧩 Weekly summary is on\./, 'his own words switch on what he was shown')
+    assert.equal(s.addonTasks().length, 1)
+  } finally { await s.b.bridge.stop() }
+})
+
+test('switched off ("turn off build your own feature", or an install that saved it off): no add-on tools, no tasks, "my features" is the settings list', async () => {
+  const s = await stage({ features: on({ addons: false }) })
   try {
     makeAddon(s.addons, 'weekly-summary')
     assert.equal((await s.b.http('POST', '/addons/ready', { name: 'weekly-summary' })).status, 403)

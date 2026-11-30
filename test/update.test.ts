@@ -36,11 +36,11 @@ function makeRelease(dir: string, v: string, change?: (root: string) => void) {
 }
 
 /** A throwaway Mac with version v installed the way the install line leaves it (minus WhatsApp and services). */
-function setUp(v = '0.1.0') {
+function setUp(v = '0.1.0', change?: (root: string) => void) {
   const sb = realpathSync(tmp())
   const home = join(sb, 'home'), app = join(home, `.${P.name}`), rel = join(sb, 'releases')
   mkdirSync(join(app, 'versions'), { recursive: true }); mkdirSync(rel, { recursive: true }); mkdirSync(join(home, '.local', 'bin'), { recursive: true })
-  execFileSync('/usr/bin/tar', ['-xzf', makeRelease(rel, v), '-C', join(app, 'versions')])
+  execFileSync('/usr/bin/tar', ['-xzf', makeRelease(rel, v, change), '-C', join(app, 'versions')])
   execFileSync('/bin/mv', [join(app, 'versions', `${P.name}-${v}`), join(app, 'versions', v)])
   symlinkSync(`versions/${v}`, join(app, 'current'))
   const env: NodeJS.ProcessEnv = {
@@ -76,6 +76,27 @@ test('a newer release: tested before it switches, then in use; the one before is
   assert.match(readFileSync(join(m.app, 'config.env'), 'utf8'), new RegExp(`KIT_DIR="${m.app}/current"`))
   // nothing newer: nothing changes
   assert.match(m.run('update').stdout, /0\.1\.1 is the latest/)
+})
+
+test('build your own feature is on for a new install; an install whose saved settings say off keeps it off after an update (30 Nov 2026)', () => {
+  const saved = (m: ReturnType<typeof setUp>) => readFileSync(join(m.app, 'state', 'kit-settings.json'), 'utf8')
+  const fresh = setUp('0.1.0')
+  assert.equal(JSON.parse(saved(fresh)).features.addons, true, 'a new install: on')
+  assert.match(readFileSync(join(fresh.app, 'home', 'CLAUDE.md'), 'utf8'), /## Build your own feature: add-ons/)
+  // made by a version from before the change: its setup saved every switch, build your own feature off
+  const before = setUp('0.1.0', root => {
+    const f = join(root, 'src', 'lib', 'features.ts'), text = readFileSync(f, 'utf8')
+    assert.ok(text.includes("OFF_BY_DEFAULT: Feature[] = ['people', 'talkForMe']"))
+    writeFileSync(f, text.replace("OFF_BY_DEFAULT: Feature[] = ['people', 'talkForMe']", "OFF_BY_DEFAULT: Feature[] = ['people', 'talkForMe', 'addons']"))
+  })
+  const was = saved(before)
+  assert.equal(JSON.parse(was).features.addons, false, 'the old version saved it off')
+  makeRelease(before.rel, '0.1.1'); before.releases('0.1.0', '0.1.1')
+  const r = before.run('update')
+  assert.equal(r.status, 0, r.stdout + r.stderr)
+  assert.equal(before.now(), '0.1.1')
+  assert.equal(saved(before), was, 'his saved switches are left exactly as they were')
+  assert.doesNotMatch(readFileSync(join(before.app, 'home', 'CLAUDE.md'), 'utf8'), /add-ons/, 'and the session is not told about add-ons')
 })
 
 test('a release whose own tests fail is never switched to, and updates skip it from then on', () => {

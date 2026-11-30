@@ -107,8 +107,9 @@ test('end to end over MCP stdio: the real channel process, as Claude Code runs i
     assert.ok(caps.experimental?.['claude/channel'], 'declares the channel capability')
     assert.match(client.getInstructions() ?? '', /Message yourself/)
     const tools = await client.listTools()
-    // the two launch parts of 0.3.0 are off by default: their tools are not offered
-    assert.equal(tools.tools.length, TOOLS.filter(t => !['talk_for_me_reply', 'talk_for_me_status', 'addon_ready', 'my_features'].includes(t.name)).length)
+    // talk for me is off by default: its tools are not offered; build your own feature is on by default: its tools are
+    assert.equal(tools.tools.length, TOOLS.filter(t => !['talk_for_me_reply', 'talk_for_me_status'].includes(t.name)).length)
+    assert.ok(['addon_ready', 'my_features'].every(n => tools.tools.some(t => t.name === n)))
 
     await tick(300) // let the channel take its starting cursor
     sock.emit('messages.upsert', { type: 'notify', messages: [selfMsg('IN1', 'has anyone discussed ORM agencies?')] })

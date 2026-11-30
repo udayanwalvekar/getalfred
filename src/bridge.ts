@@ -1598,7 +1598,7 @@ export class Bridge {
   /** "my features": every add-on with on/off, one line each. */
   addonListText(): string {
     const all = this.addonStates()
-    if (!all.length) return '🧩 No features built for you yet. Say "build me a feature that …" and I\'ll make one.'
+    if (!all.length) return '🧩 No features built for you yet. Say "build me a feature that …" and I\'ll make one. Type settings for everything else.'
     const rows = all.map(a => `• ${a.state === 'on' ? '✅' : a.state === 'broken' ? '⚠️' : '⬜'} ${a.title}${a.state === 'broken' && a.why ? ` (skipped: ${a.why})` : a.summary ? `: ${a.summary}` : ''}`)
     const ex = all.find(a => a.state === 'on') ?? all[0]!
     return ['🧩 Your features:', '', ...rows, '', `Say 'turn ${ex.state === 'on' ? 'off' : 'on'} ${ex.title.toLowerCase()}' or 'remove ${ex.title.toLowerCase()}'. Type settings for everything else.`].join('\n')

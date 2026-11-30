@@ -57,8 +57,12 @@ Then my team wanted it. This is that, set up with one line.
 - **Build your own feature.** "Build me a feature that sends me a summary every Friday." Claude builds it, tests it and shows you what it does. It goes on after your yes.
 - **And the small things:** reminders, a browser on your Mac with its own profile, photos and files, archiving, muting and pinning chats.
 
-Talk for me, Build your own feature and people notes stay off until you turn them on. Type `settings` in the chat to see every part, and say "turn on talk for me" to change one.
-
-Free to use, not for sale. See LICENSE.
+Talk for me and people notes stay off until you turn them on. Type `settings` in the chat to see every part, and say "turn on talk for me" to change one.
 
 <sub>It runs Claude Code with permission prompts off, sends what it reads to Claude, links WhatsApp the way WhatsApp Web does (unofficial, a small risk), and works while your Mac is awake.</sub>
+
+Free for personal use under the PolyForm Strict License 1.0.0 (see LICENSE). Not for commercial use, cold messages or promotions (see Use policy).
+
+## Use policy
+
+Alfred is not for cold messages, promotions or marketing, or for sending the same message to many people who didn't ask for it. It sends as you, from your own number.

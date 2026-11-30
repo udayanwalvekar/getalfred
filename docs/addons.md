@@ -1,6 +1,6 @@
 # Add-ons: the format
 
-"Build your own feature" (0.3.0, off until "turn on build your own feature"). The person says "build me a feature that …"; the assistant's `addon-builder` helper (Opus, extra-high effort) makes an add-on; the bridge checks it, runs its tests itself, and shows the person what it does; it is switched on only on their yes.
+"Build your own feature" (0.3.0; on by default for new installs since 30 Nov 2026, "turn off build your own feature" switches it off). The person says "build me a feature that …"; the assistant's `addon-builder` helper (Opus, extra-high effort) makes an add-on; the bridge checks it, runs its tests itself, and shows the person what it does; it is switched on only on their yes.
 
 ## Where add-ons live
 `~/.alfred/addons/<name>/`, one folder per add-on, next to the state folder and outside every version folder: an update never touches it, and nothing in it is the product's code. Removed add-ons go to `~/.alfred/addons/.removed/<name>-<time>` and are deleted after 30 days. `npx getalfred uninstall` removes them with everything else.

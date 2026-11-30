@@ -27,11 +27,11 @@ const toSession = async (b: Awaited<ReturnType<typeof startBridge>>) =>
 // ---------------------------------------------------------------------------------------------- the welcome
 const WELCOME_1 = `⚛️ Hi Sam! I run on your laptop, but you can talk to me here. I can:
 
-• Work on your laptop for you
-• Use your browser
+• Work on your laptop, browser too
 • Message people, make group intros
 • Send you a brief every morning
-• Talk to your Claude or Codex agents`
+• Talk to your Claude or Codex agents
+• Build any feature you want`
 const WELCOME_2 = '⚛️ You can send me voice notes, photos, anything.\n\nIn any Claude chat on this laptop, you can also ask Claude to WhatsApp someone. You say yes in that chat, or here from the Claude app. For that I added two small hooks to your Claude Code.'
 
 test('just linked, he says "hi": two messages, word for word, and the hi never costs a model turn', async () => {
@@ -70,6 +70,9 @@ test('the welcome promises only what is switched on, and works without a name', 
   const [m1, m2] = welcomeMessages(null, off('browser', 'agents', 'voice'))
   assert.match(m1!, /^Hi! I run on your laptop/)
   assert.doesNotMatch(m1!, /browser|Codex/)
+  assert.match(m1!, /• Work on your laptop for you\n/, 'browser off: the first bullet without it')
+  assert.doesNotMatch(welcomeMessages('Sam', off('addons'))[0]!, /feature/, 'build your own feature off: no word about it')
+  for (const said of ['turn off build any feature', 'turn on build any feature you want']) assert.equal(parseSwitch(said)?.feature, 'addons', 'the welcome\'s own words switch it')
   assert.equal(m2, 'You can send me messages, photos, anything.\n\nIn any Claude chat on this laptop, you can also ask Claude to WhatsApp someone. You say yes in that chat, or here from the Claude app. For that I added two small hooks to your Claude Code.')
   assert.equal(welcomeMessages(null, off('browser', 'agents', 'voice', 'fromClaude'))[1], 'You can send me messages, photos, anything.', 'message from your Claude off: no word about hooks')
   assert.doesNotMatch(welcomeMessages('Sam', off('history'))[1]!, /hooks/, 'it needs old chats too')
@@ -98,7 +101,7 @@ test('group intro in the welcome and settings: said in the messaging bullet whil
  *  ("• ✅ " included). The real check at 390 px (headless Chrome, WhatsApp's bubble) is scripts/check-phone-width.ts. */
 test('every bullet in the welcome and the settings fits one line of a phone (no numbers in the settings)', () => {
   const lines = [...welcomeMessages('Sam', DEFAULTS)[0]!.split('\n'), ...settingsText(DEFAULTS).split('\n')].filter(l => l.startsWith('•'))
-  assert.equal(lines.length, 5 + CHAT_LABELS.length) // group intro rides on the messaging bullet
+  assert.equal(lines.length, 5 + CHAT_LABELS.length) // group intro rides on the messaging bullet, the browser on the first
   for (const l of lines) assert.ok([...l].length <= 37, `"${l}" is ${[...l].length} characters`)
   assert.doesNotMatch(settingsText(DEFAULTS), /^\s*\d+\./m)
 })
@@ -343,7 +346,8 @@ test('settings tells one truth: a part that waits for old chats is not ticked an
   const t = settingsText(noHistory)
   assert.match(t, /• ⬜ Morning brief at 9/)
   assert.match(t, /Morning brief, Message people for you, Group intro, Message from your Claude and Tidy your chats need old chats: say 'turn on old chats'\./)
-  assert.match(t, /Say 'turn off reminders' to change one\.$/, 'the morning brief is off, so the example is another part')
+  assert.match(t, /• ✅ Build your own feature/)
+  assert.match(t, /Say 'turn off reminders' to change one\.$/, 'the morning brief is off, so the example is another part, never build your own feature')
   // old chats switched on, but the laptop switch is not done yet: nothing that needs it is ticked, and he is told
   const waiting = settingsText(DEFAULTS, undefined, { historyReady: false, product: readProduct().name })
   assert.match(waiting, /• ⬜ Read your old chats/)

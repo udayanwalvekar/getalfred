@@ -23,15 +23,16 @@ import { isMain } from '../src/lib/paths.ts'
 const BINARY = /\.(png|jpe?g|gif|webp|ico|sqlite3?|tgz|gz|zip|wasm|node)$/i
 const EMAIL_OK = /@(example\.(com|org)|s\.whatsapp\.net|g\.us|lid|anthropic\.com|users\.noreply\.github\.com)$|^[\w.+-]+@\d|@(?:whiskeysockets|modelcontextprotocol|playwright)/
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')
-/**
- * The one line that names him on purpose: the copyright holder, in LICENSE (free to use, not for sale: his decision).
- * Kept as the line's sha256, so this file names nobody: only that exact line, in that one file, is let through.
- */
-/** His install link (product.json "setup") and his GitHub account: pinned the same way, so a scanned folder can't widen them. */
+/** His install link (product.json "setup") and his GitHub account: pinned by sha256, so a scanned folder can't widen them. */
 export const SETUP_SHA256 = '2b7e3f44dbaa8e087f962049fca17fe5c3b993a61883611607aa81172021c102'
 export const OWNER_SHA256 = '4660141992d02cc47470cdf546706ef9baf3bb46523d653ffe65c35eeb322e06'
 const sha = (s: string) => createHash('sha256').update(s).digest('hex')
-export const COPYRIGHT_SHA256 = '24b9f3113cbf94fbdf851d1ead6fdf143a76c51877dc4ff26dbb6d9253c14ed7'
+/**
+ * The one line that names him on purpose: the copyright holder, the "Required Notice:" first line of LICENSE (the
+ * PolyForm Strict License 1.0.0 since 30 Nov 2026: his decision). Kept as the line's sha256, so this file names
+ * nobody: only that exact line, in that one file, is let through.
+ */
+export const COPYRIGHT_SHA256 = 'ae2facfb13f9bfd4dd674f8a4e0f97f21494601b2f3da2516fb78febcb95e821'
 
 /** The private word list (lower case), or an empty set without one. */
 export function privateWords(file = process.env.ALFRED_PRIVATE_WORDS ?? ''): Set<string> {

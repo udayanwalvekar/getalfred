@@ -20,7 +20,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync
 import { join } from 'node:path'
 import { SETUP_PROMPT, readProduct } from '../src/lib/product.ts'
 import { FILES, pack, packageJson } from '../scripts/pack.ts'
-import { scan } from '../scripts/privacy-scan.ts'
+import { COPYRIGHT_SHA256, scan } from '../scripts/privacy-scan.ts'
 import { tmp } from './helpers.ts'
 
 const REPO = new URL('..', import.meta.url).pathname.replace(/\/$/, '')
@@ -48,15 +48,30 @@ test('the package: only what runs and its tests, a command named after the produ
   assert.deepEqual(pub.bin, { [P.name]: 'bin/alfred' }, 'people type the product\'s name')
   assert.equal(pub.private, undefined)
   assert.deepEqual(pub.repository, { type: 'git', url: `git+${P.source}.git` }, 'the npm page links the public code')
-  assert.equal(pub.license, 'SEE LICENSE IN LICENSE', 'free to use, not for sale: the LICENSE says what anyone may do')
+  // SPDX (3.29.0) has no id for PolyForm Strict, so npm is pointed at the file
+  assert.equal(pub.license, 'SEE LICENSE IN LICENSE', 'the PolyForm Strict License 1.0.0: the LICENSE says what anyone may do')
   assert.ok(r.files.includes('LICENSE'), 'the LICENSE is in the package')
   const license = execFileSync('/usr/bin/tar', ['-xzOf', r.tgz, 'package/LICENSE'], { encoding: 'utf8' })
-  assert.match(license, /You may install Alfred, use it, and change it for your own use, at home or at work\./)
-  assert.match(license, /You may not sell Alfred or any part of it\./)
+  // his words, 30 Nov 2026: "free to use, but cannot sell, cannot use commercially ... I don't want anyone to fork it and
+  // use it", then "yes for polyform". The first line is the Required Notice (the one line naming him, pinned by its
+  // sha256 in the privacy scan, so this file names nobody); then a blank line and the official text, unaltered: byte for
+  // byte https://polyformproject.org/licenses/strict/1.0.0.txt (never edit it; a new version is a new pin)
+  const [notice, blank, ...terms] = license.split('\n')
+  assert.ok(notice!.startsWith('Required Notice: Copyright (c) 2026 ') && notice!.endsWith(` (${P.source})`), notice)
+  assert.equal(createHash('sha256').update(notice!).digest('hex'), COPYRIGHT_SHA256, 'the Required Notice, exactly')
+  assert.equal(blank, '')
+  assert.equal(terms[0], '# PolyForm Strict License 1.0.0')
+  assert.equal(createHash('sha256').update(terms.join('\n')).digest('hex'), 'e2361f52ad5be22b937a6e983c824a534c5cffa454b6c34af2f8ce0c2cdf7c1a', 'the official PolyForm Strict 1.0.0 text, unaltered')
+  assert.doesNotMatch(license, /at home or at work|for your own personal use only/, 'the 28 and 29 Nov terms are gone')
   // and nothing anyone reads says otherwise
   // (DESIGN.md too, where it is: an update's self-test runs from the package, which doesn't carry it)
   for (const f of ['README.md', 'SETUP.md', 'DESIGN.md', 'WHATSNEW.md'].filter(f => existsSync(join(REPO, f)))) assert.doesNotMatch(readFileSync(join(REPO, f), 'utf8'), /open[ -]source|\bMIT\b/i, f)
-  assert.match(readFileSync(join(REPO, 'README.md'), 'utf8'), /Free to use, not for sale\./, 'his words for it, on the npm page')
+  const readme = readFileSync(join(REPO, 'README.md'), 'utf8')
+  assert.match(readme, /^Free for personal use under the PolyForm Strict License 1\.0\.0 \(see LICENSE\)\. Not for commercial use, cold messages or promotions \(see Use policy\)\.$/m, 'his words for it, on the npm page')
+  // his rule that PolyForm Strict doesn't have (29 Nov 2026: "You cannot use it for like cold messaging people or sending
+  // promotions"): the README's use policy, a request on top of the licence, never called a part of it (so the line above
+  // sends cold messages to the policy, not to LICENSE)
+  assert.match(readme, /^## Use policy\n\nAlfred is not for cold messages, promotions or marketing, or for sending the same message to many people who didn't ask for it\./m)
   assert.equal(P.source, 'https://github.com/udayanwalvekar/getalfred')
   for (const s of Object.keys(pub.scripts ?? {})) assert.ok(!/^(pre|post)?install$|^prepare$|^prepack$|^postpack$/.test(s), `no install-time script (${s})`)
   for (const f of r.files) assert.ok(FILES.some(w => (w.endsWith('/') ? f.startsWith(w) : f === w)) || ['package.json', 'README.md'].includes(f), `${f} is on the list`)
@@ -206,12 +221,17 @@ test('the scan itself: a home folder, a private word, an address, a real chat id
   assert.ok(scan(dir, { words, sessions, pins }).some(p => p.startsWith('bad.md: ')), 'an unpinned setup link hides nothing')
   writeFileSync(join(dir, 'product.json'), JSON.stringify({ setup: 'https://example.org/alfred/setup' }))
   rmSync(join(dir, 'bad.md'))
-  const line = readFileSync(join(REPO, 'LICENSE'), 'utf8').split('\n')[1]!
-  const his = new Set(line.toLowerCase().split(/[^a-z0-9_]+/).filter(w => w.length > 3 && !['copyright', '2026', 'rights', 'reserved'].includes(w)))
-  writeFileSync(join(dir, 'LICENSE'), `Alfred\n${line}\n`)
-  assert.deepEqual(scan(dir, { words: his, sessions }), [], 'the copyright line, in LICENSE')
-  writeFileSync(join(dir, 'LICENSE'), `Alfred\n${line}\nby ${line.split(' ').slice(3, 5).join(' ')}\n`)
+  // the Required Notice (the first line of LICENSE) names him; the words of his name, taken from it
+  const real = readFileSync(join(REPO, 'LICENSE'), 'utf8'), line = real.split('\n')[0]!
+  const name = line.match(/^Required Notice: Copyright \(c\) 2026 (.+?) \(/)![1]!
+  const his = new Set(name.toLowerCase().split(/[^a-z0-9_]+/).filter(w => w.length > 3))
+  assert.ok(his.size >= 2, 'his name, from the notice')
+  writeFileSync(join(dir, 'LICENSE'), real)
+  assert.deepEqual(scan(dir, { words: his, sessions }), [], 'the notice line, in LICENSE (the real one)')
+  writeFileSync(join(dir, 'LICENSE'), `${real}\nby ${name}\n`)
   assert.ok(scan(dir, { words: his, sessions }).length > 0, 'the same name anywhere else in LICENSE')
+  writeFileSync(join(dir, 'LICENSE'), `${line.replace('2026', '2027')}\n`)
+  assert.ok(scan(dir, { words: his, sessions }).length > 0, 'a changed notice line is no exemption')
   writeFileSync(join(dir, 'other.md'), `${line}\n`); rmSync(join(dir, 'LICENSE'))
   assert.ok(scan(dir, { words: his, sessions }).length > 0, 'the copyright line in another file')
 })

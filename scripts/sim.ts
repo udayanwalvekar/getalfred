@@ -6,6 +6,7 @@
 //       POST /say {text}        type a message as him
 //       GET  /sent              everything the bridge "sent" (texts and reactions), with times
 //       GET  /board             the job board as the talker sees it
+//       GET  /groups            the groups made (group intro)
 //   --talker   use the real Haiku talker (a real, tiny model call: the token in <stateDir>/claude-token, else the Claude Code login)
 //   --tmux     the tmux session the sim Claude runs in (for busy checks and stop)
 
@@ -96,6 +97,10 @@ createServer(async (req, res) => {
         // his own chat list (archive, mute, pin): nobody else sees these
         ...sock.chatMods.map(m => ({ at: null, chatModify: m.mod, chat: m.jid })),
       ])
+    }
+    if (req.method === 'GET' && req.url === '/groups') {
+      // group intro: the groups the stand-in made (name, who was asked for, its id)
+      return send(200, sock.groups)
     }
     if (req.method === 'GET' && req.url === '/board') {
       return send(200, await bridge.snapshot())

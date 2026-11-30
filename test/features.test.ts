@@ -17,6 +17,83 @@ const FAST = { burstMs: 30, slowMs: 120, steerWaitMs: 80, holdMaxMs: 150, pumpMs
 const off = (...fs: Feature[]): KitSettings => ({ ...DEFAULTS, features: { ...DEFAULTS.features, ...Object.fromEntries(fs.map(f => [f, false])) } })
 const names = (s: KitSettings) => toolsFor(s).map(t => t.name)
 
+/** The group intro part of what the session reads: from its first line to the next top-level line. */
+function groupPart(text: string, start: RegExp): string {
+  const i = text.search(start)
+  assert.ok(i >= 0, 'the group intro rule is there')
+  const rest = text.slice(i)
+  const end = rest.slice(1).search(/\n(- |<|#)/)
+  return end < 0 ? rest : rest.slice(0, end + 1)
+}
+
+test('group intro reads before it writes (30 Nov 2026): his chat with each, their people note, his email, his own intros; asks only what they leave open; writes the way he introduces people', () => {
+  const people = { ...DEFAULTS, features: { ...DEFAULTS.features, people: true } }
+  assert.ok(isOn(people, 'people') && !isOn(DEFAULTS, 'people'), 'people notes start off; on here')
+  for (const [label, s] of [['people notes off', DEFAULTS], ['people notes on', people]] as const) {
+    // CLAUDE.md only: the channel instructions stay under what Claude Code keeps of them (test/channel.test.ts)
+    assert.doesNotMatch(instructions(true, s), /Group intro/, `${label}: not in the channel instructions`)
+    const g = groupPart(renderRules(TEMPLATE, s), /- \*\*Group intro: a new group/)
+    const at = `CLAUDE.md, ${label}`
+    // the order: find each chat, read, his intros, ask only what is missing, write like his, then the one check
+    const order = ['list_chats', 'read_chat', 'Gmail', '\n' + '@' + 'intros.md\n', 'do not ask him anything', "What's the context for", 'Work or personal?', 'his intros from step 3', 'Letting you folks take this ahead', '"Lena, please meet Sam." with who Sam is', 'Work:', 'Personal:', 'A group with them that he already has', 'only item is the group']
+    let last = -1
+    for (const w of order) {
+      const k = g.indexOf(w)
+      assert.ok(k > last, `${at}: "${w}" comes after the step before it\n${g}`)
+      last = k
+    }
+    // his words (30 Nov 2026): "Why should it ask me work or personal if the person has told them on email or on WhatsApp?"
+    assert.match(g, /Decide from what you read; ask only what it does not tell you/, at)
+    assert.match(g, /If the chats or emails already show why they should meet and whether it is work or personal \(one of them asked him "connect me with a designer"/, `${at}: a clear chat means no question`)
+    assert.match(g, /"Work or personal\?" only when the chats leave that open/, `${at}: never asked by default`)
+    assert.match(g, /"What's the context for Chen\?" for someone the chats say nothing useful about \(ask it outright: a hint like "not sure where Chen fits" is not enough\)/, `${at}: a live run's hint was not a question`)
+    assert.match(g, /end your turn/, `${at}: a question ends the turn, so his answer comes back before any words go up`)
+    assert.match(g, /No intro words in that message/, `${at}: the question carries no words meant for them (the first time he sees those is the check)`)
+    assert.doesNotMatch(g, /Skip the question only when his ask/, `${at}: the old ask-by-default rule is gone`)
+    // his words: "see how I introduce, and then do that": his own intros pulled in from intros.md, the search only without them
+    assert.match(g, /a few of his own recent intros, read from his WhatsApp when this chat started \(`intros\.md` in this folder\):\n\n@intros\.md\n\n/, `${at}: the import on a line of its own`)
+    assert.match(g, /They are the model for the message: write the new one in their shape, words, casing and length, even when the reason to meet is obvious\. Never reuse their names, facts or group names\./, at)
+    assert.match(g, /put your draft next to them: the same greeting, the same way of pairing people .*If it does not read like one of his, rewrite it\./, `${at}: the live run wrote its own words with his intros right there`)
+    assert.match(g, /If `intros\.md` shows none, `search_messages` with kind "group" for "please meet"/, at)
+    assert.match(g, /"Sam, please meet Lena\." with who Lena is, then "Lena, please meet Sam\." with who Sam is/, `${at}: both ways, as he does`)
+    assert.match(g, /With none, this shape: "Hey folks,\\n\\nVery happy to make this intro\.\\n\\nSam, please meet Lena\. .*Letting you folks take this ahead\."/, `${at}: one whole example (the live run without his intros did not use the shape from its description)`)
+    assert.match(g, /One warm line, only when his words or the chats back it/, `${at}: a live run took "one of the sharpest designers I know" from the example with nothing behind it`)
+    assert.match(g, /One message, or two at most \(a greeting, then the intro\)/, `${at}: a live run sent four`)
+    assert.match(g, /Short when the reason is simple .*a paragraph each when there is real context/, `${at}: as long as his own, not a fixed length`)
+    assert.match(g, /named the way he names his groups/, at)
+    assert.match(g, /the bridge refuses the check and names it\. Tell him in one line \("You already have Northwind <> Tidewater with both\. Write there, or a new group\?"\) and end your turn; only on his "new group", put it up again with `group\.new_anyway: true`\. A new group never takes the name of one of his chats either\./, `${at}: a live run on his real chats remade an existing group`)
+    assert.match(g, /Never reuse their names, facts or group names\./, at)
+    assert.match(g, /in `note` what you went by and which of his intros you followed/, `${at}: one place for the note`)
+    assert.doesNotMatch(g.slice(g.indexOf('With none, this shape')), /^[^(]*sharpest/, `${at}: the example has no praise of its own (a live run copied it)`)
+    assert.match(g, /read only, never send or draft there/, `${at}: his email is only read`)
+    assert.match(g, /role, company/, `${at}: work intros say who each one is`)
+    assert.match(g, /warm and casual/, `${at}: personal intros are warm`)
+    assert.match(g, /happy for the others to know: nothing about money \(a funding round, a raise, a price, a salary\) unless he says to, nothing about health or what they told him in private/, `${at}: a live run told the group about a funding round`)
+    assert.doesNotMatch(g, /bare|no roles or pitch recap|two to four lines/i, `${at}: the old rules are replaced`)
+    // the people note only when people notes are on (it would point at pages that do not exist)
+    if (s === people) {
+      assert.match(g, /people note/, at)
+      assert.match(g, /people\/INDEX\.md/, at)
+      assert.match(g, /Role and company from a people note are fine; never a quote, and nothing only the note says/, `${at}: in step with the people notes' own privacy line`)
+      assert.match(g, /goes into their (people note|page) in the same turn, with the date/, `${at}: what he says about someone is kept`)
+    } else assert.doesNotMatch(g, /people note|people\/INDEX/, `${at}: no people notes while they are off`)
+    // the rest of the part as before
+    assert.match(g, /ONE contact that holds all the words/, at)
+    assert.match(g, /invite link/, at)
+    assert.match(g, /Not sure the group was made/, at)
+  }
+  // group intro off: no import of his intros at all
+  assert.doesNotMatch(renderRules(TEMPLATE, { ...DEFAULTS, features: { ...DEFAULTS.features, groupIntro: false } }), /@intros\.md/)
+  // nowhere the session reads still says intros are bare
+  for (const s of [DEFAULTS, people]) {
+    assert.doesNotMatch(instructions(true, s), /Intro messages are bare|no roles or pitch recap/)
+    assert.doesNotMatch(renderRules(TEMPLATE, s), /Intro messages are bare|no roles or pitch recap/)
+  }
+  // the tool itself points at the order
+  const tool = toolsFor(DEFAULTS).find(t => t.name === 'send_check') as any
+  assert.match(tool.description, /only after reading their chats, and asking him only what they do not tell you/)
+})
+
 test('the settings file: a version, every part on by default, the Sonnet session, the ⚛️ prefix; a broken file falls back value by value', () => {
   const dir = tmp()
   assert.deepEqual(readSettings(dir), DEFAULTS, 'no file yet: everything on')
@@ -65,7 +142,7 @@ test('group intro: on by default (nothing happens without his yes), needs send c
   // on: the tool says how, and its schema has the group item; the session has the rule; the rules file has the section
   assert.match(tool(DEFAULTS).description, /A NEW GROUP he asked for \(group intro/)
   assert.ok(tool(DEFAULTS).inputSchema.properties.items.items.properties.group, 'the group item is in the schema')
-  assert.match(instructions(true, DEFAULTS), /- Group intro: "make a group with Sam and Lena"/)
+  assert.doesNotMatch(instructions(true, DEFAULTS), /Group intro/, 'its rule lives in CLAUDE.md: the channel instructions stay under what Claude Code keeps (test/channel.test.ts)')
   assert.match(renderRules(TEMPLATE, DEFAULTS), /\*\*Group intro: a new group to introduce people\*\*/)
   // off: not a word about new groups anywhere the session reads, and the schema has no group item
   const s = off('groupIntro')

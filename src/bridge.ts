@@ -916,7 +916,8 @@ export class Bridge {
     if (outcome.kind === 'none' && outcome.note) this.addNote(this.forChannel(outcome.note), this.now())
     // "build me a feature that …": always an add-on through its helper. Measured 28 Nov 2026 on the stand-in: a Sonnet
     // session set the weekly summary up itself as a plain reminder ("small and easy to undo"), with no tests and no yes.
-    if (this.on('addons') && isFeatureAsk(textOf(payload))) this.addNote(FEATURE_ASK_NOTE, this.now())
+    const featureKind = this.on('addons') ? featureAsk(textOf(payload)) : null
+    if (featureKind) this.addNote(featureKind === 'firm' ? FEATURE_ASK_NOTE : FEATURE_MAYBE_NOTE, this.now())
     this.store.rememberShown(textOf(payload), this.now(), 'him')
     const wallAt = Date.now()
     // Decided here, before any await: two messages of his can be handled at once, and a later "hi" must never turn
@@ -2398,7 +2399,7 @@ export class Bridge {
     }
   }
   /** Files and forwarded media in a send check, looked up before the check is built. */
-  private async prepare(items: any[]): Promise<{ files: Map<string, FileInfo>; media: Map<string, FileInfo>; tidy: boolean; groups: boolean }> {
+  private async prepare(items: any[]): Promise<{ files: Map<string, FileInfo>; media: Map<string, FileInfo>; tidy: boolean; groups: boolean; groupIds: Map<string, string[]> }> {
     const files = new Map<string, FileInfo>()
     const media = new Map<string, FileInfo>()
     for (const it of Array.isArray(items) ? items.slice(0, 60) : []) {
@@ -2415,7 +2416,29 @@ export class Bridge {
         }
       }
     }
-    return { files, media, tidy: this.on('tidy'), groups: this.on('groupIntro') }
+    return { files, media, tidy: this.on('tidy'), groups: this.on('groupIntro'), groupIds: await this.groupIds(items) }
+  }
+
+  /**
+   * Group intro: groups list people by their private id, and many of his chats know only their phone number. The linked
+   * phone knows both, so a group he already has with them is found (History.groupsWith). Best effort: none on any error.
+   */
+  private async groupIds(items: any[]): Promise<Map<string, string[]>> {
+    const out = new Map<string, string[]>()
+    const h = this.d.history
+    const map = (this.sock as any)?.signalRepository?.lidMapping
+    if (!h || !this.on('groupIntro') || typeof map?.getLIDForPN !== 'function') return out
+    for (const it of Array.isArray(items) ? items.slice(0, 60) : []) {
+      for (const m of Array.isArray(it?.group?.members) ? it.group.members.slice(0, 20) : []) {
+        try {
+          const c = h.resolveChat(String(m))
+          if (c.isGroup || domainOf(c.jid) !== 's.whatsapp.net' || out.has(c.ref)) continue
+          const lid = await Promise.race([map.getLIDForPN(c.jid), new Promise<null>(res => setTimeout(() => res(null), 1500))])
+          if (lid) out.set(c.ref, [String(lid)])
+        } catch { /* buildItems says what is wrong with a name */ }
+      }
+    }
+    return out
   }
 
   /**
@@ -3472,6 +3495,8 @@ export class Bridge {
           query: String(q('query') ?? ''), chat: q('chat'), sinceDays: num(q('sinceDays')), limit: num(q('limit')), kind: q('kind') as any,
           beforeRef: q('before'),
         }))
+      case 'GET /history/intros': // group intro: his own recent intros, for the session's rules (one per group, newest first)
+        return json(res, 200, need(h).myIntros(Math.max(1, Math.min(num(q('max')) ?? 3, 5)), 450, id => this.store.wasSent(id)))
       case 'GET /history/media':
         try {
           return json(res, 200, await need(h).media(String(q('message') ?? '')))
@@ -3522,11 +3547,78 @@ export function pureGreeting(text: string): boolean {
 /** "sam lee" -> "Sam Lee": his words as he would write them (commands are read in lower case) */
 const titled = (s: string) => s.replace(/(^|\s)(\p{L})/gu, (_, a: string, b: string) => a + b.toUpperCase())
 
-/** "build me a feature that …", "make yourself a feature to …", "create an add-on that …" */
-export function isFeatureAsk(text: string): boolean {
-  return /^(?:hey |ok |so )?(?:please |pls |can you |could you |i want you to |i'?d like you to )?(?:build|make|create|add)(?: me| us| yourself)? (?:a |an )?(?:new |small |little )?(?:feature|add-?on|ability|skill)\b/i.test(text.trim())
+// ---- "build me a finance agent": a build-your-own-feature ask, or ordinary work? ----
+// His page sells "build me a feature that …" and also "build me a finance agent / a personal assistant / a career
+// coach / a birthday keeper" (30 Nov 2026). Those count. Ordinary Claude Code work does not: "build me a website",
+// "build the app", "build a deck", "a habit tracker app", "an agent in Python", "add a feature to the website".
+// A wrong catch is the worse error (the note is an order, and real asks still have the session's own rule), so the
+// wider words get a softer note: the session asks him when it can't tell.
+/** always an add-on: the firm note */
+const ADDON_THING = String.raw`feature|add-?on|ability|skill`
+/** something that does a job for him on its own: an add-on when he asks Alfred to build one (the softer note) */
+const HELPER_THING = String.raw`agent|assistant|coach|tracker|keeper|jarvis`
+/** only when it comes round again: "a weekly summary", "a summary every Friday" (not "a summary of this doc") */
+const SUMMARY_THING = String.raw`summary|digest|recap`
+const DAYS = 'monday|tuesday|wednesday|thursday|friday|saturday|sunday'
+const CADENCE_WORD = new RegExp(`^(?:daily|weekly|monthly|nightly|fortnightly|quarterly|yearly|morning|evening|night|weekend|weekday|end-of-day|eod|${DAYS})$`, 'i')
+/** "every Friday", "each week", "on Sundays", "… daily" as the last word (not "the weekly sync", "quarterly results") */
+const CADENCE_LATER = new RegExp(`\\b(?:every|each) (?:other )?(?:\\d+ )?(?:day|night|morning|evening|afternoon|week|weekday|weekend|month|year|hour|quarter|${DAYS})s?\\b|\\bon (?:mondays|tuesdays|wednesdays|thursdays|fridays|saturdays|sundays|weekends|weekdays)\\b|\\b(?:daily|weekly|monthly|nightly|fortnightly|quarterly)\\b(?! *[\\p{L}\\p{N}])`, 'iu')
+/** one word of a name like "finance" in "a finance agent" ("habit-tracker" is two) */
+const PART = String.raw`[\p{L}\p{N}][\p{L}\p{N}'’&.]*`
+const WORD = String.raw`${PART}(?:-${PART})*`
+/** a "the", "my", "for", "of" ends the name: "a note for coach Sam", "a list of agents", "a deck for the assistant" */
+const NOT_A_NAME_WORD = 'the|this|that|these|those|my|your|our|his|her|their|its|a|an|some|any|me|us|you|him|them|it|for|to|of|with|in|on|at|by|from|about|into|and|or|but|if|than|then|like|as|which|who'
+/** work words in the name: "a react feature", "a website tracker", "a coding agent", "a support agent", "a Claude Code skill" */
+const CODE_NAME_WORD = 'app|apps|website|site|webpage|webapp|dashboard|api|sdk|cli|mcp|script|repo|codebase|python|typescript|javascript|react|nextjs|node|swift|kotlin|rust|langchain|langgraph|crewai|frontend|backend|ui|ux|login|signup|checkout|coding|code|support|sales|customer|devops|claude'
+const NAME = `((?:(?:(?!(?:${NOT_A_NAME_WORD}) )(?!(?:${CODE_NAME_WORD})\\b)${PART})[ -]){0,5}?)`
+const ASK_RE = new RegExp(
+  // "Hey Alfred, so can you please build me …", "Um, ok so basically build me …"
+  '^(?:(?:hey|hi|hello|yo|ok|okay|so|alfred|um+|uh+|yeah|well|basically|actually|alright|right)(?: ?[,!.:;…—–-]+)? ){0,4}' +
+  '(?:(?:please|pls|can you|could you|would you|will you|i want you to|i[\'’]?d like you to|i need you to)(?: ?[,!.:;…—–-]+)? ){0,3}' +
+  // "build me a …", or "I want a …", "give me a …", "can I get a …" (a feature, a Jarvis, or a summary that comes round again)
+  '(?:(build|make|create|add)(?: me| us| yourself)? (?:(?:a|an|my own|your own|our own) )?' +
+  '|((?:i|we) (?:really )?(?:want|need|would like|[\'’]d like|would love|[\'’]d love)(?: to (?:have|get))?|(?:can|could) (?:i|we) (?:get|have)|give me|get me) (?:a|an) )' +
+  NAME + `(${ADDON_THING}|${HELPER_THING}|${SUMMARY_THING})\\b(.*)$`, 'iu')
+/** a place that is code, a product or a page: "the website", "our product", "the admin panel", "the event page" */
+const CODE_PLACE = 'app|apps|application|website|site|webpage|page|pages|panel|admin|product|portal|platform|dashboard|api|sdk|cli|script|repo|repository|codebase|code|project|extension|plugin|framework|library|backend|frontend|ui|form|screen|server|service'
+/** right after the thing, it is part of something bigger or belongs to code: "a habit tracker app", "… web app",
+ *  "a feature flag", "an agent-based model", "a coach's guide", "a feature for the website", "an agent in Python",
+ *  "… for iOS", "… with the Agents SDK" */
+const PART_OF_CODE = new RegExp(
+  '^(?:[-\'’]' +
+  `| (?:(?!(?:${NOT_A_NAME_WORD}) )${WORD} ){0,2}?(?:app|apps|application|website|site|webpage|page|dashboard|api|sdk|cli|script|repo|project|extension|plugin|framework|library|component|module|function|class|endpoint|button|screen|tab|field|flag|toggle|branch|request|film|movie|section|slide|deck|template|spreadsheet|sheet|tree)\\b` +
+  `| (?:in|into|inside|for|to|on|onto) (?:the|my|our|your|this|that|his|her|their) (?:${WORD} ){0,2}?(?:${CODE_PLACE})\\b` +
+  '| (?:for|on|in) (?:the )?(?:ios|android|iphone|mobile|web|vercel|chrome)\\b' +
+  '| (?:for|in|into|inside|to) (?:claude(?: code)?|codex|cursor|vs ?code|xcode)\\b' +
+  `| (?:in|with|using) (?:the )?(?:${WORD} ){0,2}?(?:python|typescript|javascript|js|ts|node(?:\\.?js)?|react|next(?:\\.?js)?|swift|kotlin|rust|go|golang|langchain|langgraph|crewai|autogen|sdk|api)\\b)`, 'iu')
+/** "add a feature to Video Code", "… to northwind.example", "… in the admin": a feature for something else, not for Alfred */
+function elsewhere(rest: string): boolean {
+  const m = /^ (?:to|in|into|inside|on|onto) (.*)$/i.exec(rest)
+  if (!m || /^(?:you|yourself|alfred|me|whatsapp|my whatsapp|my phone|my mac|my assistant|my chats?|my (?:morning |daily )?brief)\b/i.test(m[1]!)) return false
+  // "the admin panel", "our product"; "Video Code" (a name); "northwind.example"; "gx-admin-client", "my_repo" (code names)
+  return /^(?:the|our|this|that|his|her|their) /i.test(m[1]!) || /^(?:[A-Z]|[\p{L}\p{N}-]+\.\p{L}{2,}\b|[\p{L}\p{N}]+(?:_[\p{L}\p{N}]+|(?:-[\p{L}\p{N}]+){2,}))/u.test(m[1]!)
 }
+
+/** "firm": "build me a feature that …", "make yourself an add-on for Gmail". "maybe": "build me a finance agent",
+ *  "build me a career coach", "build me a weekly summary", "I want a finance Jarvis". null: "build me a website",
+ *  "build the app", "build a deck", "a habit tracker app", "I need a career coach" (a person), "make me a summary of this". */
+export function featureAsk(text: string): 'firm' | 'maybe' | null {
+  const t = text.trim().replace(/\s+/g, ' ').replace(/^[^\p{L}\p{N}]+/u, '')
+  const m = ASK_RE.exec(t)
+  if (!m) return null
+  const [, build, want, name, thing, rest] = m as unknown as [string, string | undefined, string | undefined, string, string, string]
+  const is = (re: string) => new RegExp(`^(?:${re})$`, 'i').test(thing)
+  const summary = is(SUMMARY_THING)
+  const recurring = summary && (name.split(/[ -]/).some(w => CADENCE_WORD.test(w)) || CADENCE_LATER.test(rest))
+  if (summary && !recurring) return null
+  // "I need a career coach", "add an assistant to the group": too often about a person
+  if (is(HELPER_THING) && (want ? !/^jarvis$/i.test(thing) : build!.toLowerCase() === 'add')) return null
+  if (PART_OF_CODE.test(rest) || elsewhere(rest)) return null
+  return is(ADDON_THING) ? 'firm' : 'maybe'
+}
+export const isFeatureAsk = (text: string) => featureAsk(text) !== null
 const FEATURE_ASK_NOTE = 'this is a "build your own feature" ask. It becomes an add-on, built by the addon-builder helper: job_start, then the Agent tool with subagent_type "addon-builder", run_in_background true, his words, the job id, the add-ons folder and the check command from your CLAUDE.md. Do NOT set it up yourself (no remind, no task, no rules of your own), however small: an add-on is tested and goes on only after his yes.'
+const FEATURE_MAYBE_NOTE = 'this may be a "build your own feature" ask: a new ability for him (a finance agent, a coach, an assistant, a tracker, a summary that comes round again). If it is, it is an add-on, made exactly as for "build me a feature" (addon-builder helper, see your CLAUDE.md), and never something you set up yourself (no remind, no task, no rules of your own), however small. If he means ordinary work (code in a project, a file, a one-off), just do that. If you cannot tell, ask him in one line: should this be its own feature?'
 
 /** "1 message", "3 messages" */
 const sent = (n: number) => `${n} message${n === 1 ? '' : 's'}`

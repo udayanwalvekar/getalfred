@@ -51,7 +51,7 @@ Then my team wanted it. This is that, set up with one line.
 
 ## What else it can do
 
-- **Group intro.** "Make a group with Sam and Lena to introduce them." You see the group, who goes in and its first message. One yes makes it, with you as its admin.
+- **Group intro.** "Make a group with Sam, Lena and Hugo." It reads your chats with each and writes the intro the way you write yours. It asks only what your chats don't say. You see the group, who goes in and its first message. One yes makes it, with you as its admin.
 - **Message from Claude Code.** Ask any Claude Code chat on your Mac to WhatsApp someone. You see the exact words, and nothing goes until your yes: typed right there in Terminal, or in Message yourself from the Claude app.
 - **Talk for me.** "Talk for me with Sam for 10 min." It answers Sam in your voice for those minutes and shows you every line. It won't agree to money, codes, plans or promises.
 - **Build your own feature.** "Build me a feature that sends me a summary every Friday." Claude builds it, tests it and shows you what it does. It goes on after your yes.

@@ -39,7 +39,9 @@ export type DraftItem =
       /** the people to add, as resolved when the check was made (never him: he is in it as its maker) */
       members: { name: string; chatRef: string; jid: string }[]
       /** the first messages in the new group; may be empty */
-      messages: string[] }
+      messages: string[]
+      /** groups he already has with these people, when he asked for a new one anyway: his check says so */
+      existing?: string[] }
 
 /** 'scheduled' = he approved it and it waits for its send time (it never expires like an unanswered preview) */
 export type DraftStatus = 'pending' | 'scheduled' | 'sending' | 'sent' | 'partial' | 'cancelled' | 'superseded' | 'expired'

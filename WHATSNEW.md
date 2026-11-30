@@ -1,6 +1,13 @@
 # What's new
 One section per release. After an update, the first lines of its section reach the person once on WhatsApp.
 
+## 0.4.4
+- Group intros: I read your chats with them and write it your way. I only ask what they don't say.
+- New: build your own feature. Say "turn on build your own feature", then "build me a feature that …".
+- New: tell me which chats are Family, Work and so on, and your morning brief comes in those parts.
+- I now see your Antigravity, Gemini CLI and Cursor CLI agents, and they can reach me over A2A ("turn off a2a" stops it).
+- Fixed: some of my rules were cut off before; now I get them all. I also ask before making a second group with the same people.
+
 ## 0.4.3
 - New: group intro. "Make a group with Sam and Lena to introduce them": you see the group and its first message, and one yes makes it.
 - You're its admin. If WhatsApp won't let me add someone (their privacy settings), I tell you who.

@@ -143,6 +143,38 @@ export function makeChatStorage(dir: string): string {
   return path
 }
 
+/** A history with his own past intros in groups (made-up people), and the things that are not intros. */
+export function chatStorageWithIntros(): string {
+  const src = makeChatStorage(tmp())
+  const db = new DatabaseSync(src)
+  const now = Date.now() / 1000 - APPLE
+  const chat = db.prepare('INSERT INTO ZWACHATSESSION VALUES (?,?,?,?,?,?,?,?,?,?)')
+  const m = db.prepare('INSERT INTO ZWAMESSAGE VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+  chat.run(40, 1, 0, 0, 0, now - 1000, '120363000000000401@g.us', 'x', 'Rhea <> Omar', null)
+  chat.run(41, 1, 0, 0, 0, now - 2000, '120363000000000402@g.us', 'x', 'Tom / Priya', null)
+  chat.run(42, 1, 0, 0, 0, now - 50, '120363000000000403@g.us', 'x', 'Saturday plans', null)
+  chat.run(43, 0, 0, 0, 0, now - 40, '15550100060@s.whatsapp.net', 'x', 'Dana', null)
+  chat.run(44, 1, 0, 0, 0, now - 30, '120363000000000404@g.us', 'x', 'Someone else made this', null)
+  chat.run(45, 1, 0, 0, 0, now - 3000, '120363000000000405@g.us', 'x', 'Old one', null)
+  chat.run(46, 1, 0, 0, 0, now - 20, '120363000000000406@g.us', 'x', 'Asking', null)
+  chat.run(47, 1, 0, 0, 0, now - 10, '120363000000000407@g.us', 'x', 'Kai <> Lu', null)
+  let pk = 500
+  const row = (c: number, me: number, ago: number, text: string) => m.run(pk++, me, 0, c, null, null, now - ago, me ? null : 'x@lid', null, `I-${pk}`, text)
+  row(40, 1, 1000, 'yo both! rhea meet omar, omar meet rhea')
+  row(40, 1, 980, 'rhea runs growth at Pebble. @15550100099 over to you two 🙌') // his second message, 20 s later
+  row(40, 1, 100, 'thanks folks') // much later: not part of it
+  row(41, 1, 2000, 'Hey folks,\n\nVery happy to make this intro.\n\nTom, please meet Priya.')
+  row(41, 1, 1900, 'Tom, please meet Priya again') // the same group again: one per group
+  row(42, 1, 50, "let's meet at 5 near the gym") // a plan, not an intro
+  row(43, 1, 40, 'Dana, please meet Sam') // a one-to-one chat: not a group
+  row(44, 0, 30, 'Ivy, please meet Joe') // someone else's intro
+  row(45, 1, 3000, 'Hey Gus, connecting you with Ana. Her number is +1 555 010 0123, mail ana@example.com')
+  row(46, 1, 20, 'can someone make an intro to Stripe?') // asks for one
+  row(47, 1, 10, 'Kai, please meet Lu') // sent by the assistant itself (its id is in the bridge's sent list)
+  db.close()
+  return src
+}
+
 export async function startBridge(opts: { history?: boolean | History; dir?: string; port?: number; now?: () => number; pickReaction?: Picker | null; deps?: Partial<BridgeDeps> } = {}) {
   const dir = opts.dir ?? tmp()
   const sock = new FakeSock()

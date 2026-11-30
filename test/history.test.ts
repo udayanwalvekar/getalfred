@@ -3,8 +3,8 @@ import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { DEFAULT_CHATSTORAGE, History, HistoryError, MEDIA_NEEDS_HELPER, type Msg } from '../src/lib/history.ts'
-import { APPLE, makeChatStorage, tmp } from './helpers.ts'
+import { DEFAULT_CHATSTORAGE, History, HistoryError, MEDIA_NEEDS_HELPER, isIntro, type Msg } from '../src/lib/history.ts'
+import { APPLE, chatStorageWithIntros, makeChatStorage, tmp } from './helpers.ts'
 
 async function h() {
   const x = new History({ source: makeChatStorage(tmp()), workDir: join(tmp(), 'copy'), maxAgeMs: 0 })
@@ -191,4 +191,78 @@ test('history: messages with a file on this Mac say so; get_media needs the hist
   await assert.rejects(x.media('m6'), (e: Error) => e instanceof HistoryError && e.message === MEDIA_NEEDS_HELPER, 'no helper: WhatsApp\'s folder is never opened by the bridge')
   await assert.rejects(x.media('m4'), /has no photo, video, voice note or document/)
   await assert.rejects(x.media('m999'), /No message/)
+})
+
+test('history: his own past intros (group intro, 30 Nov 2026): newest first, one per group, his follow-up within 3 minutes, never a plan, a one-to-one chat or someone else\'s', async () => {
+  const x = new History({ source: chatStorageWithIntros(), workDir: join(tmp(), 'copy'), maxAgeMs: 0 })
+  await x.refresh()
+  const sent = (id: string) => id === 'I-511' // the assistant's own "Kai, please meet Lu" (its stanza id)
+  assert.deepEqual(x.myIntros(5).map(i => i.chat)[0], 'Kai <> Lu', 'without the sent list it would look like his')
+  const got = x.myIntros(5, 700, sent)
+  assert.deepEqual(got.map(i => i.chat), ['Rhea <> Omar', 'Tom / Priya', 'Old one'], 'not the assistant\'s own, not a question asking for an intro')
+  assert.equal(got[2]!.text, 'Hey Gus, connecting you with Ana. Her number is [number], mail [email]', 'no phone number, no email address')
+  assert.equal(got[0]!.text, 'yo both! rhea meet omar, omar meet rhea\n\nrhea runs growth at Pebble. @someone over to you two 🙌', 'both messages, the mention number hidden, not the later "thanks folks"')
+  assert.match(got[1]!.text, /^Hey folks,\n\nVery happy to make this intro\.\n\nTom, please meet Priya\.\n\nTom, please meet Priya again$/)
+  assert.ok(!JSON.stringify(got).match(/\d{9,}/), 'no numbers')
+  assert.equal(x.myIntros(1).length, 1, 'at most as many as asked')
+  const long = x.myIntros(3, 30, sent)[1]!.text
+  assert.ok(long.length <= 32 && long.endsWith(' …'), `cut to the limit at a word: ${long}`)
+})
+
+test('history: what reads as an intro', () => {
+  for (const t of ['Jo, please meet Nia.', 'Hey Sam, connecting you with Lena', 'Very happy to make this intro.', 'really happy to be making this intro', 'I want to make this introduction.', 'yo both! rhea meet omar, omar meet rhea', 'Rhea meet Omar. Omar meet Rhea'])
+    assert.ok(isIntro(t), t)
+  for (const t of ["let's meet at 5", 'meet me at the gym', 'nice to meet you', 'intro call tomorrow?', 'Rhea, meet me at 5. Omar meet us there', 'can we meet sam tomorrow', 'can someone make an intro to Stripe?', 'connecting you to the call now'])
+    assert.ok(!isIntro(t), t)
+})
+
+test('groups he already has with these people (group intro, 30 Nov 2026: a live run on his real chats made a second group with two people who already had one): small groups only, a private id found from his other chat of that name; the bridge refuses a new one unless he said so', async () => {
+  const src = makeChatStorage(tmp())
+  const db = new DatabaseSync(src)
+  const now = Date.now() / 1000 - APPLE
+  const chat = db.prepare('INSERT INTO ZWACHATSESSION VALUES (?,?,?,?,?,?,?,?,?,?)')
+  const gm = db.prepare('INSERT INTO ZWAGROUPMEMBER VALUES (?,?,?,?,?)')
+  chat.run(50, 1, 0, 0, 0, now - 100, '120363000000000501@g.us', 'x', 'Lena & Hugo', null)
+  chat.run(51, 3, 0, 0, 0, now - 100, '888000333' + '@lid.status', 'x', 'Hugo', null) // how WhatsApp for Mac knows Hugo's private id
+  chat.run(52, 1, 0, 0, 0, now - 50, '120363000000000502@g.us', 'x', 'Everyone', null)
+  chat.run(53, 1, 0, 0, 0, now - 200, '120363000000000503@g.us', 'x', 'Lena + Ivy', null)
+  let pk = 60
+  gm.run(pk++, 50, null, null, '15550100002@s.whatsapp.net'); gm.run(pk++, 50, null, null, '888000333@lid')
+  for (const j of ['15550100002@s.whatsapp.net', '888000333@lid', ...[1, 2, 3, 4, 5].map(n => `99900000${n}@lid`)]) gm.run(pk++, 52, null, null, j)
+  gm.run(pk++, 53, null, null, '15550100002@s.whatsapp.net'); gm.run(pk++, 53, null, null, '999000009@lid')
+  db.close()
+  const x = new History({ source: src, workDir: join(tmp(), 'copy'), maxAgeMs: 0 })
+  await x.refresh()
+  assert.deepEqual(x.groupsWith(['c1', 'c7']), ['Lena & Hugo'], 'Hugo by his private id; not the big group, not the one with only Lena')
+  assert.deepEqual(x.groupsWith(['c1', 'c2']), [], 'Felix is in none of them')
+  assert.deepEqual(x.groupsWith(['c99']), [], 'an unknown chat: none')
+  // a person his chats know only by phone, whom the group lists by private id: the linked phone's id finds it
+  assert.deepEqual(x.groupsWith(['c1', 'c2']), [], 'Felix is in none of them')
+  const db2 = new DatabaseSync(src)
+  db2.exec('ALTER TABLE ZWAGROUPMEMBER ADD COLUMN ZISACTIVE INTEGER DEFAULT 1')
+  db2.prepare('INSERT INTO ZWACHATSESSION VALUES (?,?,?,?,?,?,?,?,?,?)').run(54, 1, 0, 0, 0, now - 20, '120363000000000504@g.us', 'x', 'Lena, Theo and me', null)
+  db2.prepare('INSERT INTO ZWACHATSESSION VALUES (?,?,?,?,?,?,?,?,?,?)').run(55, 0, 0, 0, 0, now - 20, '15550100070@s.whatsapp.net', 'x', 'Theo', null)
+  db2.prepare('INSERT INTO ZWACHATSESSION VALUES (?,?,?,?,?,?,?,?,?,?)').run(56, 1, 0, 0, 0, now - 10, '120363000000000505@g.us', 'x', 'Old trip', null)
+  let pk2 = 90
+  const add = (g: number, j: string, active = 1) => db2.prepare('INSERT INTO ZWAGROUPMEMBER (Z_PK, ZCHATSESSION, ZCONTACTNAME, ZFIRSTNAME, ZMEMBERJID, ZISACTIVE) VALUES (?,?,?,?,?,?)').run(pk2++, g, null, null, j, active)
+  // his own rows (phone and private id) never count as one of the others: two people + him + two more still fits
+  add(54, '15550100002@s.whatsapp.net'); add(54, '777000070@lid'); add(54, '15550100001@s.whatsapp.net'); add(54, '5550100999@lid'); add(54, '999000001@lid'); add(54, '999000002@lid')
+  // a group he has left: never "write there"
+  add(56, '15550100002@s.whatsapp.net'); add(56, '777000070@lid'); add(56, '15550100001@s.whatsapp.net', 0)
+  // someone who left a group does not count as in it
+  add(53, '777000070@lid', 0)
+  db2.close()
+  const y = new History({ source: src, workDir: join(tmp(), 'copy2'), maxAgeMs: 0 })
+  await y.refresh()
+  y.setSelf(() => ['15550100001@s.whatsapp.net', '5550100999@lid'])
+  assert.deepEqual(y.groupsWith(['c1', 'c55']), [], 'Theo is known here only by phone; the group lists his private id')
+  assert.deepEqual(y.groupsWith(['c1', 'c55'], new Map([['c55', ['777000070@lid']]])), ['Lena, Theo and me'], 'with his private id from the linked phone: found; not the group he left, not one Theo left')
+  const { buildItems, renderPreview } = await import('../src/lib/drafts.ts')
+  const item = (extra = {}) => [{ to: 'Lena <> Hugo', group: { name: 'Lena <> Hugo', members: ['Lena Ortiz', 'Hugo'], ...extra }, messages: ['hi both'] }]
+  assert.throws(() => buildItems(item(), x, { groups: true }), /he already has a group with Lena Ortiz and Hugo: "Lena & Hugo"\. Tell him in one line and ask whether to write there or make a new group anyway; only on his "new group" put this up again with group\.new_anyway: true/)
+  const anyway = buildItems(item({ new_anyway: true }), x, { groups: true })
+  assert.equal(anyway[0]!.kind, 'group', 'his "new group": it goes up')
+  // and his check says the other exists, so his yes knows (the session alone can't hide it by setting new_anyway)
+  const p = renderPreview({ code: 'AB12', items: anyway, createdAt: 0 } as any)
+  assert.match(p, /\nYou already have Lena & Hugo with them\. This makes another one\.\n/)
 })

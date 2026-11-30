@@ -52,6 +52,16 @@ export type ResolvedChat = { ref: string; name: string; jid: string; isGroup: bo
  */
 export const SELF_ALIASES = new Set(['me', 'self', 'myself', 'message yourself', 'my chat', 'my own chat'])
 
+/** Does his message read as introducing people (not "let's meet at 5")? */
+export function isIntro(text: string): boolean {
+  const t = text.toLowerCase().trim()
+  if (t.endsWith('?')) return false // "can someone make an intro to Stripe?" asks for one
+  if (/please meet|connecting you\b(?! to the)|make (this|an|the) intro|making (this|an|the) intro|make this introduction/.test(t)) return true
+  // "rhea meet omar, omar meet rhea": a name meets a name, both ways
+  const pairs = [...t.matchAll(/\b([a-z][a-z'-]+),? meet ([a-z][a-z'-]+)\b/g)].map(m => [m[1], m[2]])
+  return pairs.some(([a, b]) => pairs.some(([c, d]) => c === b && d === a))
+}
+
 export class HistoryError extends Error {}
 
 function iso(appleSecs: number | null): string | null {
@@ -446,6 +456,43 @@ export class History {
     return rows.map(r => ({ ref: `c${r.pk}`, name: r.name, jid: r.jid ?? '', isGroup: true }))
   }
 
+  /**
+   * His small groups (at most two people more than these) that already have every one of these people, by name, newest
+   * first. A person is known in a group by their phone id or their private id: the private one is found from his other
+   * chats of the same name (WhatsApp for Mac keeps a private-id chat or a status chat for them). Left members don't count.
+   */
+  groupsWith(chatRefs: string[], extraIds?: Map<string, string[]>): string[] {
+    const db = this.open()
+    const bare = (j: string) => String(j ?? '').split('@')[0]!.split(':')[0]!
+    const people = chatRefs.map(ref => {
+      const row = db.prepare('SELECT ZPARTNERNAME name, ZCONTACTJID jid FROM ZWACHATSESSION WHERE Z_PK = ? AND ZSESSIONTYPE = 0').get(Number(String(ref).replace(/^c/, ''))) as any
+      if (!row?.jid) return new Set<string>()
+      const ids = new Set([bare(row.jid), ...(extraIds?.get(ref) ?? []).map(bare)])
+      if (row.name) for (const o of db.prepare("SELECT ZCONTACTJID jid FROM ZWACHATSESSION WHERE ZPARTNERNAME = ? AND ZCONTACTJID LIKE '%@lid%'").all(row.name) as any[]) ids.add(bare(o.jid))
+      return ids
+    })
+    if (!people.length || people.some(p => !p.size)) return []
+    const me = new Set(this.selfJids().map(bare).filter(Boolean))
+    const hasActive = (db.prepare('PRAGMA table_info(ZWAGROUPMEMBER)').all() as any[]).some(c => c.name === 'ZISACTIVE')
+    const rows = db.prepare(`
+      SELECT s.Z_PK pk, s.ZPARTNERNAME name, gm.ZMEMBERJID jid, ${hasActive ? 'gm.ZISACTIVE' : '1'} active
+      FROM ZWAGROUPMEMBER gm JOIN ZWACHATSESSION s ON s.Z_PK = gm.ZCHATSESSION
+      WHERE s.ZSESSIONTYPE = 1 AND COALESCE(s.ZREMOVED, 0) = 0 ORDER BY s.ZLASTMESSAGEDATE DESC`).all() as any[]
+    const groups = new Map<number, { name: string; ids: Set<string>; meIn: boolean; meLeft: boolean }>()
+    for (const r of rows) {
+      const g = groups.get(r.pk) ?? { name: String(r.name ?? 'a group'), ids: new Set<string>(), meIn: false, meLeft: false }
+      const id = bare(r.jid)
+      // him: never counted as one of the others; a group he has left can't be written in
+      if (me.has(id)) { if (Number(r.active) === 1) g.meIn = true; else g.meLeft = true }
+      else if (Number(r.active) === 1) g.ids.add(id)
+      groups.set(r.pk, g)
+    }
+    return [...groups.values()]
+      .filter(g => !(g.meLeft && !g.meIn) && g.ids.size <= people.length + 2 && people.every(p => [...p].some(id => g.ids.has(id))))
+      .map(g => g.name)
+  }
+
+
   /** Exact (case-insensitive) chat name, a "c123" ref, or "me" (his own chat). Must be unique. */
   resolveChat(nameOrRef: string): ResolvedChat {
     if (SELF_ALIASES.has(nameOrRef.trim().toLowerCase())) return this.selfChat()
@@ -511,6 +558,43 @@ export class History {
       WHERE ${where.join(' AND ')} ${older.sql}
       ORDER BY m.ZMESSAGEDATE DESC, m.Z_PK DESC LIMIT ?`).all(...args) as any[]
     return rows.map(this.rowToMsg)
+  }
+
+  /**
+   * His own recent introductions (group intro, 30 Nov 2026, the first user's words: "look at all the group chats I have
+   * made and across WhatsApp, see how I introduce, and then do that"): his own messages in groups that read as an intro
+   * ("please meet", "connecting you", "make this intro", "X meet Y, Y meet X"), newest first, one per group, with his
+   * other messages there within 3 minutes of it (an intro often goes as two messages). A "let's meet at 5" is not one.
+   * The session gets these in its rules, so it writes the way he does without having to look.
+   */
+  myIntros(max = 3, maxChars = 450, sentByUs: (id: string) => boolean = () => false): { chat: string; at: string; text: string }[] {
+    const db = this.open()
+    // the phrases isIntro looks for, so a busy group's "meeting" and "intro call" lines don't crowd out his real intros
+    const rows = db.prepare(`
+      SELECT m.Z_PK pk, m.ZCHATSESSION chat, s.ZPARTNERNAME name, m.ZMESSAGEDATE date, m.ZTEXT text, m.ZSTANZAID sid
+      FROM ZWAMESSAGE m JOIN ZWACHATSESSION s ON s.Z_PK = m.ZCHATSESSION
+      WHERE s.ZSESSIONTYPE IN (1,4) AND m.ZISFROMME=1 AND m.ZTEXT IS NOT NULL
+        AND (m.ZTEXT LIKE '%please meet%' OR m.ZTEXT LIKE '%connecting you%' OR m.ZTEXT LIKE '%this intro%' OR m.ZTEXT LIKE '%an intro%' OR m.ZTEXT LIKE '%the intro%' OR m.ZTEXT LIKE '% meet %')
+      ORDER BY m.ZMESSAGEDATE DESC, m.Z_PK DESC LIMIT 1000`).all() as any[]
+    const near = db.prepare(`
+      SELECT ZTEXT text, ZSTANZAID sid FROM ZWAMESSAGE
+      WHERE ZCHATSESSION = ? AND ZISFROMME=1 AND ZTEXT IS NOT NULL AND ZMESSAGEDATE BETWEEN ? AND ?
+      ORDER BY ZMESSAGEDATE, Z_PK`)
+    const out: { chat: string; at: string; text: string }[] = []
+    const seen = new Set<number>()
+    for (const r of rows) {
+      if (out.length >= max) break
+      // what this assistant sent shows in WhatsApp as his: never its own intros as the model of his
+      if (seen.has(r.chat) || (r.sid && sentByUs(String(r.sid))) || !isIntro(String(r.text))) continue
+      seen.add(r.chat)
+      const d = Number(r.date)
+      const all = (near.all(r.chat, d - 180, d + 180) as any[]).filter(x => !(x.sid && sentByUs(String(x.sid)))).map(x => String(x.text).trim()).filter(Boolean)
+      // no numbers or addresses in what the session reads as his style: an @-mention is a number, and so is a phone
+      let text = all.join('\n\n').replace(/@\d{5,}/g, '@someone').replace(/\+?\d[\d ()-]{7,}\d/g, '[number]').replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, '[email]')
+      if (text.length > maxChars) text = text.slice(0, maxChars).replace(/\s+\S*$/, '') + ' …'
+      out.push({ chat: String(r.name ?? 'a group'), at: iso(d)!, text })
+    }
+    return out
   }
 
   /**

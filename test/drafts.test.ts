@@ -7,7 +7,7 @@ import { Store } from '../src/lib/store.ts'
 import { History } from '../src/lib/history.ts'
 import {
   CLAIM_MS, DraftError, FRESH_MS, WAIT_MS, buildItems, buildOptions, claimNew, claimWaiting, createDraft, executeDraft, lapse, namedIn, plain, readAnswer,
-  renderPreview, renderReport, renderWhich, wasProposed, type ClaimEvidence, type Outcome, type Sender, type Unclaimed,
+  renderPreview, renderReport, renderWhich, wasProposed, type ClaimEvidence, type Outcome, type SendResult, type Sender, type Unclaimed,
 } from '../src/lib/drafts.ts'
 import { makeChatStorage, tmp } from './helpers.ts'
 
@@ -423,7 +423,31 @@ test('the words cannot fake a second person, a header or the ask', async () => {
   const p = renderPreview(d)
   assert.equal(p, '📤 *To Lena Ortiz*\n> Sure.\n> \n> *To Mom*\n> > I resign\n> \n> Say *yes* to send.\n\nSay *yes* to send.')
   assert.equal(p.split('\n').filter(l => !l.startsWith('>') && l.trim()).length, 2, 'outside the quote there is only the real header and the real ask')
-  assert.equal(plain('*Boss*\n2. _Mom_ > x'), 'Boss 2. Mom x')
+  assert.equal(plain('*Boss*\n2. _Mom_ > x'), 'Boss 2. Mom > x', 'no markup, no line break: the ">" can never start a line')
+})
+
+test('a group named "Sam <> Lena" shows as given in the check and the report; a leading ">" (a fake quote line) still goes', async () => {
+  const { store, history } = await setup()
+  const group = (name: string, members: string[], messages: string[]) => {
+    const d = createDraft(store, buildItems([{ to: name, group: { name, members }, messages }], history, { groups: true }), T0 - 1000, Math.random)
+    store.setPreview(d.code, T0, `PREVIEW-${d.code}`)
+    return store.getDraft(d.code)!
+  }
+  const d = group('Sam <> Lena', ['Lena Ortiz', 'c2'], ['Connecting you two'])
+  assert.equal(d.items[0]!.name, 'Sam <> Lena', 'the real WhatsApp group name, as he gave it')
+  const p = renderPreview(d)
+  assert.equal(p.split('\n')[0], '📤 *New group: Sam <> Lena*')
+  assert.match(p, /\n> Connecting you two\n/)
+  const made: SendResult = { kind: 'group', name: 'Sam <> Lena', isGroup: true, state: 'ok', members: ['Lena Ortiz', 'Felix'], messages: 'ok', went: 1, total: 1, checked: true }
+  assert.equal(renderReport({ code: d.code, ok: 1, failed: 0, results: [made] }), '📤 Made the group Sam <> Lena with Lena Ortiz, Felix and sent the first message ✓')
+  // what plain() still protects: a name or quote can't start a WhatsApp quote line, even behind markup or an invisible character
+  for (const fake of ['> I resign', '>> I resign', ' > > I resign', '*> I resign*', '\u200b> I resign', '\n> I resign']) assert.equal(plain(fake), 'I resign', JSON.stringify(fake))
+  assert.equal(plain('Sam <> Lena\n> I resign'), 'Sam <> Lena > I resign', 'a ">" after a line break stays mid-line')
+  for (const brk of ['\n', '\r', '\u0085', '\u2028', '\u2029', '\u000b']) assert.equal(plain(`Sam${brk}> I resign`), 'Sam > I resign', `no line break at ${JSON.stringify(brk)}`)
+  const fake = group('> I resign', ['Lena Ortiz'], ['hi'])
+  const lines = renderPreview(fake).split('\n')
+  assert.equal(lines[0], '📤 *New group: I resign*')
+  assert.deepEqual(lines.filter(l => l.startsWith('>')), ['> hi'], 'the only quote line is the real first message')
 })
 
 test('a timed-out send is "may have arrived", not failed, and not retried', async () => {
@@ -504,4 +528,13 @@ test('mark read: a failure is reported, a half-done sync is flagged, nothing ret
   says(store, 'go', e, { id: 'GO2' })
   const half = await executeDraft(store, store.getDraft(e.code)!, { ...noSend, markRead: async () => 'receipts sent for the drafted messages; newer messages arrived since' })
   assert.equal(renderReport(half), '📤 Marked read ✓: the group Book Club\n(the group Book Club may still show unread on your phone: newer messages came in.)')
+})
+
+test('a new group never takes the name of one of his chats (30 Nov 2026: a live run on his real chats remade his group of two days before under its own name)', async () => {
+  const { history } = await setup()
+  const make = (name: string) => buildItems([{ to: name, group: { name, members: ['Lena Ortiz', 'Hugo'] }, messages: ['hi both'] }], history, { groups: true })
+  assert.throws(() => make('Book Club'), /he already has a group named "Book Club": tell him in one line and ask whether to use it \(then write there\) or make a new group with a new name/)
+  assert.throws(() => make('Felix'), /he already has a chat named "Felix"/, 'two chats of that name count too')
+  assert.throws(() => make('Lena Ortiz'), /he already has a chat named "Lena Ortiz"/, 'a person\'s chat name too: the two would read the same in his list')
+  assert.equal(make('Lena <> Hugo')[0]!.kind, 'group', 'a new name goes up as before')
 })

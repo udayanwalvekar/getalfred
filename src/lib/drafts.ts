@@ -60,7 +60,7 @@ export type DraftRequestItem = {
   /** forward this message (m-ref, from any chat) to `to` */
   forward?: string
   /** group intro: make a new group with these people (exact chat names or c-refs of one-to-one chats); `messages` (optional) go into it */
-  group?: { name: string; members: string[] }
+  group?: { name: string; members: string[]; /** he said a new group, though one with them exists */ new_anyway?: boolean }
 }
 
 /** What the bridge looked up before building (files and media are read off the main thread, with a deadline). */
@@ -72,12 +72,16 @@ export type Prepared = {
   tidy?: boolean
   /** new groups (the group intro switch) */
   groups?: boolean
+  /** chat ref -> that person's other WhatsApp ids (their private id, from the linked phone): how groups list them */
+  groupIds?: Map<string, string[]>
 }
 
 export type Resolver = {
   resolveChat(nameOrRef: string): ResolvedChat
   /** his own "Message yourself" chat (never a member of a group he makes: he is in it as its admin) */
   selfChat?(): ResolvedChat
+  /** the names of his small groups that already have every one of these people (chat refs) */
+  groupsWith?(chatRefs: string[], extraIds?: Map<string, string[]>): string[]
   messageKey(ref: string): { chat: ResolvedChat; key: { remoteJid: string; id: string; fromMe: boolean; participant?: string }; text: string; media?: string }
   unreadKeys(nameOrRef: string): { chat: ResolvedChat; unread: number; keys: { remoteJid: string; id: string; fromMe: boolean; participant?: string }[]; lastTs: number }
 }
@@ -133,7 +137,7 @@ export function buildItems(req: DraftRequestItem[], r: Resolver, pre: Prepared =
         if (it.react || it.read === true || it.file || it.forward || it.reply_to || it.caption != null) {
           throw new DraftError('a new group takes only messages (its first messages): no react, read, file, forward or reply_to')
         }
-        items.push(buildGroup(it, hasMsgs, r))
+        items.push(buildGroup(it, hasMsgs, r, pre.groupIds))
         return
       }
       if ([hasMsgs, !!it.react, it.read === true, !!it.file, !!it.forward].filter(Boolean).length !== 1) {
@@ -199,10 +203,21 @@ export function buildItems(req: DraftRequestItem[], r: Resolver, pre: Prepared =
  * Group intro (28 Nov 2026, the first user: "We should also call this feature something as group intro feature").
  * The name as WhatsApp allows it; the people as exact one-to-one chats, each once; never him (he is its admin).
  */
-function buildGroup(it: DraftRequestItem, hasMsgs: boolean, r: Resolver): GroupItem {
+/** A chat of his with exactly this name (one or several), or null. */
+function existingChat(r: Resolver, name: string): { isGroup: boolean } | null {
+  try { return { isGroup: r.resolveChat(name).isGroup } } catch (e) {
+    return /matches \d+ chats/.test((e as Error).message) ? { isGroup: false } : null
+  }
+}
+
+function buildGroup(it: DraftRequestItem, hasMsgs: boolean, r: Resolver, ids?: Map<string, string[]>): GroupItem {
   const name = String(it.group?.name ?? '').replace(/\s+/g, ' ').trim()
   if (!name) throw new DraftError('group.name is empty')
   if ([...name].length > MAX_GROUP_NAME) throw new DraftError(`group.name is over ${MAX_GROUP_NAME} characters (WhatsApp's limit)`)
+  // 30 Nov 2026, a live run on his real chats: "intro Sam to Lena" (names changed) became a NEW group under the very name of the
+  // one he had made with them two days before. A name his chat list already has is refused: ask him, or a new name.
+  const same = existingChat(r, name)
+  if (same) throw new DraftError(`he already has ${same.isGroup ? 'a group' : 'a chat'} named "${name}": tell him in one line and ask whether to use it (then write there) or make a new group with a new name`)
   const asked = Array.isArray(it.group?.members) ? it.group!.members.map(m => String(m).trim()).filter(Boolean) : []
   if (!asked.length) throw new DraftError('group.members is empty: give the exact chat names of the people to add')
   if (asked.length > MAX_GROUP_MEMBERS) throw new DraftError(`at most ${MAX_GROUP_MEMBERS} people in a new group from here`)
@@ -222,7 +237,13 @@ function buildGroup(it: DraftRequestItem, hasMsgs: boolean, r: Resolver): GroupI
     }
   }
   if (bad.length) throw new DraftError(`group.members: ${bad.join('; ')}`)
-  return { kind: 'group', to: name, chatRef: newGroupRef(name), jid: '', name, isGroup: true, members, messages: hasMsgs ? cleanMessages(it.messages) : [] }
+  // the same live run, again: with a new name it made a second group with the same two people. One that exists is his
+  // to choose: write there, or a new one anyway (his words).
+  let have: string[] = []
+  try { have = r.groupsWith?.(members.map(m => m.chatRef), ids) ?? [] } catch { /* the history can't say: carry on */ }
+  if (have.length && it.group?.new_anyway !== true) throw new DraftError(`he already has a group with ${members.map(m => m.name).join(' and ')}: ${have.slice(0, 3).map(n => `"${n}"`).join(', ')}. Tell him in one line and ask whether to write there or make a new group anyway; only on his "new group" put this up again with group.new_anyway: true`)
+  // a new one anyway: his check still says the other exists, so his yes knows it (the session alone can't skip that)
+  return { kind: 'group', to: name, chatRef: newGroupRef(name), jid: '', name, isGroup: true, members, messages: hasMsgs ? cleanMessages(it.messages) : [], ...(have.length ? { existing: have.slice(0, 3) } : {}) }
 }
 
 /**
@@ -244,9 +265,11 @@ export function buildOptions(items: DraftItem[], alternatives: unknown): DraftIt
   return options
 }
 
-/** Names and quotes come from other people: no markup, no line breaks. */
+/** Names and quotes come from other people: no markup, no line breaks (nor a control character a phone might break a
+ *  line at). A ">" is markup only where it starts a line (a WhatsApp quote), so only a leading one goes: "Sam <> Lena"
+ *  stays as it is, "> I resign" loses its ">". */
 export function plain(s: string, max = 80): string {
-  const t = s.replace(/[\r\n\t]+/g, ' ').replace(/[*_~`>]/g, '').replace(/\s+/g, ' ').trim()
+  const t = s.replace(/[\p{Cc}\u2028\u2029]+/gu, ' ').replace(/[*_~`]/g, '').replace(/\s+/g, ' ').trim().replace(/^[\s\p{Cf}>]+/u, '')
   return t.length > max ? t.slice(0, max - 1) + '…' : t
 }
 
@@ -311,6 +334,7 @@ export function renderPreview(d: Draft, now = Date.now(), alsoGoing: Draft[] = [
     const g = groups[0]!
     parts.push(`${SEND_MARK} *New group: ${plain(g.name, MAX_GROUP_NAME)}*`)
     parts.push(`With ${g.members.map(m => plain(m.name, 60)).join(', ')} (and you, as its admin)`)
+    if (g.existing?.length) parts.push(`You already have ${g.existing.map(n => plain(n, MAX_GROUP_NAME)).join(', ')} with them. This makes another one.`)
     if (d.note) parts.push(`_${plain(d.note, 240)}_`)
     if (g.messages.length) parts.push(`\n${g.messages.length > 1 ? `First ${g.messages.length} messages in it` : 'First message in it'}:\n${bubbles(g.messages)}`)
     ask = g.messages.length ? 'Say *yes* to make it and send.' : 'Say *yes* to make it.'

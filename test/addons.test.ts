@@ -359,3 +359,65 @@ test('"build me a feature that …" reaches the session with a note: always the 
     assert.match(row.payload.notes.join(' '), /addon-builder[\s\S]*Do NOT set it up yourself \(no remind/)
   } finally { await s.b.bridge.stop() }
 })
+
+// 30 Nov 2026: his page sells "build me a finance agent that …", "build me a personal assistant …", "build me a career
+// coach …"; the bridge's own check only caught "a feature / add-on / skill". Ordinary build requests stay ordinary work.
+// A wrong catch is the worse error (the note is an order), so the wider words get a softer note: ask when unsure.
+test('"build me a finance agent" counts as a build-your-own-feature ask (a softer note); "build me a website" does not', async () => {
+  const { featureAsk } = await import('../src/bridge.ts')
+  const firm = [
+    'build me a feature that remembers birthdays and helps me wish people',
+    'build me a feature that saves the links I send you and picks the three worth reading on Saturday',
+    'build me a birthday reminder feature', 'build me a reminder feature', 'I want a feature that tells me when Sam texts', 'give me a feature that saves my links',
+    'build me a feature: a finance agent that reads my bills', 'build me a feature to track my app usage', 'build me a feature to re-check my mail every hour',
+    'add a feature to yourself that reads my mail', 'add a feature to Alfred', 'add a feature to my morning brief',
+  ]
+  const maybe = [
+    // the page's own asks, word for word
+    'build me a finance agent. Every Sunday tell me what I spent, and remind me before bills are due',
+    'build me a personal assistant that plans my tomorrow every evening',
+    'build me a career coach. Every Friday ask what I got done, and once a month tell me one thing to work on',
+    // a helper by what it does
+    'Build me a birthday keeper', 'build me a habit tracker', 'make yourself a finance Jarvis', 'I want a finance Jarvis', 'Build me an AI career coach',
+    'build a finance agent for me', 'build me an agent that reads my Gmail every morning', 'make me my own career coach', 'build me a finance agent based on my Gmail',
+    'build me a tracker for my projects', 'build me a finance-agent', 'build me a to-do tracker', 'build me a very simple personal finance agent', 'build me a finance agent in my WhatsApp',
+    // however it starts (voice notes)
+    'Alfred, can you build me a finance agent?', 'Hey Alfred, so can you build me a finance agent', 'Hi Alfred. So I want you to build me a career coach',
+    'Um, ok so basically build me a habit tracker', 'Alfred - build me a finance agent', 'can you please please build me a finance agent', '🙏 build me a finance agent', '"build me a finance agent"',
+    // a summary that comes round again
+    'build me a weekly summary of my emails', 'make me a summary of what I asked you every Friday', 'create a Sunday recap of my week', 'add a weekly summary of my spends',
+    'I want a weekly summary of my spends every Sunday', 'build me a summary of my spends, daily',
+  ]
+  const ordinary = [
+    // normal Claude Code work
+    'build me a website', 'build the project', 'build a deck', 'build the app', 'build the deck for monday', 'make the agent faster', 'build me a dashboard that tracks my spends',
+    'build me a habit tracker app', 'build me a habit tracker web app', 'build me a habit tracker iOS app', 'build me a habit tracker for iOS', 'build me a habit tracker chrome extension',
+    'build me an expense tracker website', 'build an agent in Python', 'build me an agent in Go', 'build me an agent with the OpenAI Agents SDK', 'build me an agent with LangGraph',
+    'build me an agent with the Anthropic API', 'build me a coding agent', 'build me a support agent for Northwind', 'build me an agent-based model',
+    'build me a Claude Code skill', 'create a new Claude skill for writing articles', 'build a skill for Claude Code', 'build a react feature', 'build me a login feature',
+    'build me a slide deck for the finance agent pitch', 'create a landing page for my career coach business', 'create a weekly summary deck',
+    // a feature for another product
+    'add a feature to the website', 'add a feature in the app that exports csv', 'build a feature for the website', 'add a feature flag for dark mode', 'add a feature to the event page',
+    'add a feature to the admin panel', 'add a feature to our product', 'add a feature to Video Code', 'add a feature to northwind.example', 'add a feature to gx-admin-client', 'build a feature for the admin',
+    // a one-off summary, a person, a plain reminder
+    'make me a summary of this doc', 'make a summary of the call', 'I need a summary of this', "make a summary of Zomato's quarterly results", 'make me a summary of the weekly sync',
+    'make me a recap of the daily standup', 'send me a weekly summary', 'I need a career coach', 'add an assistant to the group', 'add a finance agent', 'make a note for coach Sam',
+    "make me a coach's guide", 'make me a list of agents', 'remind me to call my coach', 'remind me every Friday to send the summary', 'what features do I have',
+  ]
+  for (const t of firm) assert.equal(featureAsk(t), 'firm', t)
+  for (const t of maybe) assert.equal(featureAsk(t), 'maybe', t)
+  for (const t of ordinary) assert.equal(featureAsk(t), null, t)
+  const long = 'build me a finance agent ' + 'every every-every '.repeat(20000)
+  const t0 = performance.now()
+  assert.equal(featureAsk(long), 'maybe')
+  assert.equal(featureAsk('build me a ' + 'finance '.repeat(50000) + 'agent in'), null)
+  assert.ok(performance.now() - t0 < 500, 'a long voice transcript is read at once')
+  const s = await stage()
+  try {
+    const noteOf = async (words: string) => { await s.says(words); return (s.rows('message').at(-1)!.payload.notes ?? []).join(' ') }
+    assert.match(await noteOf('build me a finance agent. Every Sunday tell me what I spent, and remind me before bills are due'),
+      /may be a "build your own feature" ask[\s\S]*never something you set up yourself \(no remind[\s\S]*should this be its own feature\?/)
+    assert.doesNotMatch(await noteOf('build me a website for my bakery'), /build your own feature/, 'ordinary work gets no add-on note')
+    assert.match(await noteOf('build me a feature that saves the links I send you'), /this is a "build your own feature" ask[\s\S]*Do NOT set it up yourself/)
+  } finally { await s.b.bridge.stop() }
+})

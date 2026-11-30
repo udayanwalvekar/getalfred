@@ -226,6 +226,13 @@ test('group intro in the skill: how to put a new group up from a Claude chat whi
   assert.match(on, /~\/\.alfred\/current\/bin\/cli message '\{"items":\[\{"to":"Group name","group":\{"name":"Group name","members":\["Exact Name","Exact Name"\]\},"messages":\["first message in it"\]\}\]\}'/)
   assert.match(on, /- \*\*Group intro\*\*: "make a group with Sam and Lena"/, 'and in the list of what is on')
   assert.match(on, /make a WhatsApp group to introduce people/, 'the description brings the skill in for it')
+  // 30 Nov 2026: work out who they are, ask "Work or personal?", write in that register (no more "bare")
+  assert.match(on, /Ask them only what that does not tell you, in one short question: "What's the context\?" if you found nothing, "Work or personal\?" only if it is still open/)
+  assert.match(on, /"Sam, please meet Lena\." with who Lena is, "Lena, please meet Sam\." with who Sam is, why they should talk, and "Letting you folks take this ahead\."/)
+  assert.match(on, /work = role, company and why; personal = warm and casual\. Only what each person would be happy for the others to know: no money \(a funding round, a salary\) unless they say so\./)
+  assert.doesNotMatch(on, /ask them for one of their past intros/, 'a Claude chat can never read WhatsApp: no second question every time')
+  assert.match(on, /WhatsApp chats can't be read from this chat/)
+  assert.doesNotMatch(on, /Keep the first message bare/)
   const offS = { ...DEFAULTS, features: { ...DEFAULTS.features, groupIntro: false } }
   const off = renderSkill(tpl, offS, o)
   assert.doesNotMatch(off, /"group":/)

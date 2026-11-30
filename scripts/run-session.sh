@@ -68,5 +68,7 @@ elif [[ -n $TOKEN_KEYCHAIN ]]; then
 fi
 # the assistant's own session: `<name> message` (for his other Claude Code chats) refuses to run here
 export CLAUDE_WA_ASSISTANT=1
+# group intro: his own recent intros next to the rules (CLAUDE.md pulls in intros.md); never holds up the start
+${NODE_BIN:-node} $ROOT/scripts/intros.ts $HOMEDIR/intros.md >/dev/null 2>&1
 cd $HOMEDIR || exit 1
 exec $CLAUDE $args

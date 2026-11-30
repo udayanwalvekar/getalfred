@@ -13,6 +13,8 @@ home/.claude/*
 home/topics/*
 !home/topics/INDEX.md
 home/CLAUDE.md
+# his own intros, written at each session start (group intro): his words, never shipped
+home/intros.md*
 home/session.conf
 dist/
 *.tar.gz

@@ -10,9 +10,9 @@ import { chmodSync, cpSync, mkdirSync, readFileSync, readdirSync, realpathSync, 
 import { join, relative } from 'node:path'
 import { homedir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
-import { detect, stableNode, labels, mcpConfig, parseConfig, plist, renderConfig, sessionConf, sessionSettings } from '../scripts/kit-config.ts'
+import { detect, stableNode, labels, mcpConfig, parseConfig, plist, renderConfig, sessionConf, sessionSettings, writeFiles } from '../scripts/kit-config.ts'
 import { HEADS_UP_LABEL, nextAt, seed } from '../scripts/heads-up.ts'
-import { DEFAULTS } from '../src/lib/features.ts'
+import { DEFAULTS, parseSwitch, renderRules } from '../src/lib/features.ts'
 import { History } from '../src/lib/history.ts'
 import { PRODUCT } from '../src/lib/product.ts'
 import { APPLE, ME_LID, SELF_JID, makeChatStorage, selfMsg, startBridge, tick, tmp, until } from './helpers.ts'
@@ -244,6 +244,101 @@ test('he says "stop the morning brief": the assistant can find it by its label a
     await until(() => false, 200)
     assert.equal((await b.http('GET', '/events?after=0&wait=0')).body.events.filter((e: any) => e.kind === 'scheduled').length, 0)
   } finally { await b.bridge.stop() }
+})
+
+// ---------------------------------------------------------------------------------------------
+// The brief by the areas of his life (30 Nov 2026, his words: "you can tell what is important to you across all
+// your WhatsApp conversations, like which are your family groups ... your partner ... your children, your work ...
+// It should scroll and show multiple messages for family ... For work"). The session writes the areas into
+// "Groups that matter to me" in roundup-prompt.md and reads them back from there; no code parses them.
+
+const PROMPT = readFileSync(join(KIT, 'home', 'roundup-prompt.md'), 'utf8')
+const TEMPLATE = readFileSync(join(KIT, 'home', 'CLAUDE.template.md'), 'utf8')
+const section = (text: string, title: string) => text.split(/^## /m).find(s => s.startsWith(title)) ?? ''
+/** An area line as the session writes it: the area, its chats, then his words with the date. */
+const AREA_LINE = /^- ([A-Z][\w&' -]*): (.+) \(his words, (\d{4}-\d{2}-\d{2}): "(.+)"\)\.?$/
+const HIS_AREAS = '- Family: "Family" group, Priya, "Oakridge parents" group (his words, 2026-11-30: "my family group, Priya and the kids\' school group are Family")\n'
+  + '- Work: "Northwind" group (his words, 2026-11-30: "Northwind is Work")\n'
+
+test('the brief with no areas named is the brief of before: one bold line, Do today / Next / Waiting on others / Decide, the checked line last', () => {
+  const bullets = section(PROMPT, 'Shape').split('\n').filter(l => l.startsWith('- '))
+  assert.deepEqual(bullets.filter(l => !l.startsWith('- **Areas.**')), [
+    '- If nothing needs him today, say exactly that in one line and stop. A heads-up with nothing in it is worse than a short one.',
+    '- One bold line on what matters most today.',
+    '- *Do today*, *Next*, *Waiting on others*, *Decide*: max 12 items total, fewer is better. Each item: the exact next action, who, when (if known), and how old the evidence is.',
+    '- Rank by consequence and time, not by recency or message volume.',
+    '- Last line: what you checked and what you couldn\'t.',
+  ], 'every rule of before, word for word and in order; the only new one is about areas')
+  assert.match(section(PROMPT, 'Groups that matter to me'), /^\(Empty until/m, 'a new install starts with no areas')
+  assert.match(PROMPT, /every chat he named under "Groups that matter to me" \(his lines there, not the examples in brackets\)/, 'the examples are never read as his chats')
+  assert.ok(!section(PROMPT, 'Groups that matter to me').split('\n').some(l => AREA_LINE.test(l)), 'the example is in brackets, not an area line of its own')
+})
+
+test('once he has named areas, the brief is grouped under them: in his order, urgency inside each, the rest under Everything else; still one message, one bold line on top, the checked line last', () => {
+  const shape = section(PROMPT, 'Shape')
+  const areas = shape.slice(shape.indexOf('- **Areas.**'), shape.indexOf('- Rank by'))
+  assert.match(areas, /not the example in brackets/, 'the example alone never groups the brief')
+  assert.match(areas, /instead of those four headings/)
+  assert.match(areas, /one bold heading per area \(\*\*Family\*\*, \*\*Work\*\*\), in the order the lines are written there/)
+  assert.match(areas, /inside an area, the same urgency order \(do today, then next, waiting on others, decide\), each item starting with that one word \(Today, Next, Waiting, Decide; FYI for news with nothing to do\)/)
+  assert.match(areas, /from one of that area's chats, or is plainly about the same part of his life[^\n]*the rest go last, under \*\*Everything else\*\*/)
+  assert.match(areas, /an area where nothing clears the bar gets no heading: say it was quiet in the last line/)
+  assert.match(areas, /still one message, the one bold line on top, and the last line below; max 12 items in all: pick the 12 that matter most first, then group them/)
+  // the format the session writes, as the prompt shows it
+  const groups = section(PROMPT, 'Groups that matter to me')
+  const example = groups.match(/^- An area: [^`]*`([^`]+)`/m)?.[1] ?? ''
+  const m = example.match(AREA_LINE)
+  assert.ok(m, `the example fits the area format: ${example}`)
+  assert.equal(m[1], 'Family')
+  assert.deepEqual(m[2]!.split(', '), ['"Family" group', 'Priya', '"Oakridge parents" group'])
+  assert.match(groups, /one line per area, in the order he gave them/)
+  assert.match(groups, /A chat he named here \(not the examples in brackets\) is read every time, even on a quiet day/)
+  assert.match(section(PROMPT, 'Sources'), /Also `read_chat` every chat he named under "Groups that matter to me" \(his lines there, not the examples in brackets\), even when `waiting_on_me` doesn't list it/)
+})
+
+test('he says "my family group, Priya and the kids\' school group are Family; Northwind is Work": it reaches the assistant as he typed it, and its rules say to find each chat and write one line per area, in the prompt\'s own format', async () => {
+  const said = 'my family group, Priya and the kids\' school group are Family; Northwind is Work'
+  assert.equal(parseSwitch(said), null, 'not a switch word')
+  const now = new Date(2026, 10, 30, 10, 0).getTime()
+  const b = await startBridge({ now: () => now, deps: { timings: FAST, turnRunning: async () => false, interrupt: async () => true, hardStop: async () => true, talk: async () => null } })
+  try {
+    b.sock.emit('messages.upsert', { type: 'notify', messages: [selfMsg('A1', said, { ts: Math.floor(now / 1000) + 1 })] })
+    const got = async () => (await b.http('GET', '/events?after=0&wait=0')).body.events.filter((e: any) => e.kind === 'message')
+    for (let i = 0; i < 40 && !(await got()).length; i++) await tick(25)
+    assert.deepEqual((await got()).map((e: any) => e.payload.text), [said])
+    assert.equal(b.sock.toSelf().filter(s => s.content.text).length, 0, 'the bridge answers nothing of its own: the assistant does')
+  } finally { await b.bridge.stop() }
+  const rules = renderRules(TEMPLATE, DEFAULTS)
+  const bullet = rules.split('\n').find(l => l.startsWith('- **Areas of his life.**')) ?? ''
+  assert.match(bullet, /find each chat with `list_chats` first/)
+  assert.match(bullet, /if two chats could fit, ask him which, once/)
+  assert.match(bullet, /Edit `roundup-prompt\.md`: one line per area in that same section, the area first, in the order he gave/)
+  assert.match(rules, /\*\*Not a memory: his brief's own file\.\*\*[^\n]*go into the section "Groups that matter to me" of `roundup-prompt\.md`[^\n]*never into your memory directory instead/,
+    'the dry run of 30 Nov: told only "write it into roundup-prompt.md", the session saved the areas to Claude Code\'s own memory files')
+  const written = bullet.match(/`(- [^`]+)`/)?.[1] ?? ''
+  assert.equal(written, section(PROMPT, 'Groups that matter to me').match(/^- An area: [^`]*`([^`]+)`/m)?.[1], 'the same line in both files')
+  assert.match(written, AREA_LINE)
+  assert.match(bullet, /Tell him in one line what you wrote/)
+  assert.match(bullet, /read those chats every time and are grouped under those areas in that order, urgency order inside each, anything else last under \*\*Everything else\*\*; still one message, one bold line on top, the line about what was checked last/)
+  assert.match(bullet, /if that file has no rule about areas yet, this one is it and wins over its four headings/, 'an install whose prompt was put there before areas existed still groups the brief')
+  const briefOff = { ...DEFAULTS, features: { ...DEFAULTS.features, headsUp: false } }
+  assert.doesNotMatch(renderRules(TEMPLATE, briefOff), /Areas of his life|Everything else/, 'morning brief off: not a word about it')
+})
+
+test('his areas survive an update: setup puts the prompt in his folder once, and a later run leaves the lines the assistant wrote there as they are', () => {
+  const sb = realpathSync(tmp())
+  const app = join(sb, `.${PRODUCT.name}`)
+  const c = detect({ kit: KIT, appDir: app, state: join(app, 'state'), home: sb, whichFn: n => `/opt/homebrew/bin/${n}` })
+  writeFiles(c)
+  const p = join(app, 'home', 'roundup-prompt.md')
+  assert.equal(readFileSync(p, 'utf8'), PROMPT, 'a new install: the prompt with the area rule, no areas yet')
+  const his = PROMPT.replace('A chat he named here', `${HIS_AREAS}\nA chat he named here`)
+  assert.notEqual(his, PROMPT)
+  writeFileSync(p, his)
+  writeFiles(c)
+  assert.equal(readFileSync(p, 'utf8'), his, 'byte for byte')
+  const lines = section(his, 'Groups that matter to me').split('\n').filter(l => AREA_LINE.test(l))
+  assert.deepEqual(lines.map(l => l.match(AREA_LINE)![1]), ['Family', 'Work'], 'his areas, in his order')
 })
 
 // ---------------------------------------------------------------------------------------------

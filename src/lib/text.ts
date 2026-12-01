@@ -9,7 +9,9 @@ export type Extracted = {
   mediaType?: MediaType
   mime?: string
   fileName?: string
-  quoted?: { id?: string; text: string }
+  /** what he replied to. mediaType and message only for a quoted photo, voice note etc. (message = its proto, which
+   * carries the file's download keys: a quoted voice note can be fetched and transcribed from it) */
+  quoted?: { id?: string; text: string; mediaType?: MediaType; message?: any }
   forwarded: boolean
   /** reactions, deletes, edits, key-distribution etc: not something to answer */
   nonContent: boolean
@@ -85,7 +87,7 @@ export function extract(message: any): Extracted {
     if (ctx.quotedMessage) {
       const q = extract(ctx.quotedMessage)
       const qt = q.body || (q.mediaType ? `[${q.mediaType}]` : '')
-      out.quoted = { id: ctx.stanzaId ?? undefined, text: qt }
+      out.quoted = { id: ctx.stanzaId ?? undefined, text: qt, ...(q.mediaType ? { mediaType: q.mediaType, message: ctx.quotedMessage } : {}) }
     }
   }
   return out

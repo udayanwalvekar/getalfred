@@ -7,7 +7,7 @@ export type Piece = {
   id: string
   ts: number
   text: string
-  quoted?: { id?: string; text: string }
+  quoted?: { id?: string; text: string; mediaType?: string; voice?: boolean }
   imagePath?: string
   attachmentPath?: string
   mediaType?: string
@@ -19,7 +19,7 @@ export type Merged = {
   lastId: string
   ts: number
   text: string
-  quoted?: { id?: string; text: string }
+  quoted?: { id?: string; text: string; mediaType?: string; voice?: boolean }
   imagePaths: string[]
   attachmentPaths: string[]
 }
@@ -89,6 +89,8 @@ export function merge(ps: Piece[]): Merged {
 export function renderForClaude(m: Merged, quoteLimit = 500): string {
   let t = m.text
   if (m.quoted?.text) {
+    // a quoted voice note carries its whole transcript: he quoted it so it would be heard
+    if (m.quoted.voice) quoteLimit = Math.max(quoteLimit, 6000)
     const q = m.quoted.text.length > quoteLimit ? m.quoted.text.slice(0, quoteLimit) + '…' : m.quoted.text
     t = `[Replying to: "${q}"]\n\n${t}`
   }

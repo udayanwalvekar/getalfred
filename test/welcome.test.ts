@@ -50,7 +50,10 @@ function welcome(cols: number, rows: number, extra: NodeJS.ProcessEnv = {}, cli 
       if (error) reject(error); else resolve(lines)
     }
     const timer = setTimeout(() => finish(new Error(`no welcome, or Esc did not leave it, in 20 s:\n${out}`)), 20_000)
-    p.stdout!.on('data', d => {
+    // decoded as one stream: a block character split across two chunks must not become two broken halves (it did,
+    // as "\ufffd\ufffd", on the 0.4.5 release run and on a loaded Mac)
+    p.stdout!.setEncoding('utf8')
+    p.stdout!.on('data', (d: string) => {
       out += d
       if (!sent && /Esc to leave/.test(out)) { sent = true; setTimeout(() => writeFileSync(keys, '\x1b'), 150) }
     })

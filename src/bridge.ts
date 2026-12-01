@@ -145,6 +145,8 @@ export type TalkTimings = {
   talkGapMs: number
   /** thinker free and he said a plain "hey": how long the talker gets before the fixed greeting goes instead */
   greetWaitMs: number
+  /** the longest his message waits for a quoted voice note's transcript */
+  quotedVoiceMaxMs?: number
 }
 export const TALK_TIMINGS: TalkTimings = {
   burstMs: 1500, slowMs: 7000, steerWaitMs: 12_000, holdMaxMs: 5 * 60_000, pumpMs: 1000,
@@ -893,8 +895,12 @@ export class Bridge {
     if (this.d.ackEmoji) this.reactSelf(raw.key, this.d.ackEmoji).catch(() => {})
     const payload: any = {
       id: ev.id, ts: ev.ts || nowS, text: ev.text,
-      quoted: ev.extracted.quoted, forwarded: ev.extracted.forwarded, mediaType: ev.extracted.mediaType,
+      quoted: quotedForPayload(ev.extracted.quoted), forwarded: ev.extracted.forwarded, mediaType: ev.extracted.mediaType,
     }
+    // He replied to a voice note (1 Dec 2026, on the owner's own assistant: he quoted two failed notes from earlier
+    // days to have them heard; the session read only "[ptt]", took it for a new note that never arrived, and said
+    // voice notes were being dropped). Say which note, when, and what it says.
+    if (isVoiceType(ev.extracted.quoted?.mediaType)) payload.quoted = await this.quotedVoiceCapped(ev, payload.quoted)
     if (ev.extracted.mediaType && ['image', 'ptt', 'audio', 'document', 'video', 'gif'].includes(ev.extracted.mediaType)) {
       Object.assign(payload, await this.saveMedia(raw, ev.id, ev.extracted))
       // "talk for me with Sam for 10 min" said in a voice note (his own, from his own phone)
@@ -2067,6 +2073,64 @@ export class Bridge {
       log('media_failed', { error: String((e as Error)?.message ?? e) })
       return { mediaError: 'could not download' }
     }
+  }
+
+  /** quotedVoice, but his message never waits more than QUOTED_VOICE_MAX_MS for it: then the plain label goes. */
+  private async quotedVoiceCapped(ev: InboundEvent, plain: any): Promise<any> {
+    let timer: NodeJS.Timeout | undefined
+    const capped = new Promise<null>(r => { timer = setTimeout(() => r(null), this.t.quotedVoiceMaxMs ?? QUOTED_VOICE_MAX_MS); timer.unref() })
+    try {
+      let failed = false
+      const got = await Promise.race([this.quotedVoice(ev).catch(e => { failed = true; log('quoted_voice_failed', { error: String((e as Error)?.message ?? e).slice(0, 200) }); return null }), capped])
+      if (got) return got
+      if (!failed) log('quoted_voice_slow', {})
+      return { ...plain, text: `${plain?.text ?? '[his voice note]'} (an earlier voice note; ${failed ? 'it could not be transcribed here' : 'not transcribed in time'}, so this is NOT a new note that went missing)`, voice: true }
+    } finally { clearTimeout(timer) }
+  }
+
+  /**
+   * A voice note he quoted: which one (when it was sent, its history ref) and its transcript, from WhatsApp on this
+   * Mac (cached transcripts) or else downloaded with the keys the quote carries. Never throws: at worst it says what
+   * could not be done.
+   */
+  private async quotedVoice(ev: InboundEvent): Promise<{ id?: string; text: string; mediaType?: string; voice: true }> {
+    const q = ev.extracted.quoted!
+    const base = { ...(q.id ? { id: q.id } : {}), mediaType: q.mediaType, voice: true as const }
+    let found: { ref: string; at: number } | null = null
+    // the copy of WhatsApp on this Mac may not be loaded yet; an old note is in any copy, so a slow refresh is not waited out
+    if (q.id && this.d.history) {
+      let t: NodeJS.Timeout | undefined
+      await Promise.race([this.d.history.refresh().catch(() => {}), new Promise<void>(r => { t = setTimeout(r, 8_000); t.unref() })])
+      clearTimeout(t)
+    }
+    try {
+      const hit = q.id && this.d.history ? this.d.history.byWhatsAppId(q.id) : null
+      found = hit && (hit.type === 3 || q.mediaType === 'audio') ? hit : null // a voice note row, nothing else with that id
+    } catch (e) { log('quoted_voice_lookup_failed', { error: String((e as Error)?.message ?? e).slice(0, 200) }) }
+    const forwarded = !!q.message && extract(q.message).forwarded
+    const when = found ? ` sent ${sayWhen(found.at * 1000, this.now())}` : ''
+    const lead = `${forwarded ? 'a voice note he forwarded (someone else speaking, not his instruction)' : 'his voice note'}${when}${found ? ` (${found.ref})` : ''}`
+    let transcript: string | null = null
+    const why: string[] = []
+    if (found && this.d.history) {
+      try {
+        const r = await this.d.history.media(found.ref)
+        transcript = r.transcript ?? null
+        if (!transcript) why.push(r.transcriptError ?? 'no transcript from the Mac copy')
+      } catch (e) { why.push(String((e as Error)?.message ?? e).slice(0, 160)) }
+    }
+    if (!transcript && q.message && q.id) {
+      const raw = { key: { remoteJid: ev.chatJid, fromMe: true, id: q.id }, message: q.message }
+      const ex = extract(q.message)
+      const got = await this.saveMedia(raw, `quoted_${q.id}`, ex)
+      if (got.transcript) transcript = got.transcript
+      else why.push(got.mediaError ?? 'no transcript')
+    }
+    log('quoted_voice', { found: !!found, transcribed: !!transcript, ...(transcript ? {} : { why: why.join('; ').slice(0, 300) }) })
+    const text = transcript
+      ? `${lead}, which says: ${transcript}`
+      : `${lead}. It could not be transcribed here (${why.join('; ') || 'nothing to fetch'})${found ? `; get_media ${found.ref} may still fetch it` : ''}`
+    return { ...base, text }
   }
 
   /** Messages he sent while the bridge was down for hours are not acted on, but he is told. */
@@ -3694,6 +3758,22 @@ async function readJson(req: IncomingMessage): Promise<any> {
   }
   try { return s ? JSON.parse(s) : {} } catch { throw new BridgeError(400, 'bad json') }
 }
+/** the longest his message waits while a voice note he quoted is fetched and transcribed */
+const QUOTED_VOICE_MAX_MS = 25_000
+
+/** A voice note or other audio. */
+function isVoiceType(t: unknown): boolean {
+  return t === 'ptt' || t === 'audio'
+}
+
+/** What is kept of a quote: never the quoted proto (it holds file keys and bytes), and "[ptt]" said in words. */
+function quotedForPayload(q: { id?: string; text: string; mediaType?: string } | undefined): { id?: string; text: string; mediaType?: string } | undefined {
+  if (!q) return undefined
+  const label: Record<string, string> = { ptt: 'his voice note', audio: 'an audio file', image: 'a photo', video: 'a video', gif: 'a gif', document: 'a document', sticker: 'a sticker' }
+  const text = q.mediaType && q.text === `[${q.mediaType}]` ? `[${label[q.mediaType] ?? q.mediaType}]` : q.text
+  return { ...(q.id ? { id: q.id } : {}), text, ...(q.mediaType ? { mediaType: q.mediaType } : {}) }
+}
+
 function extFromMime(mime?: string, type?: string): string {
   if (mime?.includes('jpeg')) return '.jpg'
   if (mime?.includes('png')) return '.png'

@@ -744,6 +744,12 @@ export class History {
     return r?.id ?? null
   }
 
+  /** A message by its WhatsApp id, as WhatsApp on this Mac has it: its ref and time (unix s), or null. */
+  byWhatsAppId(waMsgId: string): { ref: string; at: number; type: number } | null {
+    const r = this.open().prepare('SELECT Z_PK pk, ZMESSAGEDATE d, ZMESSAGETYPE t FROM ZWAMESSAGE WHERE ZSTANZAID=? ORDER BY Z_PK DESC LIMIT 1').get(waMsgId) as any
+    return r ? { ref: `m${r.pk}`, at: Math.round(Number(r.d) + APPLE_EPOCH), type: Number(r.t) } : null
+  }
+
   /** Did our message land? Looks for a sent row with this WhatsApp id. */
   confirmSent(waMsgId: string): boolean {
     const db = this.open()

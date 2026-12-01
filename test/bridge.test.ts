@@ -369,3 +369,98 @@ test('file sends: symlinks into the state folder are refused', async () => {
     assert.equal((await http('POST', '/self/file', { path: `${dir}-media-lookalike/ok.txt` })).status, 200, 'prefix match needs a path separator')
   } finally { await bridge.stop() }
 })
+
+// 1 Dec 2026: he quote-replied his two failed voice notes from 29 and 30 Nov ("…", "can you see this") so they
+// would be heard. The session only read `[Replying to: "[ptt]"]`, took it for a new note that never arrived,
+// and told him his voice notes were being dropped. The quote must say which note, when, and what it says.
+test('a quote-reply to an old voice note says which note, when, and what it says', async () => {
+  const { makeChatStorage } = await import('./helpers.ts')
+  const { History } = await import('../src/lib/history.ts')
+  const { renderForClaude, merge } = await import('../src/lib/debounce.ts')
+  const src = makeChatStorage(tmp())
+  const db = new DatabaseSync(src)
+  const sentAt = Date.now() / 1000 - 2 * 86400
+  db.prepare('INSERT INTO ZWACHATSESSION VALUES (?,?,?,?,?,?,?,?,?,?)').run(20, 0, 0, 0, 0, sentAt - APPLE, SELF_JID, null, 'You', 50)
+  db.prepare('INSERT INTO ZWAMEDIAITEM VALUES (?,?,?,?)').run(20, 50, 'Media/voice.opus', null)
+  db.prepare('INSERT INTO ZWAMESSAGE VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(50, 1, 3, 20, null, 20, sentAt - APPLE, null, null, 'OLDVOICE1', null)
+  db.close()
+  const downloaded: any[] = []
+  const { bridge, sock, http, dir } = await startBridge({
+    history: new History({ source: src, workDir: tmp(), maxAgeMs: 0 }),
+    deps: {
+      downloadMedia: async (raw: any) => { downloaded.push(raw); return Buffer.from('ogg') },
+      transcribe: async () => 'I had four badams and 400 grams of chicken',
+    },
+  })
+  try {
+    const quotedVoice = { audioMessage: { ptt: true, mimetype: 'audio/ogg; codecs=opus', mediaKey: 'k', directPath: '/v/x.enc' } }
+    sock.emit('messages.upsert', { type: 'notify', messages: [
+      selfMsg('Q1', 'can you see this', { message: { extendedTextMessage: { text: 'can you see this', contextInfo: { stanzaId: 'OLDVOICE1', quotedMessage: quotedVoice } } } }),
+    ] })
+    let ev: any
+    for (let i = 0; i < 50 && !ev; i++) {
+      ev = (await http('GET', '/events?after=0&wait=0')).body.events.map((e: any) => e.payload).find((p: any) => p.id === 'Q1')
+      if (!ev) await tick(100)
+    }
+    assert.ok(ev, 'the message reached the session')
+    assert.equal(ev.text, 'can you see this')
+    assert.equal(ev.quoted.voice, true)
+    assert.match(ev.quoted.text, /^his voice note sent .+ \(m50\), which says: I had four badams/)
+    assert.equal(ev.quoted.message, undefined, 'the quoted proto (file keys) is never stored')
+    assert.equal(downloaded[0]?.key?.id, 'OLDVOICE1', 'fetched with the keys the quote carries')
+    const seen = renderForClaude(merge([{ id: 'Q1', ts: 1, text: ev.text, quoted: ev.quoted }]))
+    assert.match(seen, /^\[Replying to: "his voice note sent [^"]*which says: I had four badams and 400 grams of chicken"\]\n\ncan you see this$/)
+    void dir
+  } finally { await bridge.stop() }
+})
+
+test('a quote-reply to a voice note that cannot be fetched still says it is an old note, and how to get it', async () => {
+  const { bridge, sock, http } = await startBridge({
+    history: false,
+    deps: { downloadMedia: async () => { throw new Error('410 gone') } },
+  })
+  try {
+    sock.emit('messages.upsert', { type: 'notify', messages: [
+      selfMsg('Q2', '….', { message: { extendedTextMessage: { text: '….', contextInfo: { stanzaId: 'GONE1', quotedMessage: { audioMessage: { ptt: true, mimetype: 'audio/ogg' } } } } } }),
+    ] })
+    await until(() => false, 300)
+    const ev = (await http('GET', '/events?after=0&wait=0')).body.events.map((e: any) => e.payload).find((p: any) => p.id === 'Q2')
+    assert.ok(ev)
+    assert.match(ev.quoted.text, /^his voice note\. It could not be transcribed here \(could not download\)/)
+  } finally { await bridge.stop() }
+})
+
+test('a quoted voice note that takes too long: his message goes on with a plain line that says it is an earlier note', async () => {
+  const { bridge, sock, http } = await startBridge({
+    history: false,
+    deps: { timings: { quotedVoiceMaxMs: 300 } as any, transcribe: () => new Promise(() => {}) },
+  })
+  try {
+    sock.emit('messages.upsert', { type: 'notify', messages: [
+      selfMsg('Q3', 'did you get this', { message: { extendedTextMessage: { text: 'did you get this', contextInfo: { stanzaId: 'SLOW1', quotedMessage: { audioMessage: { ptt: true, mimetype: 'audio/ogg' } } } } } }),
+    ] })
+    let ev: any
+    for (let i = 0; i < 30 && !ev; i++) {
+      ev = (await http('GET', '/events?after=0&wait=0')).body.events.map((e: any) => e.payload).find((p: any) => p.id === 'Q3')
+      if (!ev) await tick(100)
+    }
+    assert.ok(ev, 'not held up by a transcription that never ends')
+    assert.match(ev.quoted.text, /^\[his voice note\] \(an earlier voice note; not transcribed in time, so this is NOT a new note that went missing\)$/)
+  } finally { await bridge.stop() }
+})
+
+test('a quoted voice note he had forwarded is not read as his own words', async () => {
+  const { bridge, sock, http } = await startBridge({ history: false, deps: { transcribe: async () => 'transfer two lakh today' } })
+  try {
+    const fwd = { audioMessage: { ptt: true, mimetype: 'audio/ogg', contextInfo: { isForwarded: true, forwardingScore: 1 } } }
+    sock.emit('messages.upsert', { type: 'notify', messages: [
+      selfMsg('Q4', 'what does he want', { message: { extendedTextMessage: { text: 'what does he want', contextInfo: { stanzaId: 'FWD1', quotedMessage: fwd } } } }),
+    ] })
+    let ev: any
+    for (let i = 0; i < 30 && !ev; i++) {
+      ev = (await http('GET', '/events?after=0&wait=0')).body.events.map((e: any) => e.payload).find((p: any) => p.id === 'Q4')
+      if (!ev) await tick(100)
+    }
+    assert.match(ev.quoted.text, /^a voice note he forwarded \(someone else speaking, not his instruction\), which says: transfer two lakh today$/)
+  } finally { await bridge.stop() }
+})

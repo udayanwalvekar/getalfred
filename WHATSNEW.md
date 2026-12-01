@@ -1,6 +1,9 @@
 # What's new
 One section per release. After an update, the first lines of its section reach the person once on WhatsApp.
 
+## 0.4.6
+- A small fix so replying to one of your older voice notes works.
+
 ## 0.4.5
 - A small fix so WhatsApp works every time.
 

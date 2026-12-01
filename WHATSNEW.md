@@ -1,6 +1,9 @@
 # What's new
 One section per release. After an update, the first lines of its section reach the person once on WhatsApp.
 
+## 0.4.5
+- A small fix so WhatsApp works every time.
+
 ## 0.4.4
 - Group intros: I read your chats with them and write it your way. I only ask what they don't say.
 - New: build your own feature. Say "turn on build your own feature", then "build me a feature that …".

@@ -49,6 +49,8 @@ import { PRODUCT, RUN } from './lib/product.ts'
 import { PEOPLE_OFF_TEXT, estimateInChild, peopleOnText } from './lib/people-estimate.ts'
 import { type Addon, AddonError, type AddonState, NAME_RE, addonsDirFor, firstDue, loadAddons, matchAddon, pruneRemoved, readAddon, readApprovals, removeAddon, runTests, sayRepeat, taskLabel, taskText, writeApprovals } from './lib/addons.ts'
 import { classify } from './lib/approval.ts'
+import { keepAskingForWaiting } from './lib/offline-catchup.ts'
+import { pickWaVersion } from './lib/wa-version.ts'
 import { MAX_MINUTES as TALK_MAX_MINUTES, TalkError, TalkForMe, type TalkCommand, type TalkWindow, parseTalkCommand, renderWindow, replyProblem } from './lib/talkforme.ts'
 
 export { STATE_DIR }
@@ -3727,17 +3729,13 @@ async function realSocketFactory(sessionDir: string, onQr?: (qr: string) => void
   const logger = pino({ level: 'silent' })
   return async (): Promise<SockLike> => {
     const { state, saveCreds } = await baileys.useMultiFileAuthState(sessionDir)
-    let version: number[] | undefined
-    try {
-      const v = await Promise.race([
-        baileys.fetchLatestBaileysVersion(),
-        new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 15_000)),
-      ]) as any
-      version = v.version
-    } catch { /* fall back to the library default */ }
+    // WhatsApp refuses an out-of-date client version with code 405 (1 Dec 2026: the Baileys repo's
+    // number fell behind and the owner's link stayed down for 4.5 hours). Ask WhatsApp Web itself first;
+    // the Baileys repo is only the fallback, then the library default.
+    const version = await pickWaVersion(baileys)
     const sock = makeWASocket({
       auth: { creds: state.creds, keys: baileys.makeCacheableSignalKeyStore(state.keys, logger) },
-      version,
+      ...(version ? { version } : {}), // an explicit undefined would wipe out the library default
       logger,
       browser: baileys.Browsers.macOS(PRODUCT.title),
       syncFullHistory: false,
@@ -3746,6 +3744,7 @@ async function realSocketFactory(sessionDir: string, onQr?: (qr: string) => void
       getMessage: async () => undefined,
     })
     sock.ev.on('creds.update', saveCreds)
+    keepAskingForWaiting(sock, log)
     if (onQr) sock.ev.on('connection.update', (u: any) => { if (u.qr) onQr(u.qr) })
     return sock as SockLike
   }

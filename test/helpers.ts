@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
-import { mkdtempSync } from 'node:fs'
+import { chmodSync, lstatSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { Bridge, type BridgeDeps, type SockLike } from '../src/bridge.ts'
 import { History } from '../src/lib/history.ts'
 import type { Picker } from '../src/lib/reactpick.ts'
@@ -12,8 +12,44 @@ export const SELF_JID = `${ME_PHONE}@s.whatsapp.net`
 export const SELF_LID_JID = `${ME_LID}@lid`
 export const APPLE = 978307200
 
+// Every folder tmp() makes is removed when this test process ends, and folders a killed run left behind are swept
+// once they are a day old. Without this, test runs left ~190,000 folders (29 GB) in the Mac's temp folder in 5 days.
+const made: string[] = []
+function remove(dir: string): void {
+  try { rmSync(dir, { recursive: true, force: true }) } catch {
+    unlock(dir) // some tests take away a folder's permissions to play a Mac that says no
+    try { rmSync(dir, { recursive: true, force: true }) } catch {}
+  }
+}
+function unlock(path: string): void {
+  try {
+    if (!lstatSync(path).isDirectory()) return
+    chmodSync(path, 0o700)
+    for (const name of readdirSync(path)) unlock(join(path, name))
+  } catch {}
+}
+process.on('exit', () => {
+  let names: string[] = []
+  try { names = readdirSync(tmpdir()) } catch {}
+  for (const dir of made) {
+    remove(dir)
+    // and folders a test made beside it (e.g. `${dir}-media-lookalike`)
+    for (const name of names) if (name.startsWith(basename(dir) + '-')) remove(join(tmpdir(), name))
+  }
+})
+try {
+  const dayAgo = Date.now() - 86_400_000
+  for (const name of readdirSync(tmpdir())) {
+    if (!name.startsWith('cwa-')) continue
+    const dir = join(tmpdir(), name)
+    try { if (statSync(dir).mtimeMs < dayAgo) remove(dir) } catch {}
+  }
+} catch {}
+
 export function tmp(): string {
-  return mkdtempSync(join(tmpdir(), 'cwa-'))
+  const dir = mkdtempSync(join(tmpdir(), 'cwa-'))
+  made.push(dir)
+  return dir
 }
 
 export function selfMsg(id: string, text: string, opts: { ts?: number; jid?: string; fromMe?: boolean; quotedId?: string; forwarded?: boolean; message?: any } = {}) {

@@ -1,6 +1,9 @@
 # What's new
 One section per release. After an update, the first lines of its section reach the person once on WhatsApp.
 
+## 0.4.7
+- A small fix so I stop leaving old test files on your Mac.
+
 ## 0.4.6
 - A small fix so replying to one of your older voice notes works.
 

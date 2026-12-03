@@ -63,6 +63,8 @@ const SEND_TIMEOUT_MS = 60_000
 const TERMINAL_FRESH_MS = 5_000
 /** `message --earlier-yes`: his answer can be used for this long (a long turn of work can sit between his message and it) */
 const TERMINAL_AGAIN_MS = 3 * 3600_000
+/** With no known starting point in a chat's record, the search for a prompt he just typed starts this far before its end. */
+const TRANSCRIPT_TAIL = 256 * 1024
 /** the Stop hook waits this long for a send still under way, so the Sent line lands under that reply */
 const TERMINAL_RESULT_WAIT_MS = 8_000
 /** messages to his own WhatsApp from his Claude Code chats: at most this many in ten minutes */
@@ -2979,26 +2981,46 @@ export class Bridge {
     if (!promptId) return false
     const want = prompt.trim()
     const end = Date.now() + (this.d.transcriptWaitMs ?? 15_000)
+    const isHis = (line: string): boolean => {
+      if (!line.includes(promptId)) return false
+      try {
+        const e = JSON.parse(line)
+        const c = e?.message?.content
+        const text = typeof c === 'string' ? c : Array.isArray(c) ? c.filter((x: any) => x?.type === 'text').map((x: any) => x.text).join('') : ''
+        return e.type === 'user' && e.promptId === promptId && e.sessionId === session && e.origin?.kind === 'human'
+          && (e.promptSource === 'typed' || e.promptSource === 'suggestion_accepted') && text.trim() === want
+      } catch { return false }
+    }
+    // Read everything written after `from`, line by line, and keep reading as more is written. Not just the tail:
+    // on the first message of a chat, and the first after a long chat is summarised, Claude Code writes hundreds
+    // of KB of rules and lists right after the prompt, in the same instant (3 Dec 2026: a "go ahead" for a new
+    // group sat 380 KB from the end, the old 256 KB tail never saw it, and nothing was made).
+    let file = ''
+    let pos = 0 // read up to here
+    let carry = Buffer.alloc(0) // the start of a line whose end is not written yet
     while (Date.now() < end) {
       const f = this.transcriptFile(session, hinted)
       if (f) {
         try {
           const size = statSync(f).size
-          const start = Math.max(from, size - 256 * 1024)
-          const n = Math.max(0, size - start)
-          const buf = Buffer.alloc(n)
-          const fd = openSync(f, 'r')
-          readSync(fd, buf, 0, n, start)
-          closeSync(fd)
-          for (const line of buf.toString('utf8').split('\n').reverse()) {
-            if (!line.includes(promptId)) continue
+          if (f !== file) { file = f; pos = from > 0 ? from : Math.max(0, size - TRANSCRIPT_TAIL); carry = Buffer.alloc(0) }
+          if (size > pos) {
+            const fd = openSync(f, 'r')
             try {
-              const e = JSON.parse(line)
-              const c = e?.message?.content
-              const text = typeof c === 'string' ? c : Array.isArray(c) ? c.filter((x: any) => x?.type === 'text').map((x: any) => x.text).join('') : ''
-              if (e.type === 'user' && e.promptId === promptId && e.sessionId === session && e.origin?.kind === 'human'
-                && (e.promptSource === 'typed' || e.promptSource === 'suggestion_accepted') && text.trim() === want) return true
-            } catch {}
+              while (pos < size) {
+                const buf = Buffer.alloc(Math.min(size - pos, 1024 * 1024))
+                const got = readSync(fd, buf, 0, buf.length, pos)
+                if (got <= 0) break
+                pos += got
+                let data = carry.length ? Buffer.concat([carry, buf.subarray(0, got)]) : buf.subarray(0, got)
+                for (let nl = data.indexOf(10); nl !== -1; nl = data.indexOf(10)) {
+                  if (isHis(data.toString('utf8', 0, nl))) return true
+                  data = data.subarray(nl + 1)
+                }
+                carry = Buffer.from(data)
+              }
+            } finally { closeSync(fd) }
+            if (carry.length && isHis(carry.toString('utf8'))) return true // a last line with no line break yet
           }
         } catch {}
       }

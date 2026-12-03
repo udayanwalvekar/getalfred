@@ -1,6 +1,9 @@
 # What's new
 One section per release. After an update, the first lines of its section reach the person once on WhatsApp.
 
+## 0.4.8
+- A small fix so your yes in a Claude Code chat always goes through.
+
 ## 0.4.7
 - A small fix so I stop leaving old test files on your Mac.
 

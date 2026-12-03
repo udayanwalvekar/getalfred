@@ -73,11 +73,13 @@ async function terminal(o: { at?: number; key?: string | null; transcriptWaitMs?
      * he types a message in this chat: Claude Code runs the UserPromptSubmit hook, then writes the prompt to the
      * transcript as typed by him. `gapMs`: how long after the last reply end he sends it.
      */
-    heTypes: async (prompt: string, o: { gapMs?: number; source?: string } = {}) => {
+    heTypes: async (prompt: string, o: { gapMs?: number; source?: string; thenWritesKB?: number } = {}) => {
       now += o.gapMs ?? 2000
       const id = `prompt-${++n}`
       const r = json((await run('scripts/terminal-hook.sh', ['prompt'], env(session), JSON.stringify({ session_id: session, prompt, prompt_id: id, transcript_path: transcript(session), hook_event_name: 'UserPromptSubmit' }))).out)
-      appendFileSync(transcript(session), JSON.stringify({ type: 'user', promptId: id, sessionId: session, message: { role: 'user', content: prompt }, origin: { kind: 'human' }, promptSource: o.source ?? 'typed' }) + '\n')
+      appendFileSync(transcript(session), JSON.stringify({ type: 'user', promptId: id, sessionId: session, message: { role: 'user', content: prompt }, origin: { kind: 'human' }, promptSource: o.source ?? 'typed' }) + '\n'
+        // what Claude Code writes in the same instant, right after his prompt (rules, skill lists, the request it sends)
+        + (o.thenWritesKB ? Array.from({ length: Math.ceil(o.thenWritesKB / 64) }, () => JSON.stringify({ type: 'attachment', attachment: { type: 'skill_listing', content: 'x'.repeat(64 * 1024) } }) + '\n').join('') : ''))
       await tick(400) // the bridge finds the line and sends
       return r
     },
@@ -107,6 +109,37 @@ async function terminal(o: { at?: number; key?: string | null; transcriptWaitMs?
 const SENDING = '📤 Got your yes. Sending to Lena Ortiz now.'
 const SENT = '📤 Sent to Lena Ortiz ✓'
 const NOT_SENT = '📤 Not sent to Lena Ortiz. Ask me again if you still want it.'
+
+test('his "go ahead" is the first message after a long chat was summarised, and Claude Code writes 380 KB right after it. It still goes on that one yes', async () => {
+  // As it happened on 3 Dec 2026: he typed "go ahead" for a new group, read "Got your yes. Making the group", and
+  // nothing was made. The record got 380 KB of rules and lists in the same instant, and only its last 256 KB was
+  // searched for his prompt. He asked three hours later whether the group had been made.
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })
+    await here.replyEnds()
+    const yes = await here.heTypes('go ahead', { thenWritesKB: 380 })
+    assert.equal(yes.systemMessage, SENDING)
+    assert.deepEqual(t.got(LENA), ['hi lena'], 'it reached her, once')
+    assert.equal((await here.replyEnds()).systemMessage, SENT)
+  } finally { await t.end() }
+})
+
+test('3 MB of rules land after his yes, some of them after the search has started. It still goes', async () => {
+  const t = await terminal()
+  try {
+    const here = t.chat()
+    await here.putsUp({ items: [{ to: 'Lena Ortiz', messages: ['hi lena'] }] })
+    await here.replyEnds()
+    const typed = here.heTypes('yes', { thenWritesKB: 2048 })
+    await tick(200)
+    here.recordGets({ type: 'attachment', attachment: { type: 'more', content: 'y'.repeat(1024 * 1024) } })
+    await typed
+    await tick(600)
+    assert.deepEqual(t.got(LENA), ['hi lena'])
+  } finally { await t.end() }
+})
 
 test('the trip page: he asks in a Claude Code chat, sees the four bubbles under the reply there, types "yes", and they reach her once, in order', async () => {
   const t = await terminal()

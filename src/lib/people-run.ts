@@ -14,6 +14,7 @@ import { spawn } from 'node:child_process'
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { type CcdState, ccdAccount, ccdEnv, ccdState } from './ccd.ts'
 import { CLAUDE_BIN, childEnv } from './reactpick.ts'
 import { FEATURE_NAMES, type Feature, isOn, readSettings } from './features.ts'
 import { APPLE_EPOCH, type Chats, type Group, type Line, type Person, SMALL_GROUP, readChats, stampOf } from './people-chats.ts'
@@ -47,19 +48,41 @@ export type Ask = (system: string, input: string) => Promise<AskResult | null>
  * tools, no MCP servers, no settings, no saved session. It can read only what it is handed and can do nothing.
  * The token goes only into the child's environment (childEnv), never argv or a log.
  */
-export function claudeAsk(o: { token: () => string | null; model?: string; timeoutMs?: number; claudeBin?: string }): Ask {
-  return (system, input) => new Promise(resolve => {
+export function claudeAsk(o: { token: () => string | null; model?: string; timeoutMs?: number; claudeBin?: string; ccd?: CcdState }): Ask {
+  return async (system, input) => {
+    // Through ccd when this Mac has it (src/lib/ccd.ts); ccd starting nothing = the same call the old way.
+    const token = o.token()
+    const state = o.ccd ?? ccdState
+    const ccd = state.current()
+    if (ccd) {
+      const r = await askOnce(o, ccd.path, ccdEnv(childEnv(token), { ownToken: !!token }), system, input, true)
+      if (r.result || r.started) return r.result
+      state.rest(r.code)
+    }
+    return (await askOnce(o, o.claudeBin ?? CLAUDE_BIN, childEnv(token), system, input, false)).result
+  }
+}
+
+function askOnce(o: { model?: string; timeoutMs?: number }, cmd: string, env: NodeJS.ProcessEnv, system: string, input: string, viaCcd: boolean):
+  Promise<{ result: AskResult | null; started: boolean; code: number | null }> {
+  return new Promise(resolve => {
     const args = ['-p', '--model', o.model ?? 'sonnet', '--tools', '', '--no-session-persistence', '--strict-mcp-config', '--setting-sources', '',
       '--disable-slash-commands', '--output-format', 'json', '--system-prompt', system]
-    const child = spawn(o.claudeBin ?? CLAUDE_BIN, args, { env: childEnv(o.token()), cwd: tmpdir(), stdio: ['pipe', 'pipe', 'ignore'] })
+    const child = spawn(cmd, args, { env, cwd: tmpdir(), stdio: ['pipe', 'pipe', 'pipe'] })
     let out = ''
+    let err = ''
     let done = false
-    const end = (v: AskResult | null) => { if (!done) { done = true; clearTimeout(timer); resolve(v) } }
+    let code: number | null = null
+    // started = Claude got the call (ccd named its account, or no ccd): never run a second time
+    const finish = (v: AskResult | null, started: boolean) => { if (!done) { done = true; clearTimeout(timer); resolve({ result: v, started, code }) } }
+    const end = (v: AskResult | null) => finish(v, v != null || !viaCcd || !!ccdAccount(err))
     const timer = setTimeout(() => { child.kill('SIGKILL'); end(null) }, o.timeoutMs ?? 300_000)
     child.stdout!.on('data', d => { if (out.length < 2_000_000) out += d })
+    child.stderr!.on('data', d => { if (err.length < 4000) err += d })
     child.on('error', () => end(null))
-    child.on('close', code => {
-      if (code !== 0 || !out.trim()) return end(null)
+    child.on('close', c => {
+      code = c
+      if (c !== 0 || !out.trim()) return end(null)
       try {
         const j = JSON.parse(out)
         if (j.is_error || typeof j.result !== 'string' || !j.result.trim()) return end(null)

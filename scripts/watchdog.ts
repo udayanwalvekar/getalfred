@@ -19,9 +19,10 @@ import { appendFileSync, existsSync, readFileSync, renameSync, statSync, writeFi
 import { join } from 'node:path'
 import { IDLE_ROLLOVER_MS, decideRollover, paneBusy, processBusy, type Signals } from '../src/lib/idle.ts'
 import { UNPICKED_MS, type WatchState, decideWatch, emptyState } from '../src/lib/watchdog.ts'
+import { noteLimited, sessionAccount, stoppedAtLimit } from '../src/lib/ccd.ts'
 import {
   STATE_DIR, TRANSCRIPTS, bridgeDb, freshChatOn, bridgeHealth, bridgePost, capturePane, claudeCommand, descendants, newestJsonl,
-  networkReachable, processList, readCursor, readHeartbeat, readIntended, readRollovers, tmuxSession, transcriptsMention,
+  transcriptTail, networkReachable, processList, readCursor, readHeartbeat, readIntended, readRollovers, tmuxSession, transcriptsMention,
 } from './signals.ts'
 
 const STATE = join(STATE_DIR, 'watchdog.json')
@@ -82,6 +83,11 @@ async function tick(): Promise<number> {
     }
   }
   const linkDown = health?.status === 'reconnecting' || health?.status === 'connecting'
+  // A session ccd started (src/lib/ccd.ts) that stopped at its account's usage limit: started again, ccd picks another.
+  // Read from this session's own chat file (its id was given at start), never another chat's in the same folder.
+  const onAccount = tmux ? sessionAccount(STATE_DIR, tmux.startedAt) : null
+  const tail = onAccount ? transcriptTail(join(TRANSCRIPTS, `${onAccount.sessionId}.jsonl`)) : null
+  const limit = onAccount && tmux && tail && stoppedAtLimit(tail, tmux.startedAt) ? { account: onAccount.account } : null
 
   const sig: Signals = {
     sessionStartedAt: tmux?.startedAt ?? null,
@@ -119,7 +125,12 @@ async function tick(): Promise<number> {
     unansweredSeen,
     intended: readIntended(),
     rollover: tmux && freshChatOn() ? decideRollover(sig, now, IDLE_MS) : null,
+    limit,
   }, prev)
+  if (limit && action.do === 'restart_session' && action.reason.startsWith('usage limit')) {
+    noteLimited(STATE_DIR, limit.account) // the next start passes it over for an hour
+    record('usage_limit', { account: limit.account })
+  }
   const out: Saved = { ...state, lastNote: prev.lastNote, seenIds: [...seenIds].slice(-50), lastScanAt }
 
   const facts = {

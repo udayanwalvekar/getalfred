@@ -94,7 +94,9 @@ export function handedOverSeqs(db: DatabaseSync): Set<number> {
 export function sessionModel(args: string | null): { model: string | null; effort: string | null; tag?: string | null } {
   if (!args) return { model: null, effort: null }
   const tag = args.match(/ -n WhatsApp-([0-9a-f]{6})(\s|$)/)?.[1] ?? null
-  return { model: args.match(/--model[= ](\S+)/)?.[1] ?? null, effort: args.match(/--effort[= ](\S+)/)?.[1] ?? null, ...(tag ? { tag } : {}) }
+  // the last of each: ccd (src/lib/ccd.ts) can put the person's own words for every chat before the session's
+  const last = (re: RegExp) => [...args.matchAll(re)].at(-1)?.[1] ?? null
+  return { model: last(/--model[= ](\S+)/g), effort: last(/--effort[= ](\S+)/g), ...(tag ? { tag } : {}) }
 }
 
 /** home/session.conf: MODEL=… EFFORT=… (the keeper reads the same file at every start) */
@@ -167,6 +169,11 @@ export type WatchInput = {
   intended: { model: string; effort: string; tag?: string | null } | null
   /** the idle-rollover decision for this tick (src/lib/idle.ts) */
   rollover: Decision | null
+  /**
+   * the session ccd started stopped at this account's usage limit (src/lib/ccd.ts). Only for a session started
+   * through ccd: on one account, a restart would land on the same full account.
+   */
+  limit?: { account: string } | null
 }
 
 export type WatchAction =
@@ -258,6 +265,9 @@ export function decideWatch(inp: WatchInput, prev: WatchState): { action: WatchA
   if (ss.running && ss.startedAt != null && now - ss.startedAt >= SESSION_GRACE_MS) {
     const q = inp.queue
     const waiting = delivered(q, inp.channelCursor)
+    // Its account is used up: start again, quietly (no "was stuck" message); ccd starts it on another account and
+    // the waiting messages are handed over as after any restart.
+    if (inp.limit && !ss.busy) return restart('session', `usage limit on the account ${inp.limit.account}: starting again on another`, false)
     // While a hand-over is owed, the backlog is expected: pay it first (step 3), don't restart over it.
     if (!s.owed) {
       if (q?.oldestUndeliveredAt != null && now - q.oldestUndeliveredAt > UNDELIVERED_MS) {

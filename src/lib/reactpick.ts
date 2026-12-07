@@ -11,6 +11,7 @@ import { execFileSync, spawn as nodeSpawn } from 'node:child_process'
 import { chmodSync, existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir, tmpdir, userInfo } from 'node:os'
 import { dirname, join } from 'node:path'
+import { type CcdState, ccdAccount, ccdEnv, ccdState } from './ccd.ts'
 import { TOKEN_KEYCHAIN, TOKEN_KEYCHAIN_FILE } from './paths.ts'
 
 export type PickInput = { text?: string; mediaType?: string; transcript?: string }
@@ -63,23 +64,25 @@ export function buildPrompt(input: PickInput): string {
 }
 
 // ---------------------------------------------------------------------------
-export type SpawnResult = { code: number | null; stdout: string; timedOut: boolean }
+export type SpawnResult = { code: number | null; stdout: string; timedOut: boolean; stderr?: string }
 export type Spawner = (cmd: string, args: string[], opts: { env: NodeJS.ProcessEnv; stdin: string; timeoutMs: number; cwd: string }) => Promise<SpawnResult>
 
 /** Spawns the child, feeds the prompt on stdin, and SIGKILLs it on timeout. */
 export const realSpawn: Spawner = (cmd, args, opts) => new Promise(resolve => {
   let out = ''
+  let err = ''
   let done = false
   let timedOut = false
-  const child = nodeSpawn(cmd, args, { env: opts.env, cwd: opts.cwd, stdio: ['pipe', 'pipe', 'ignore'] })
+  const child = nodeSpawn(cmd, args, { env: opts.env, cwd: opts.cwd, stdio: ['pipe', 'pipe', 'pipe'] })
   const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL') }, opts.timeoutMs)
   const finish = (code: number | null) => {
     if (done) return
     done = true
     clearTimeout(timer)
-    resolve({ code, stdout: out, timedOut })
+    resolve({ code, stdout: out, timedOut, stderr: err })
   }
   child.stdout!.on('data', d => { if (out.length < 10_000) out += d })
+  child.stderr!.on('data', d => { if (err.length < 4000) err += d }) // ccd says which account it started on here
   child.on('error', () => finish(null))
   child.on('close', code => finish(code))
   child.stdin!.on('error', () => {})
@@ -129,13 +132,35 @@ export type PickerOpts = {
   timeoutMs?: number
   /** told when a call fails (logged by the bridge) */
   onFailure?: (why: 'timeout' | 'exit' | 'garbage') => void
+  /** ccd's finding (tests); the process-wide one otherwise */
+  ccd?: CcdState
+}
+
+/**
+ * One short Claude call: through ccd when this Mac has it (src/lib/ccd.ts), else claude itself, the way it always was.
+ * ccd starting nothing (no account with room, or it could not check) = the same call the old way, in the time left,
+ * and ccd rests for a while. A call ccd did start is never repeated: its failure is the call's.
+ */
+export async function spawnClaude(spawn: Spawner, args: string[],
+  o: { token: string | null; stdin: string; timeoutMs: number; claudeBin?: string; ccd?: CcdState }): Promise<SpawnResult> {
+  const env = childEnv(o.token)
+  const state = o.ccd ?? ccdState
+  const ccd = state.current()
+  const direct = (timeoutMs: number) => spawn(o.claudeBin ?? CLAUDE_BIN, args, { env, stdin: o.stdin, timeoutMs, cwd: tmpdir() })
+  if (!ccd) return direct(o.timeoutMs)
+  const t0 = Date.now()
+  const r = await spawn(ccd.path, args, { env: ccdEnv(env, { ownToken: !!o.token }), stdin: o.stdin, timeoutMs: o.timeoutMs, cwd: tmpdir() })
+  if (r.code === 0 || ccdAccount(r.stderr)) return r
+  state.rest(r.code) // started nothing: no room, could not check, or still checking when the time ran out
+  if (r.timedOut) return r
+  const left = o.timeoutMs - (Date.now() - t0)
+  return left >= 1000 ? direct(left) : r
 }
 
 export function makePicker(o: PickerOpts): Picker {
   const spawn = o.spawn ?? realSpawn
   return async input => {
-    const env = childEnv(o.token())
-    const r = await spawn(o.claudeBin ?? CLAUDE_BIN, pickArgs(), { env, stdin: buildPrompt(input), timeoutMs: o.timeoutMs ?? 8000, cwd: tmpdir() })
+    const r = await spawnClaude(spawn, pickArgs(), { token: o.token(), stdin: buildPrompt(input), timeoutMs: o.timeoutMs ?? 8000, claudeBin: o.claudeBin, ccd: o.ccd })
     if (r.timedOut) { o.onFailure?.('timeout'); return null }
     if (r.code !== 0) { o.onFailure?.('exit'); return null }
     const e = validEmoji(r.stdout)

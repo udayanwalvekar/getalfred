@@ -18,8 +18,8 @@
 import { execFile } from 'node:child_process'
 import { normalize } from './approval.ts'
 import { type Snapshot, renderBoard } from './board.ts'
-import { CLAUDE_BIN, type ClaudeAuth, type Spawner, childEnv, haikuArgs, realSpawn, validEmoji } from './reactpick.ts'
-import { tmpdir } from 'node:os'
+import type { CcdState } from './ccd.ts'
+import { type ClaudeAuth, type Spawner, haikuArgs, realSpawn, spawnClaude, validEmoji } from './reactpick.ts'
 import { WarmHaiku } from './warm.ts'
 import { TMUX_BIN, TMUX_NAME } from './paths.ts'
 
@@ -129,6 +129,8 @@ export type TalkerOpts = {
   /** a process kept running (~0.9 s an answer instead of ~3.3 s); any miss falls back to a one-shot call */
   warm?: { ask(prompt: string): Promise<string | null> } | null
   onWarm?: (hit: boolean) => void
+  /** ccd's finding (tests); the process-wide one otherwise */
+  ccd?: CcdState
 }
 
 export function makeTalker(o: TalkerOpts): Talk {
@@ -140,8 +142,8 @@ export function makeTalker(o: TalkerOpts): Talk {
       o.onWarm?.(!!fast)
       if (fast) return fast
     }
-    const r = await spawn(o.claudeBin ?? CLAUDE_BIN, haikuArgs(TALK_PROMPT),
-      { env: childEnv(token), stdin: buildTalkInput(input), timeoutMs: o.timeoutMs ?? 9000, cwd: tmpdir() })
+    const r = await spawnClaude(spawn, haikuArgs(TALK_PROMPT),
+      { token, stdin: buildTalkInput(input), timeoutMs: o.timeoutMs ?? 9000, claudeBin: o.claudeBin, ccd: o.ccd })
     if (r.timedOut) { o.onFailure?.('timeout'); return null }
     if (r.code !== 0) { o.onFailure?.('exit'); return null }
     const out = parseTalk(r.stdout)

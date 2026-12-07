@@ -36,6 +36,7 @@ import { transcribe } from './lib/transcribe.ts'
 import { lastActivity } from './lib/idle.ts'
 import { handedOverSeqs, queueState } from './lib/watchdog.ts'
 import { ClaudeAuth, TOKEN_FILE, makePicker, type Picker } from './lib/reactpick.ts'
+import { ccdState } from './lib/ccd.ts'
 import { CLAUDE_CONFIG_DIR, isMain, KIT_DIR, PORT, STANDIN, STATE_DIR, TMUX_NAME } from './lib/paths.ts'
 import { CHAT_LABELS, DEFAULTS, type Feature, FEATURE_NAMES, HEADS_UP_LABEL, type KitSettings, isOn, isSettingsAsk, parseSwitch, readSettings, writeSettings } from './lib/features.ts'
 import { firstName, isGreeting, settingsText, switchedText, welcomeMessages } from './lib/onboarding.ts'
@@ -4093,6 +4094,9 @@ async function main(): Promise<void> {
   // Every Claude call of the bridge (reactions, the quick talker) uses the token from `claude setup-token`
   // saved in the state folder, or his normal Claude Code login when there is none.
   const auth = new ClaudeAuth({ path: join(STATE_DIR, TOKEN_FILE), log })
+  // ccd (src/lib/ccd.ts): looked for once now, then every 12 hours in the background; every Claude call goes through it
+  ccdState.attach(log)
+  ccdState.current()
   log('features', { on: (Object.keys(settings.features) as Feature[]).filter(f => isOn(settings, f)) })
   // Haiku picks the reaction. CLAUDE_WA_HAIKU_REACT=0 turns it off (👀 only).
   // Talker + thinker: the same Haiku call also sorts the message and writes one line, and messages are

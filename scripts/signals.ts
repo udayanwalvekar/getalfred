@@ -41,6 +41,24 @@ export function newestJsonl(dir: string, depth = 3): number | null {
   return newest || null
 }
 
+/** The end (last `bytes`) of one chat file, from a whole line on, or null (not there, unreadable). */
+export function transcriptTail(path: string, bytes = 512_000): string | null {
+  let fd: number | null = null
+  try {
+    const size = statSync(path).size
+    fd = openSync(path, 'r')
+    const n = Math.min(bytes, size)
+    const buf = Buffer.alloc(n)
+    readSync(fd, buf, 0, n, size - n)
+    const text = buf.toString('utf8')
+    return n < size ? text.slice(text.indexOf('\n') + 1) : text
+  } catch {
+    return null
+  } finally {
+    if (fd != null) closeSync(fd)
+  }
+}
+
 /**
  * Did any session transcript of this folder receive one of these WhatsApp message ids?
  * Only files written since `sinceMs` are read, and only their last 4 MB.

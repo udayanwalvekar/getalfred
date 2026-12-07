@@ -11,9 +11,10 @@
 
 import { type ChildProcess, spawn as nodeSpawn } from 'node:child_process'
 import { tmpdir } from 'node:os'
+import { type CcdState, ccdAccount, ccdEnv, ccdState } from './ccd.ts'
 import { CLAUDE_BIN, childEnv, haikuArgs } from './reactpick.ts'
 
-export type WarmChild = Pick<ChildProcess, 'stdin' | 'stdout' | 'kill' | 'on'>
+export type WarmChild = Pick<ChildProcess, 'stdin' | 'stdout' | 'kill' | 'on'> & { stderr?: ChildProcess['stderr'] }
 export type WarmSpawn = (cmd: string, args: string[], opts: { env: NodeJS.ProcessEnv; cwd: string }) => WarmChild
 
 export type WarmOpts = {
@@ -34,9 +35,15 @@ export type WarmOpts = {
    * call was the one his "hey" waited on.
    */
   prime?: () => string
+  /** ccd's finding (tests); the process-wide one otherwise. With ccd, each process starts through it (src/lib/ccd.ts). */
+  ccd?: CcdState
 }
 
-type Proc = { child: WarmChild; token: string | null; calls: number; startedAt: number; dead: boolean; buf: string; waiter: ((s: string | null) => void) | null }
+type Proc = {
+  child: WarmChild; token: string | null; calls: number; startedAt: number; dead: boolean; buf: string; waiter: ((s: string | null) => void) | null
+  /** started through ccd: what it said on stderr (`ccd-account=<key>` once it has started Claude) */
+  viaCcd: boolean; err: string
+}
 
 export function warmArgs(systemPrompt: string): string[] {
   return [...haikuArgs(systemPrompt), '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose']
@@ -79,21 +86,28 @@ export class WarmHaiku {
   private start(): Proc | null {
     this.retire()
     const token = this.o.token()
+    const state = this.o.ccd ?? ccdState
+    const ccd = state.current()
     let child: WarmChild
     try {
-      child = (this.o.spawn ?? realWarmSpawn)(this.o.claudeBin ?? CLAUDE_BIN, warmArgs(this.o.systemPrompt), { env: childEnv(token), cwd: tmpdir() })
+      child = (this.o.spawn ?? realWarmSpawn)(ccd ? ccd.path : (this.o.claudeBin ?? CLAUDE_BIN), warmArgs(this.o.systemPrompt),
+        { env: ccd ? ccdEnv(childEnv(token), { ownToken: !!token }) : childEnv(token), cwd: tmpdir() })
     } catch {
       return null
     }
-    const p: Proc = { child, token, calls: 0, startedAt: this.now(), dead: false, buf: '', waiter: null }
-    const died = () => {
+    const p: Proc = { child, token, calls: 0, startedAt: this.now(), dead: false, buf: '', waiter: null, viaCcd: !!ccd, err: '' }
+    child.stderr?.on('data', (d: Buffer | string) => { if (p.err.length < 4000) p.err += String(d) })
+    const died = (code?: number | null) => {
+      if (p.dead) return
       p.dead = true
+      // ccd started nothing (no account with room, or it could not check): the next ones go the old way for a while
+      if (p.viaCcd && typeof code === 'number' && code !== 0 && !ccdAccount(p.err)) state.rest(code)
       const w = p.waiter
       p.waiter = null
       w?.(null)
     }
-    child.on('error', died)
-    child.on('close', died)
+    child.on('error', () => died(null))
+    child.on('close', (code: number | null) => died(code))
     child.stdin?.on('error', () => {})
     child.stdout?.on('data', (d: Buffer | string) => {
       p.buf += String(d)
@@ -141,6 +155,8 @@ export class WarmHaiku {
         // The stream's state is unknown after a timeout: never reuse this process.
         p.waiter = null
         this.o.log?.(priming ? 'warm_prime_timeout' : 'warm_talk_timeout', { calls: p.calls })
+        // still picking an account when the time ran out: ccd rests, the next ones go the old way for a while
+        if (p.viaCcd && !ccdAccount(p.err)) (this.o.ccd ?? ccdState).rest(null)
         if (this.cur === p) this.retire()
         resolve(null)
       }, this.o.timeoutMs ?? 6000)
@@ -171,4 +187,4 @@ export class WarmHaiku {
 }
 
 const realWarmSpawn: WarmSpawn = (cmd, args, opts) =>
-  nodeSpawn(cmd, args, { env: opts.env, cwd: opts.cwd, stdio: ['pipe', 'pipe', 'ignore'] })
+  nodeSpawn(cmd, args, { env: opts.env, cwd: opts.cwd, stdio: ['pipe', 'pipe', 'pipe'] })

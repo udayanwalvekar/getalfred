@@ -243,10 +243,25 @@ test('he writes to her himself: he has taken over, the window ends; our own send
   } finally { await s.b.bridge.stop() }
 })
 
-test('switched off (the default): the words are ordinary chat, other people never reach the session, no tool works', async () => {
+test('on for a new install (0.6.0), and still nothing starts by itself: someone writing reaches nobody, the session cannot reply, only his own words start it', async () => {
+  assert.equal(DEFAULTS.features.talkForMe, true, 'on by default since 0.6.0')
   const s = await stage({ features: DEFAULTS })
   try {
-    assert.equal(DEFAULTS.features.talkForMe, false, 'off by default')
+    await s.from(PRIYA, 'are you free later?')
+    assert.equal(s.rows('talk_for_me').length, 0, 'no window: her message reaches nobody')
+    assert.equal(s.rows('message').length, 0)
+    assert.equal((await s.replies('yes, free at 6')).status, 409, 'the session has nothing to reply to')
+    assert.equal((await s.b.http('POST', '/talk/start', { who: 'Priya Shah', minutes: 10 })).status, 404, 'and no way to start one')
+    assert.deepEqual(s.toThem(PRIYA), [], 'nothing went to her')
+    assert.equal(s.b.bridge.talk.live(), null)
+    await s.says('talk for me with Priya for 10 min')
+    assert.match(s.hisChat().at(-1)!, /^🗣️ Talk for me is on with Priya Shah until /, 'his own words start it')
+  } finally { await s.b.bridge.stop() }
+})
+
+test('switched off: the words are ordinary chat, other people never reach the session, no tool works', async () => {
+  const s = await stage({ features: on({ talkForMe: false }) })
+  try {
     await s.says('talk for me with Priya for 10 min')
     assert.equal(s.rows('message').length, 1, 'it went to the session as an ordinary message')
     assert.ok(!s.hisChat().some(l => l.startsWith('🗣️')))

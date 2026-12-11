@@ -99,7 +99,19 @@ test('setup puts the skill in their Claude Code: what it is, the command by its 
   assert.match(text, /`~\/\.alfred\/current\/bin\/cli message '\{"items"/, 'the full path, never the optional command')
   assert.match(text, /`~\/\.alfred\/current\/bin\/cli status`/)
   assert.match(text, /\*\*Morning brief at 9\*\*: every morning at 9/, 'what is on is offered')
-  assert.match(text, /- People notes: off\. In WhatsApp: "turn on people notes"\./, 'what is off says so, and how to turn it on')
+  assert.match(text, /\*\*People notes\*\*: a private page about each person/, 'every part is on for a new install (0.6.0)')
+  assert.match(text, /Off now \(don't offer these; say they are off and how to turn one on\):\n- Nothing is off\./)
+  // a part that is off says so, and how to turn it on
+  const offPeople = renderSkill(readFileSync(join(REPO, 'home', 'claude-skill.md'), 'utf8'), { ...DEFAULTS, features: { ...DEFAULTS.features, people: false } }, { cli: '~/.alfred/current/bin/cli', version: '0.6.0', appDir: '~/.alfred' })
+  assert.match(offPeople, /- People notes: off\. In WhatsApp: "turn on people notes"\./, 'what is off says so, and how to turn it on')
+  // agents talking to each other: the A2A part says what is true either way
+  const a2a = { cli: '~/.alfred/current/bin/cli', version: '0.6.0', appDir: '~/.alfred', a2a: { url: 'http://127.0.0.1:4699', tokenFile: '~/.alfred/state/a2a-token' } }
+  const relayOn = renderSkill(readFileSync(join(REPO, 'home', 'claude-skill.md'), 'utf8'), DEFAULTS, a2a)
+  assert.match(relayOn, /Their agents \(you included\) can talk to Alfred, and to each other through it\. They can keep it to Alfred only in settings/)
+  assert.doesNotMatch(relayOn, /not to each other through it/)
+  const relayOff = renderSkill(readFileSync(join(REPO, 'home', 'claude-skill.md'), 'utf8'), { ...DEFAULTS, features: { ...DEFAULTS.features, agentRelay: false } }, a2a)
+  assert.match(relayOff, /Only Alfred uses it now: their agents \(you included\) can talk to Alfred, not to each other through it\. They can extend that in settings/)
+  assert.doesNotMatch(relayOff, /and to each other through it/)
   assert.match(text, /\*\*The Claude app, or any chat that can't show they typed the yes:\*\* the words go to their own WhatsApp, in Message yourself\./)
   assert.match(text, /`~\/\.alfred\/current\/bin\/cli message --status` lists the recent ones/)
   assert.doesNotMatch(text, /not proven yet/)

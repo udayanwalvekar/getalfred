@@ -4,9 +4,9 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { DEFAULTS, FEATURE_NAMES, type Feature, type KitSettings, isOn, normalize, readSettings, renderRules, sessionTag, writeSettings } from '../src/lib/features.ts'
+import { DEFAULTS, FEATURE_NAMES, type Feature, type KitSettings, OFF_BEFORE_0_6, OFF_BY_DEFAULT, isOn, normalize, readSettings, renderRules, sessionTag, writeSettings } from '../src/lib/features.ts'
 import { TOOLS, instructions, toolsFor, callTool } from '../src/channel.ts'
 import { decideWatch, emptyState, sessionModel } from '../src/lib/watchdog.ts'
 import { HEADS_UP_LABEL } from '../scripts/heads-up.ts'
@@ -27,9 +27,10 @@ function groupPart(text: string, start: RegExp): string {
 }
 
 test('group intro reads before it writes (30 Nov 2026): his chat with each, their people note, his email, his own intros; asks only what they leave open; writes the way he introduces people', () => {
-  const people = { ...DEFAULTS, features: { ...DEFAULTS.features, people: true } }
-  assert.ok(isOn(people, 'people') && !isOn(DEFAULTS, 'people'), 'people notes start off; on here')
-  for (const [label, s] of [['people notes off', DEFAULTS], ['people notes on', people]] as const) {
+  const people = DEFAULTS
+  const noPeople = { ...DEFAULTS, features: { ...DEFAULTS.features, people: false } }
+  assert.ok(isOn(people, 'people') && !isOn(noPeople, 'people'), 'people notes start on (0.6.0); off here')
+  for (const [label, s] of [['people notes off', noPeople], ['people notes on', people]] as const) {
     // CLAUDE.md only: the channel instructions stay under what Claude Code keeps of them (test/channel.test.ts)
     assert.doesNotMatch(instructions(true, s), /Group intro/, `${label}: not in the channel instructions`)
     const g = groupPart(renderRules(TEMPLATE, s), /- \*\*Group intro: a new group/)
@@ -98,7 +99,8 @@ test('the settings file: a version, every part on by default, the Sonnet session
   const dir = tmp()
   assert.deepEqual(readSettings(dir), DEFAULTS, 'no file yet: everything on')
   assert.equal(DEFAULTS.version, 1)
-  assert.deepEqual(FEATURE_NAMES.filter(f => !DEFAULTS.features[f]), ['agentRelay', 'people', 'talkForMe'], 'every part on except agents talking to each other (Alfred only by default), people notes and talk for me')
+  assert.deepEqual(FEATURE_NAMES.filter(f => !DEFAULTS.features[f]), [], 'every part on (his words, 11 Dec 2026: "Alfred by default should have all the features on")')
+  assert.deepEqual(OFF_BY_DEFAULT, [])
   assert.equal(DEFAULTS.features.addons, true, 'build your own feature is on by default (his words, 30 Nov 2026: "let\'s turn it on, no, by default")')
   assert.equal(DEFAULTS.model, 'sonnet'); assert.equal(DEFAULTS.effort, 'medium'); assert.equal(DEFAULTS.replyPrefix, '⚛️ ')
   writeSettings(dir, off('reminders'))
@@ -109,6 +111,30 @@ test('the settings file: a version, every part on by default, the Sonnet session
   assert.equal(n.model, 'sonnet', 'a model name that is not a plain name is refused')
   assert.equal(n.replyPrefix, '⚛️ ')
   assert.notEqual(sessionTag(DEFAULTS), sessionTag(off('voice')), 'flipping a part changes the stamp the watchdog compares')
+})
+
+test('0.6.0: every part on for a new install; an install that already has a settings file keeps what it had, also a file from before a part existed', () => {
+  const fresh = tmp()
+  assert.ok(FEATURE_NAMES.every(f => readSettings(fresh).features[f]), 'no file yet (a new install): every part on')
+  // a file saved by 0.5.0's setup: every switch written, three of them off
+  const saved = tmp()
+  writeFileSync(join(saved, 'kit-settings.json'), JSON.stringify({ version: 1, features: { ...DEFAULTS.features, people: false, talkForMe: false, agentRelay: false } }))
+  assert.deepEqual(FEATURE_NAMES.filter(f => !readSettings(saved).features[f]), ['agentRelay', 'people', 'talkForMe'], 'a saved switch always wins')
+  // a file from an older version, made before those parts existed and never switched since: no line for them, and that install had them off
+  const old = tmp()
+  writeFileSync(join(old, 'kit-settings.json'), JSON.stringify({ version: 1, features: { talker: true, history: true, sendChecks: false } }))
+  assert.deepEqual(OFF_BEFORE_0_6, ['people', 'talkForMe', 'agentRelay'])
+  for (const f of OFF_BEFORE_0_6) assert.equal(readSettings(old).features[f], false, `${f}: still off`)
+  assert.equal(readSettings(old).features.sendChecks, false, 'its own lines are kept')
+  assert.equal(readSettings(old).features.addons, true, 'a part that was on by default before stays on by default')
+  // an unreadable file: the defaults, but as an install that has a file (those three off, as before 0.6.0)
+  const broken = tmp()
+  writeFileSync(join(broken, 'kit-settings.json'), '{ not json')
+  assert.deepEqual(FEATURE_NAMES.filter(f => !readSettings(broken).features[f]), ['agentRelay', 'people', 'talkForMe'])
+  // a switch he makes is saved whole: every line written, so the old-file rule never touches it again
+  writeSettings(old, { ...readSettings(old), features: { ...readSettings(old).features, people: true } })
+  assert.equal(readSettings(old).features.people, true)
+  assert.equal(readSettings(old).features.talkForMe, false)
 })
 
 test('send checks off: he asks "reply to Sam", the assistant has no way to send and is told to say so plainly; his "yes" is just a word, and nothing reaches anyone', async () => {
@@ -328,7 +354,8 @@ test('everything on: the rules have every section and no switch markers; every t
   assert.doesNotMatch(rules, /<!--|switched off/)
   assert.deepEqual(names(ALL), TOOLS.map(t => t.name))
   for (const h of ['Talk for me: replying to one person', 'Build your own feature: add-ons']) assert.ok(rules.includes(h), h)
-  assert.doesNotMatch(renderRules(TEMPLATE, DEFAULTS), /Talk for me/, 'talk for me is off by default: not a word about it')
+  assert.ok(renderRules(TEMPLATE, DEFAULTS).includes('Talk for me: replying to one person'), 'talk for me is on by default (0.6.0): its rules are in')
+  assert.doesNotMatch(renderRules(TEMPLATE, { ...DEFAULTS, features: { ...DEFAULTS.features, talkForMe: false } }), /Talk for me/, 'switched off: not a word about it')
   assert.ok(renderRules(TEMPLATE, DEFAULTS).includes('Build your own feature: add-ons'), 'build your own feature is on by default: its rules are in')
   assert.doesNotMatch(renderRules(TEMPLATE, { ...DEFAULTS, features: { ...DEFAULTS.features, addons: false } }), /add-ons/, 'switched off: not a word about it')
   const addonBuilder = readFileSync(new URL('../home/.claude/agents/addon-builder.md', import.meta.url), 'utf8')

@@ -174,7 +174,7 @@ export const TOOLS = [
   },
   {
     name: 'get_media',
-    description: 'The photo, video, sticker, document or voice note of one message in any chat (message: an "m456" ref from read_chat or search_messages that shows file: true). Returns path, a copy on this Mac you can Read (Read shows images), and for a voice note its transcript, made on this Mac. Read-only: nothing is sent, downloaded from WhatsApp or marked read. A file WhatsApp on the Mac never downloaded cannot be fetched.',
+    description: 'The photo, video, sticker, document or voice note of one message in any chat (message: an "m456" ref from read_chat or search_messages that shows file: true). Returns path, a copy on this Mac you can Read (Read shows images), and for a voice note its transcript, made on this Mac. A file WhatsApp on the Mac never downloaded is downloaded from WhatsApp with the key the Mac keeps for it (can take up to a minute and a half; an old one may need the sender\'s phone to still have it). Read-only: nothing is sent to anyone and nothing is marked read.',
     inputSchema: { type: 'object', properties: { message: { type: 'string' } }, required: ['message'] },
   },
   {
@@ -234,7 +234,7 @@ export const TOOLS = [
   },
   {
     name: 'send_check_again',
-    description: 'Show a waiting send check again (ref from send_check). If he has just said yes and a bridge note told you it was not sent, call this: it goes out on the yes he already gave instead of asking him a second time.',
+    description: 'Point at a waiting send check (ref from send_check). If he has just said yes and a bridge note told you it was not sent, call this: it goes out on the yes he already gave instead of asking him a second time. With no such yes from him it shows the check to him again, so never call it "to be safe" after a note that says the message was sent.',
     inputSchema: { type: 'object', properties: { ref: { type: 'string' } }, required: ['ref'] },
   },
   {
@@ -403,7 +403,7 @@ export async function callTool(b: BridgeClient, name: string, a: any, s: KitSett
     case 'search_messages':
       return historyAnswer(await b.get('/history/search' + qs({ query: a.query, chat: a.chat, sinceDays: a.since_days, kind: a.kind, limit: a.limit, before: a.before })))
     case 'get_media':
-      return JSON.stringify(await b.get('/history/media' + qs({ message: a.message })))
+      return JSON.stringify(await b.get('/history/media' + qs({ message: a.message }), 240_000)) // a fetch from WhatsApp, then a voice note's transcript
     case 'waiting_on_me':
       return historyAnswer(await b.get('/history/waiting' + qs({ withinHours: a.within_hours, kind: a.kind, limit: a.limit })))
     case 'send_check':

@@ -221,7 +221,7 @@ ${log(component === 'bridge' ? 'bridge.log' : 'session.log')}
  * The session's own settings: deny rules that keep the WhatsApp login, the two tokens, the bridge's queue
  * and its port out of the session's reach, even with permission prompts off (deny rules still apply then).
  * Nothing in the state folder may be changed by the session, and no shell command may touch it; only the
- * photos and files the bridge saved for it (media/, history-copy/media-*) stay readable, because the
+ * photos and files the bridge saved for it (media/, history-copy/media-* and fetched-m*) stay readable, because the
  * channel hands the session those paths to Read.
  */
 export function sessionSettings(c: KitConfig): string {

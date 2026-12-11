@@ -6,9 +6,11 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { linkSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { History } from '../src/lib/history.ts'
 import { DEFAULTS, parseSwitch } from '../src/lib/features.ts'
 import { TOOLS, toolsFor } from '../src/channel.ts'
-import { SELF_JID, selfMsg, startBridge, tick, tmp, until } from './helpers.ts'
+import { APPLE, SELF_JID, makeChatStorage, selfMsg, startBridge, tick, tmp, until } from './helpers.ts'
 
 const yes = (sock: any, id: string) => sock.emit('messages.upsert', { type: 'notify', messages: [selfMsg(id, 'yes', { ts: Math.floor(Date.now() / 1000) + 2 })] })
 const texts = (sock: any) => sock.toSelf().map((m: any) => m.content.text as string)
@@ -32,6 +34,32 @@ test('quote-reply: he sees which message it answers; on his one yes the first bu
     const bad = await http('POST', '/drafts', { items: [{ to: 'Lena Ortiz', messages: ['x'], reply_to: 'm8' }] })
     assert.equal(bad.status, 400)
     assert.match(bad.body.error, /not in chat/)
+  } finally { await bridge.stop() }
+})
+
+test('a quote-reply to a deleted message or a system notice is refused in plain words, nothing shown; a location or a file someone sent can be replied to (0.6.0, port)', async () => {
+  const src = makeChatStorage(tmp())
+  const db = new DatabaseSync(src)
+  // m20: a message Lena deleted (WhatsApp keeps the row, with no words)
+  db.prepare('INSERT INTO ZWAMESSAGE VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(20, 0, 14, 1, null, null, Date.now() / 1000 - APPLE - 30, '15550100002@s.whatsapp.net', null, 'DEL-1', null)
+  db.prepare('INSERT INTO ZWAMESSAGE VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(21, 0, 5, 1, null, null, Date.now() / 1000 - APPLE - 20, '15550100002@s.whatsapp.net', null, 'LOC-1', null)
+  db.close()
+  const dir = tmp()
+  const { bridge, sock, http } = await startBridge({ dir, history: new History({ source: src, workDir: join(dir, 'hc'), maxAgeMs: 0 }) })
+  try {
+    const before = texts(sock).length
+    const gone = await http('POST', '/drafts', { items: [{ to: 'Lena Ortiz', messages: ['x'], reply_to: 'm20' }] })
+    assert.equal(gone.status, 400)
+    assert.match(gone.body.error, /m20 is a deleted message: it cannot be replied to/)
+    assert.equal(texts(sock).length, before, 'he is shown nothing')
+    const notice = await http('POST', '/drafts', { items: [{ to: 'Book Club', messages: ['x'], reply_to: 'm7' }] })
+    assert.equal(notice.status, 400, 'a system notice in the group: refused too')
+    // m21: a location she shared (no words, not a file): it can be replied to
+    const place = await http('POST', '/drafts', { items: [{ to: 'Lena Ortiz', messages: ['see you there'], reply_to: 'm21' }] })
+    assert.equal(place.status, 200, JSON.stringify(place.body))
+    // m6: a document someone sent in the group
+    const toFile = await http('POST', '/drafts', { items: [{ to: 'Book Club', messages: ['thanks for this'], reply_to: 'm6' }] })
+    assert.equal(toFile.status, 200, JSON.stringify(toFile.body))
   } finally { await bridge.stop() }
 })
 

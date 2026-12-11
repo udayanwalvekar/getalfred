@@ -117,7 +117,7 @@ test('every rule the channel instructions used to carry reaches the session thro
     ['browser', '## A browser of your own'],
     ['browser', '**Anything that submits, buys, books or posts for him waits for his explicit yes to exactly that.**'],
     ['talkForMe', '## Talk for me: replying to one person for a few minutes'],
-    ['talkForMe', 'Never `reply` or `send_check` to them during the window.'],
+    ['talkForMe', 'Never `reply` to them during the window.'],
     ['addons', '## Build your own feature: add-ons'],
     ['addons', '**You never switch an add-on on, and never edit one yourself.**'],
     ['agents', '## His other agents'],
@@ -200,9 +200,9 @@ test('end to end over MCP stdio: the real channel process, as Claude Code runs i
     assert.ok(caps.experimental?.['claude/channel'], 'declares the channel capability')
     assert.match(client.getInstructions() ?? '', /Message yourself/)
     const tools = await client.listTools()
-    // talk for me is off by default: its tools are not offered; build your own feature is on by default: its tools are
-    assert.equal(tools.tools.length, TOOLS.filter(t => !['talk_for_me_reply', 'talk_for_me_status'].includes(t.name)).length)
-    assert.ok(['addon_ready', 'my_features'].every(n => tools.tools.some(t => t.name === n)))
+    // every part is on by default (0.6.0): every tool is offered, talk for me's and build your own feature's too
+    assert.equal(tools.tools.length, TOOLS.length)
+    assert.ok(['addon_ready', 'my_features', 'talk_for_me_reply', 'talk_for_me_status'].every(n => tools.tools.some(t => t.name === n)))
 
     await tick(300) // let the channel take its starting cursor
     sock.emit('messages.upsert', { type: 'notify', messages: [selfMsg('IN1', 'has anyone discussed ORM agencies?')] })

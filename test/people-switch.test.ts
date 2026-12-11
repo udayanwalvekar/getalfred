@@ -1,5 +1,6 @@
-// People notes in the chat: off by default; "turn on people notes" says what the first read costs in plain words and
-// that it happens tonight; the nightly job tells him through the bridge only while the part is on.
+// People notes in the chat: on for a new install since 0.6.0 (the welcome says so, test/product.test.ts); for an
+// install that has them off, "turn on people notes" says what the first read costs in plain words and that it happens
+// tonight; the nightly job tells him through the bridge only while the part is on.
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -9,10 +10,10 @@ import { selfMsg, startBridge, until } from './helpers.ts'
 
 const texts = (sock: any) => sock.toSelf().map((m: any) => m.content.text as string)
 
-test('people notes: off by default; turning them on says the cost and "tonight"; the ready notice only while on', async () => {
-  assert.equal(DEFAULTS.features.people, false)
+test('people notes: on for a new install; with them off, turning them on says the cost and "tonight"; the ready notice only while on', async () => {
+  assert.equal(DEFAULTS.features.people, true, 'on by default since 0.6.0')
   assert.deepEqual(parseSwitch('turn on people notes'), { feature: 'people', on: true })
-  const { bridge, sock, http } = await startBridge({ deps: { historyReady: () => true } })
+  const { bridge, sock, http } = await startBridge({ deps: { historyReady: () => true, features: { ...DEFAULTS, features: { ...DEFAULTS.features, people: false } } } })
   try {
     assert.equal((await http('POST', '/people/notice', { text: 'Your people notes are ready.' })).status, 403, 'off: the job cannot message him')
     sock.emit('messages.upsert', { type: 'notify', messages: [selfMsg('P1', 'turn on people notes')] })

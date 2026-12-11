@@ -56,7 +56,7 @@ export const SKILL_LINES: Record<Feature, string> = {
   browser: 'a browser of its own on this Mac (its own profile, never their everyday logins), to look things up and fill in pages',
   agents: '"what are my agents doing?": their Claude Code, Codex and Antigravity (Gemini) chats on this Mac, Gemini CLI and Cursor CLI open in Terminal, and A2A agents they connected, one line each, and passing one a message',
   agentPings: 'a ping when one of their Claude Code, Codex or Antigravity chats finishes a long job or waits for them',
-  a2aGateway: 'Alfred speaks the agent-to-agent (A2A) protocol on this Mac; by default only Alfred uses it: their agents (you too) can talk to Alfred, not to each other through it (see "Alfred over A2A" below)',
+  a2aGateway: 'Alfred speaks the agent-to-agent (A2A) protocol on this Mac: their agents (you too) can talk to Alfred (see "Alfred over A2A" below)',
   agentRelay: 'their agents can reach each other through Alfred\'s A2A address too (agents can over-communicate, so each keeps to a small talk budget)',
   reactions: 'an emoji on every message, so they know it was heard',
   talker: 'a quick answer in a second, while the real work runs',

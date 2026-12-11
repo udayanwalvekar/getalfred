@@ -201,6 +201,79 @@ export function leadingYes(text: string, names: Iterable<string> = []): Verdict 
   return v
 }
 
+/**
+ * The first word of what follows the yes says he is taking it back or correcting it ("Yes. But ...", "Send it. Wait",
+ * "Haan. Ruk ja"), or finishes the yes with a who ("Go. To Maya please"). Only the FIRST word: the same words later
+ * in the rest are as often about something else ("Send 1. Also cancel my gym reminder", "Yes. And don't forget the
+ * invoice"). Anything this misses is still not sent: the session reads it.
+ */
+const TAKES_BACK = new Set([
+  'but', 'wait', 'no', 'not', 'dont', 'nah', 'nope', 'hold', 'stop', 'cancel', 'never', 'nvm', 'nevermind', 'scratch',
+  'undo', 'unsend', 'jk', 'kidding', 'lekin', 'par', 'ruk', 'ruko', 'rukna', 'mat', 'nahi', 'nahin',
+  'nai', 'rehne', 'except', 'without', 'instead', 'unless', 'to',
+])
+/** What follows the yes opens with a when ("Send it. After lunch", "Yes. Once she is back", "Send it. EOD"). */
+const WHEN_OPENS = new Set([
+  ...TIME, 'once', 'when', 'whenever', 'until', 'till', 'on', 'around', 'sometime', 'eod', 'tmrw', 'tom', 'tomo', 'baad', 'thodi', 'post', 'abhi',
+])
+const WHEN_OPENS_2 = /^(as soon as|only (when|after|if|once)|right (now|away))\b/
+/** ...but these openings are not a when: they move on to something else ("By the way ...", "After that, build it"), or take
+ *  the yes back ("Not yet, let me check with her first", "Not now": a take-back by its first word, never a time). */
+const NOT_A_WHEN = /^(not (now|yet|today|right now)|by the way|in the meantime|in case|in general|in short|in fact|in other news|at least|at all|next time|next thing|next up|on another note|on a (separate|different|side) note|on that note|on it|after (that|this|which|it)\b|before i forget|once (that|this|it)(s| is)? (done|sent|gone|out)|when (you|u) |post (that|this|it)\b|day (before|after)|week(s)? (ago|back))/
+/** Hesitations in front of it ("Actually wait", "Hmm no"); alone they are a doubt ("Yes. Hmm"). Not "and"/"also": those add something else. */
+const HESITATES = new Set(['actually', 'oh', 'hmm', 'hm', 'umm', 'um', 'uh', 'well', 'ok', 'okay', 'arre', 'acha', 'accha', 'ugh', 'shit', 'oops'])
+/** The same, in two words ("Yes. One sec", "Send it. Hang on", "Yes. Let me read it"). */
+const TAKES_BACK_2 = /^(one (sec|second|min|minute|moment)|hang on|hold on|give me|let me|lemme|on second|second thoughts?|thoda ruk|ek min|ek minute|ek second)\b/
+/** With several wordings up and none picked in the yes: what follows may still be choosing one. */
+const CHOOSING = new Set(['which', 'option', 'options', 'either', 'better', 'best', 'both', 'version', 'versions', 'wording', 'wordings', 'latter', 'former', 'other', 'doosra', 'dusra', 'pehla', 'top', 'bottom'])
+
+export type OpeningYes = {
+  v: Extract<Verdict, { kind: 'approve' }>
+  /** the sentence that is the yes ("Send 1") and everything after it */
+  head: string; rest: string
+  /** what follows takes the yes back, corrects it, or finishes it with a who or a which: never his yes */
+  changed: boolean
+  /** what follows says when ("Send it. Tomorrow morning", "Yes. After lunch", "Send it. At 6"): the same words go up with that time */
+  timed: boolean
+  /** ...and that when is now ("Send it. Right now"): the same words may go up with no send time */
+  now: boolean
+}
+
+/**
+ * His message opens with a clear yes or a pick as a sentence of its own, then goes on: "Send 1. Do you have the
+ * ability to reply to a specific message like I have here" (10 Dec 2026, on the first user's own assistant: no yes was kept for that one, and he was
+ * asked twice more). The bridge NEVER sends on such a message by itself: what follows is free text, and only a
+ * reader can tell "Do you have the ability to reply..." (something else) from "Say thanks at the end" (a change).
+ * It keeps the yes for the session, which reads all of it and finishes the send on that same yes
+ * (send_check_again), so he is not asked again. `changed`: the rest plainly takes it back or finishes it another
+ * way; then it is not kept as a yes at all.
+ * `bare`: a pick alone may open it ("2. Also ..."), only when there are numbered wordings to pick from.
+ * `options`: several wordings are up.
+ * Null: it does not open with a yes.
+ */
+export function openingYes(text: string, names: Iterable<string> = [], o: { bare?: boolean; options?: boolean } = {}): OpeningYes | null {
+  const m = /^([^.!?\n]+)[.!\n]+\s*(\S[\s\S]*)$/.exec(String(text ?? '').trim())
+  if (!m) return null
+  const v = classify(m[1]!, names)
+  if (v.kind !== 'approve' || v.strength === 'ack') return null
+  if (v.bare && !o.bare) return null
+  const rest = normalize(m[2]!).split(' ').filter(Boolean)
+  if (!rest.length) return null
+  // "Actually wait" / "Hmm no": what counts is the first word after the hesitation; a hesitation alone is a doubt
+  while (rest.length && HESITATES.has(rest[0]!)) rest.shift()
+  if (!rest.length) return { v, head: m[1]!.trim(), rest: m[2]!.trim(), changed: true, timed: false, now: false }
+  const line = rest.join(' ')
+  // a when: it opens the rest, or the rest is a few words with a time in them ("6 pm", "this evening please")
+  const timed = !NOT_A_WHEN.test(line) && (WHEN_OPENS.has(rest[0]!) || WHEN_OPENS_2.test(line)
+    || (rest.length <= 4 && rest.some(w => TIME.has(w) || /^\d/.test(w)))
+    // "now" opens many sentences ("Now the deck please"): a when only in a word or two ("Now", "Today please")
+    || (rest.length <= 2 && rest.some(w => NOW_WORDS.has(w) || TODAY_WORDS.has(w))))
+  const changed = !timed && (TAKES_BACK.has(rest[0]!) || TAKES_BACK_2.test(line)
+    || (!!o.options && v.pick == null && rest.some(w => w in PICKS || CHOOSING.has(w))))
+  const now = timed && (NOW_WORDS.has(rest[0]!) || /^right (now|away)\b/.test(line))
+  return { v, head: m[1]!.trim(), rest: m[2]!.trim(), changed, timed, now }
+}
+
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
 export function newCode(rand: () => number = Math.random): string {
   let c = ''

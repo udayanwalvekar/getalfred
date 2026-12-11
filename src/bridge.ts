@@ -25,11 +25,11 @@ import { type Draft, type DraftItem, type FileInfo, type HeldRow, Store, type Se
 import { Board, type Snapshot, progressLine, renderBoard } from './lib/board.ts'
 import { type Route, type Talk, type TalkOut, claimsSend, isStop } from './lib/talker.ts'
 import { ReminderError, Reminders, parseAt, renderReminders, sayWhen } from './lib/reminders.ts'
-import { History, HistoryError } from './lib/history.ts'
+import { History, HistoryError, type MediaFetch } from './lib/history.ts'
 import {
   BRIDGE_MARK, CLAIM_MS, DraftError, PASSED_MS, SEEN_MS, SEND_MARK, TERMINAL_SESSION, WAIT_MS, WHICH_MS, approveTerminal, buildItems, buildOptions,
   cancelScheduled, claimNew, claimWaiting, createDraft, executeDraft, lapse, namesOf, plain, readAnswer, readTerminalAnswer, renderPreview, renderReport, terminalClaim,
-  renderScheduled, renderTerminal, renderWhich, summaryOf, terminalOrigin, waitingChecks, wordsOf, isPhone, isTerminal, phoneOrigin,
+  renderScheduled, renderTerminal, renderWhich, sameWaiting, exactKey, summaryOf, terminalOrigin, waitingChecks, wordsOf, isPhone, isTerminal, phoneOrigin,
   type Ctx, type Outcome, type Sender, type Unclaimed, type Which,
 } from './lib/drafts.ts'
 import { transcribe } from './lib/transcribe.ts'
@@ -75,6 +75,8 @@ const STUCK_SEND_RELEASE_MS = 5 * 60_000
 const MAX_PICKS_IN_FLIGHT = 3
 /** a request still running after this gets a clear 504 (the channel's own timeout is 90 s) */
 const REQUEST_DEADLINE_MS = 75_000
+/** get_media may copy, then download a file WhatsApp on this Mac never downloaded, then transcribe a voice note (the channel waits 240 s) */
+const MEDIA_DEADLINE_MS = 230_000
 const SLOW_REQUEST_MS = 5_000
 const STALL_LOG_MS = 2_000
 const FILE_READ_TIMEOUT_MS = 30_000
@@ -150,6 +152,8 @@ export type TalkTimings = {
   greetWaitMs: number
   /** the longest his message waits for a quoted voice note's transcript */
   quotedVoiceMaxMs?: number
+  /** the longest get_media waits for a file WhatsApp on this Mac never downloaded */
+  fetchMediaMaxMs?: number
 }
 export const TALK_TIMINGS: TalkTimings = {
   burstMs: 1500, slowMs: 7000, steerWaitMs: 12_000, holdMaxMs: 5 * 60_000, pumpMs: 1000,
@@ -235,7 +239,7 @@ export type BridgeDeps = {
   /** create a connected-or-connecting WhatsApp socket */
   makeSocket: () => Promise<SockLike>
   /** download the media of an inbound message */
-  downloadMedia?: (raw: any, sock: SockLike) => Promise<Buffer>
+  downloadMedia?: (raw: any, sock: SockLike | null) => Promise<Buffer>
   history?: History | null
   transcribe?: (path: string) => Promise<string | null>
   now?: () => number
@@ -414,6 +418,9 @@ export class Bridge {
     this.t = { ...TALK_TIMINGS, ...(d.timings ?? {}) }
     // "me" in any chat argument = his own "Message yourself" chat, found from his own WhatsApp ids.
     d.history?.setSelf(() => this.me ? [`${this.me.phone}@s.whatsapp.net`, ...(this.me.lid ? [`${this.me.lid}@lid`] : [])] : [])
+    // get_media for a file WhatsApp on this Mac never downloaded: this bridge's link fetches it (ported from the first
+    // user's assistant, 9 Dec 2026: a photo from his accountant could not be opened)
+    if (this.d.history && this.d.downloadMedia) this.d.history.fetcher = m => this.fetchHistoryMedia(m)
     this.closeStuckDrafts()
     this.dropParkedSends()
     this.schedulePump() // messages still held from before a restart
@@ -517,7 +524,7 @@ export class Bridge {
     const said = `“${oneLine(message, 300)}”`
     // a refusal with a status other than 200 carries `error`: the session's tool shows that, never a bare "bridge 400"
     const refuse = (text: string, status = 200, deliveryText = text) => ({ status, json: viaA2A || status !== 200 ? { error: text } : { via: 'none', to: a.name, text }, delivery: { state: 'rejected' as const, text: deliveryText } })
-    // over A2A (only once he let agents reach each other through Alfred) he gets a line for it, grouped with others
+    // over A2A (only while agents may reach each other through Alfred) he gets a line for it, grouped with others
     const tellHim = async (line: string): Promise<boolean> => { if (viaA2A) { this.a2aLines.add(caller, line); await this.flushA2ALines() } return true }
     if (a.kind === 'claude') {
       if (!viaA2A) return { json: { via: 'SendMessage', to: a.address, text: `${a.name} is a Claude Code session: send it with your SendMessage tool, to: "${a.address}".` }, delivery: { state: 'rejected', text: '' } }
@@ -680,8 +687,9 @@ export class Bridge {
     const due = join(this.d.stateDir, WELCOME_DUE)
     if (existsSync(due)) {
       rmSync(due, { force: true }) // first: a restart mid-welcome must not say it twice
+      const first = !this.store.getMeta('welcomed') // a re-link (repair, a logged-out phone) is welcomed again, but nothing is "tonight" then
       this.store.setMeta('welcomed', new Date(this.now()).toISOString())
-      for (const m of welcomeMessages(firstName(raw?.pushName), this.settings)) await this.sendSelf(m, undefined, 'msg', true, 'notice')
+      for (const m of welcomeMessages(firstName(raw?.pushName), this.settings, { historyReady: this.d.historyReady?.(), first })) await this.sendSelf(m, undefined, 'msg', true, 'notice')
       log('welcomed', {})
       if (isGreeting(text)) return this.consume(ev, 'welcome')
       return false // a real ask that came first still goes to the session
@@ -872,12 +880,13 @@ export class Bridge {
     // 1) Is this his answer to a send check? Decided here, never by the session.
     const prevAt = Number(this.store.getMeta('his_last_at') ?? 0) || 0 // what the session said since then is what he is answering
     this.store.setMeta('his_last_at', String(this.now()))
+    this.store.setMeta('his_last_id', ev.id) // what his latest yes approved is never put up to him again (draft)
     // 0b) Talk for me: "talk for me with Sam for 10 min", "end talk for me", and "stop" while it is on. Only he starts,
     // moves or ends a window, and only here (before a waiting send check could take "stop" as a no: stopping replies
     // to another person comes first).
     if (this.on('talkForMe') && !ev.extracted.forwarded && !ev.extracted.quoted && await this.onTalkWords(ev.text, ev, raw)) return
-    const asAnswer = (text: string) => ({
-      id: ev.id, ts: ev.ts, text, forwarded: ev.extracted.forwarded, quotedId: ev.extracted.quoted?.id, quotedText: ev.extracted.quoted?.text,
+    const asAnswer = (text: string, spoken = false) => ({
+      id: ev.id, ts: ev.ts, text, forwarded: ev.extracted.forwarded, quotedId: ev.extracted.quoted?.id, quotedText: ev.extracted.quoted?.text, ...(spoken ? { spoken } : {}),
     })
     // A voice note has no text yet: it is read as an answer once it has been transcribed (below).
     const voice = !ev.text.trim() && (ev.extracted.mediaType === 'ptt' || ev.extracted.mediaType === 'audio')
@@ -887,6 +896,7 @@ export class Bridge {
       outcome = readAnswer(this.store, asAnswer(ev.text), this.checkCtx(prevAt))
       if (await this.settled(outcome, ev.id, raw)) return
       this.afterUnsettled(outcome)
+      if (outcome.kind === 'none' && outcome.askWhich) await this.askWhich('send', outcome.askWhich)
     }
 
     // 1b) "stop": a bridge word like "go", decided here without any model.
@@ -913,12 +923,13 @@ export class Bridge {
       if (voice && checks) {
         const said = payload.transcript && !ev.extracted.forwarded ? String(payload.transcript) : ''
         if (said && normalize(said) !== 'go') {
-          outcome = readAnswer(this.store, asAnswer(said), this.checkCtx(prevAt))
+          outcome = readAnswer(this.store, asAnswer(said, true), this.checkCtx(prevAt))
           if (await this.settled(outcome, ev.id, raw)) return
         } else if (said && waitingChecks(this.store).length) {
           outcome = { kind: 'none', yesLike: true, note: `he said "${said.slice(0, 40)}" in a voice note while this is waiting for his yes: ${waitingChecks(this.store).map(summaryOf).join('; ')}. It was NOT sent: a lone spoken "go" is one sound away from "no", so the bridge does not send on it. Ask him in one short line to say or type yes.` }
         }
         this.afterUnsettled(outcome)
+        if (outcome.kind === 'none' && outcome.askWhich) await this.askWhich('send', outcome.askWhich)
       }
     }
     // A yes (or no) about a send that the bridge could NOT use keeps the plain 👀 and gets no quick line:
@@ -2036,6 +2047,13 @@ export class Bridge {
     return text
   }
 
+  /** More than one message is waiting and his word did not say which: one question, one word answers it. */
+  private async askWhich(verb: 'send' | 'drop', drafts: Draft[]): Promise<void> {
+    const ids = await this.sendSelf(renderWhich(verb, drafts), undefined, 'which', true).catch(() => null)
+    if (ids) this.store.setMeta('which', JSON.stringify({ verb, codes: drafts.map(d => d.code), at: this.now(), msgIds: ids } satisfies Which))
+    log('draft_which', { n: drafts.length, verb })
+  }
+
   private async onOutcome(outcome: Exclude<Outcome, { kind: 'none' }>, raw: any): Promise<void> {
     if (outcome.kind === 'go') {
       this.reactSelf(raw.key, '✅').catch(() => {})
@@ -2047,10 +2065,7 @@ export class Bridge {
       await this.sendSelf(text, undefined, 'msg', true).catch(() => {})
       for (const d of outcome.drafts) this.store.enqueue('draft_result', { code: d.code, cancelled: true, summary: `${text}\n${this.resultNote(d.code)}` })
     } else if (outcome.kind === 'which') {
-      // More than one message is waiting and his word did not say which: one question, one word answers it.
-      const ids = await this.sendSelf(renderWhich(outcome.verb, outcome.drafts), undefined, 'which', true).catch(() => null)
-      if (ids) this.store.setMeta('which', JSON.stringify({ verb: outcome.verb, codes: outcome.drafts.map(d => d.code), at: this.now(), msgIds: ids } satisfies Which))
-      log('draft_which', { n: outcome.drafts.length, verb: outcome.verb })
+      await this.askWhich(outcome.verb, outcome.drafts)
     } else {
       await this.sendSelf(`${SEND_MARK} ${outcome.text}`, undefined, 'msg', true).catch(() => {})
       this.store.enqueue('draft_result', { rejected: true, summary: `${outcome.text}\n${TOLD}` })
@@ -2076,6 +2091,27 @@ export class Bridge {
       log('media_failed', { error: String((e as Error)?.message ?? e) })
       return { mediaError: 'could not download' }
     }
+  }
+
+  /**
+   * A file from his history that WhatsApp on this Mac never downloaded, by the key the Mac's database keeps.
+   * The same download as a live message's file (an expired link asks the sender's phone to upload it again);
+   * nothing is sent to anyone and nothing is marked read. At most FETCH_MEDIA_MAX_MS.
+   */
+  private async fetchHistoryMedia(m: MediaFetch): Promise<Buffer> {
+    const field = ({ image: 'imageMessage', video: 'videoMessage', gif: 'videoMessage', 'voice note': 'audioMessage', document: 'documentMessage', sticker: 'stickerMessage' } as Record<string, string>)[m.kind]
+    if (!field || !this.d.downloadMedia) throw new Error('download unavailable')
+    const content: Record<string, unknown> = { mediaKey: m.mediaKey, url: m.url ?? (m.directPath ? `https://mmg.whatsapp.net${m.directPath}` : undefined) }
+    if (m.directPath) content.directPath = m.directPath
+    if (m.mime) content.mimetype = m.mime
+    if (m.kind === 'gif') content.gifPlayback = true
+    if (m.kind === 'voice note') content.ptt = true
+    const raw = { key: m.key, message: { [field]: content } }
+    let timer: NodeJS.Timeout | undefined
+    const late = new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new Error('took too long')), this.t.fetchMediaMaxMs ?? FETCH_MEDIA_MAX_MS); timer.unref() })
+    try {
+      return await Promise.race([this.d.downloadMedia(raw, this.sock), late])
+    } finally { clearTimeout(timer) }
   }
 
   /** quotedVoice, but his message never waits more than QUOTED_VOICE_MAX_MS for it: then the plain label goes. */
@@ -2481,7 +2517,8 @@ export class Bridge {
         let kind: string | undefined
         try { kind = this.d.history!.messageKey(it.forward).media } catch { /* buildItems says what is wrong */ }
         if (kind && ['image', 'video', 'document', 'gif'].includes(kind)) {
-          try { media.set(it.forward, await this.fileInfo((await this.d.history!.media(it.forward)).path, true)) } catch { /* not on this Mac: buildItems says so */ }
+          // only a file WhatsApp on this Mac has: never a download (and a request to the sender's phone) before his yes
+          try { media.set(it.forward, await this.fileInfo((await this.d.history!.media(it.forward, { fetch: false })).path, true)) } catch { /* not on this Mac: buildItems says so */ }
         }
       }
     }
@@ -2589,6 +2626,30 @@ export class Bridge {
       const built = buildItems(items, this.d.history, await this.prepare(items))
       const options = buildOptions(built, more.alternatives)
       this.refuseRepeatedGroup(built)
+      // Exactly this went (or was approved for its time) a moment ago, on the yes in his latest message: putting it
+      // up again would ask him to approve what he has just approved (10 Dec 2026 on the first user's own assistant:
+      // send_check_again, then the same words as a new check). Nothing is shown and nothing is sent. Only while that
+      // yes is his latest word and minutes old; compared on everything that goes, so another emoji, another message or
+      // one that failed is not "this".
+      const lastId = this.store.getMeta('his_last_id')
+      const lastAt = Number(this.store.getMeta('his_last_at') ?? 0) || 0
+      const gone = lastId && this.now() - lastAt <= CLAIM_MS
+        ? this.store.approvedBy(lastId).find(g => !g.origin && [built, ...(options ?? [])].some(o => exactKey(o) === exactKey(g.items))) : undefined
+      if (gone) throw new DraftError(`exactly this ${gone.status === 'scheduled' ? 'was approved' : 'went'} a moment ago on the yes in his last message (${summaryOf(gone)}), and he has been told. Nothing was put up: he would be asked to approve the same thing twice. If he asks for it to go a second time, put it up then`)
+      // The very thing that is waiting, put up again right after a yes of his the bridge kept: it goes on that yes.
+      if (u && !u.retime) {
+        const w = sameWaiting(this.store, built, options, sendAt, u.pick)
+        const out = w ? claimWaiting(this.store, w, u, this.now()) : null
+        if (w && out?.kind === 'go') {
+          this.setUnclaimed(null) // one yes, one send
+          log('draft_on_earlier_yes', { ok: true, waiting: true, again: true })
+          const told = out.scheduled.length ? await this.tellScheduled(out.scheduled[0]!) : await this.sendApproved(out.approved[0]!)
+          this.wake()
+          const later = !!out.scheduled.length
+          const preview = `CORRECTION: this was NOT held for another yes. It is exactly what was waiting, and he had said yes, so the bridge ${later ? 'approved' : 'sent'} it on that yes. He has been told: ${told}`
+          return { code: w.code, preview, told, sent: !later, scheduled: later, ...(sendAt ? { sendAt, when: sayWhen(sendAt, this.now()) } : {}) }
+        }
+      }
       if (u && !options) {
         // Everything the claim rests on comes from the bridge's own record of his chat, never from the session.
         const now = this.now()
@@ -2599,8 +2660,13 @@ export class Bridge {
           turn: this.store.shownBetween(since, u.at, 'session'),
           ask: [...this.store.shownBetween(since - 10 * 60_000, u.at + 1, 'him').map(l => l.text), u.text],
           readThisTurn: new Set([...this.readAt].filter(([, at]) => at >= since && now - at < READ_RECENT_MS).map(([ref]) => ref)),
-          sameWasWaiting: !!t && waitingChecks(this.store).some(w => !w.options && w.items.length === 1 && w.items[0]!.kind === 'text' && !w.items[0]!.quote && w.items[0]!.chatRef === t.chatRef && same(w.items[0]!.messages, t.messages) && u.ts > Math.floor((w.firstPreviewAt ?? w.previewAt ?? Infinity) / 1000)),
+          // (with several wordings waiting: the one his yes picked, or the first, as for "yes")
+          sameWasWaiting: !!t && waitingChecks(this.store).some(w => {
+            const it = (w.options?.length ? w.options[(typeof u.pick === 'number' ? u.pick : 1) - 1] : w.items) ?? []
+            return u.pick !== 'all' && it.length === 1 && it[0]!.kind === 'text' && !it[0]!.quote && it[0]!.chatRef === t.chatRef && same(it[0]!.messages, t.messages) && u.ts > Math.floor((w.firstPreviewAt ?? w.previewAt ?? Infinity) / 1000)
+          }),
           alreadyGoing: !!t && this.store.alreadyGoing(t.chatRef, t.messages, now - 24 * 3600_000),
+          sendAt,
         })
         log('draft_on_earlier_yes', c.ok ? { ok: true } : { ok: false, why: c.why })
         claimed = c.ok
@@ -3206,8 +3272,9 @@ export class Bridge {
       const t0 = Date.now()
       const route = `${req.method} ${(req.url ?? '/').split('?')[0]}`
       const long = route === 'GET /events'
-      const work = long ? this.handle(req, res) : withDeadline(this.handle(req, res), REQUEST_DEADLINE_MS,
-        () => new BridgeError(504, `bridge took over ${REQUEST_DEADLINE_MS / 1000} s on ${route}`))
+      const deadline = route === 'GET /history/media' ? MEDIA_DEADLINE_MS : REQUEST_DEADLINE_MS
+      const work = long ? this.handle(req, res) : withDeadline(this.handle(req, res), deadline,
+        () => new BridgeError(504, `bridge took over ${deadline / 1000} s on ${route}`))
       work.catch(e => {
         const status = e instanceof BridgeError ? e.status : 500
         if (status >= 500) log('http_error', { route, status, error: String(e?.message ?? e).slice(0, 300) })
@@ -3783,6 +3850,10 @@ async function readJson(req: IncomingMessage): Promise<any> {
 }
 /** the longest his message waits while a voice note he quoted is fetched and transcribed */
 const QUOTED_VOICE_MAX_MS = 25_000
+/** get_media of a file never downloaded on this Mac: the whole download, with a re-upload by the sender's phone */
+const FETCH_MEDIA_MAX_MS = 75_000
+/** how long the sender's phone gets to upload an expired file again */
+const REUPLOAD_MAX_MS = 45_000
 
 /** A voice note or other audio. */
 function isVoiceType(t: unknown): boolean {
@@ -3853,12 +3924,32 @@ async function realSocketFactory(sessionDir: string, onQr?: (qr: string) => void
   }
 }
 
-async function realDownload(raw: any, sock: SockLike): Promise<Buffer> {
+type Download = (raw: any) => Promise<Buffer>
+const baileysDownload: Download = async raw => {
   const baileys: any = await import('@whiskeysockets/baileys')
-  const pino = (await import('pino')).default
-  return baileys.downloadMediaMessage(raw, 'buffer', {}, {
-    logger: pino({ level: 'silent' }), reuploadRequest: (sock as any).updateMediaMessage,
-  })
+  return baileys.downloadMediaMessage(raw, 'buffer', {})
+}
+
+/**
+ * A message's file. Gone from WhatsApp's servers (404/410), or the link's signature has expired (403, after a
+ * few weeks): ask the sender's phone to upload it again (Baileys' media retry: a server-error receipt for that
+ * message, no message and nothing shown to anyone, nothing marked read), then download from the new path.
+ * Baileys waits for the phone's answer without a limit, so this gives it `reuploadMaxMs`.
+ */
+export async function realDownload(raw: any, sock: SockLike | null, download: Download = baileysDownload, reuploadMaxMs = REUPLOAD_MAX_MS): Promise<Buffer> {
+  try {
+    return await download(raw)
+  } catch (e: any) {
+    const status = e?.output?.statusCode ?? e?.status
+    const update = (sock as any)?.updateMediaMessage
+    if (![403, 404, 410].includes(status) || typeof update !== 'function') throw e
+    let timer: NodeJS.Timeout | undefined
+    const late = new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new Error(`the sender's phone did not upload it again in time (WhatsApp's server answered ${status})`)), reuploadMaxMs); timer.unref() })
+    try {
+      const fresh = await Promise.race([update.call(sock, raw), late])
+      return await download(fresh ?? raw)
+    } finally { clearTimeout(timer) }
+  }
 }
 
 /**
@@ -4051,7 +4142,7 @@ async function ensurePeopleJob(): Promise<void> {
 }
 
 /**
- * The A2A address's port and token, or nothing while the part is off (the default): then there is no server, and no
+ * The A2A address's port and token, or nothing while the part is off: then there is no server, and no
  * token file is made either. Switching it on restarts the bridge, which makes the token then.
  */
 export function gatewayDeps(s: KitSettings, stateDir: string, bridgePort: number): { port: number; token: string } | undefined {

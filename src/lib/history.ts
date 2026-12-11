@@ -8,7 +8,8 @@
 import { PRODUCT, RUN } from './product.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -38,10 +39,10 @@ export type Msg = {
   at: string
   from: string // "me" or a display name
   text: string
-  /** true = WhatsApp on this Mac has the photo/video/voice note/document: get_media can fetch it */
+  /** true = the message has a photo/video/voice note/document that get_media can fetch (from this Mac, or from WhatsApp with the key the Mac keeps) */
   file?: boolean
 }
-/** A message's file, copied out of WhatsApp's folder by the history helper into the bridge's own folder. */
+/** A message's file, copied out of WhatsApp's folder by the history helper (or downloaded with the key WhatsApp on this Mac keeps) into the bridge's own folder. */
 export type MediaResult = { ref: string; kind: string; path: string; title?: string; transcript?: string; transcriptError?: string }
 export type ResolvedChat = { ref: string; name: string; jid: string; isGroup: boolean }
 
@@ -91,6 +92,65 @@ function kindOf(t: number): ChatInfo['kind'] {
 
 /** Message types that carry a file, and what to call them. */
 const MEDIA_KIND: Record<number, string> = { 1: 'image', 2: 'video', 3: 'voice note', 8: 'document', 11: 'gif', 15: 'sticker' }
+
+/** What the bridge's live WhatsApp link needs to download a file WhatsApp on this Mac never downloaded. */
+export type MediaFetch = {
+  kind: string
+  /** the 32-byte file key */
+  mediaKey: Buffer
+  url?: string
+  directPath?: string
+  mime?: string
+  /** the message's WhatsApp key: needed only to ask the sender's phone to upload it again */
+  key: { remoteJid: string; id: string; fromMe: boolean; participant?: string }
+}
+export type MediaFetcher = (m: MediaFetch) => Promise<Buffer>
+const MAX_FETCH_BYTES = 100 * 1024 * 1024
+
+/** The bytes of length-delimited field `n` of a protobuf message (WhatsApp keeps media keys and paths this way). */
+export function pbBytes(buf: Buffer, n: number): Buffer | null {
+  let i = 0
+  const varint = (): number => {
+    let v = 0, mul = 1, c: number
+    do {
+      if (i >= buf.length) throw new Error('truncated')
+      c = buf[i++]!; v += (c & 0x7f) * mul; mul *= 128
+    } while (c & 0x80)
+    return v
+  }
+  try {
+    while (i < buf.length) {
+      const k = varint(), f = Math.floor(k / 8), w = k % 8
+      if (w === 0) varint()
+      else if (w === 1) i += 8
+      else if (w === 5) i += 4
+      else if (w === 2) {
+        const len = varint()
+        if (i + len > buf.length) return null
+        if (f === n) return buf.subarray(i, i + len)
+        i += len
+      } else return null
+    }
+  } catch { return null }
+  return null
+}
+
+const EXT_BY_MIME: Record<string, string> = {
+  'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif', 'image/heic': '.heic',
+  'video/mp4': '.mp4', 'video/quicktime': '.mov', 'audio/ogg': '.opus', 'audio/mpeg': '.mp3', 'audio/mp4': '.m4a', 'audio/aac': '.aac',
+  'application/pdf': '.pdf', 'text/csv': '.csv', 'text/plain': '.txt', 'application/zip': '.zip',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx',
+}
+/** The name ending for a fetched file: from the document's own name, else its type. Only plain endings. */
+function fetchedExt(kind: string, mime?: string, title?: string): string {
+  const fromTitle = kind === 'document' && title ? /\.([A-Za-z0-9]{1,8})$/.exec(title)?.[0] : undefined
+  if (fromTitle) return fromTitle.toLowerCase()
+  const fromMime = mime ? EXT_BY_MIME[mime.split(';')[0]!.trim().toLowerCase()] : undefined
+  if (fromMime) return fromMime
+  return ({ image: '.jpg', video: '.mp4', gif: '.mp4', 'voice note': '.opus', sticker: '.webp' } as Record<string, string>)[kind] ?? '.bin'
+}
 
 const TYPE_LABEL: Record<number, string> = {
   1: '[image]', 2: '[video]', 3: '[voice note]', 4: '[contact]', 5: '[location]',
@@ -233,6 +293,12 @@ export class History {
   private onEvent: (event: string, data: Record<string, unknown>) => void
   private transcriber: (path: string) => Promise<string | null>
   private transcribing = new Map<string, Promise<string | null>>()
+  /** Set by the bridge once it runs: downloads a file WhatsApp on this Mac never downloaded, over the bridge's own WhatsApp link. */
+  fetcher: MediaFetcher | null = null
+  /** One download per message: a second ask while the first is on its way waits for it (one retry request to the phone at most). */
+  private fetching = new Map<number, Promise<string>>()
+  /** the copy we read has ZWAMEDIAITEM's download columns (every WhatsApp for Mac seen so far; checked so an older one still reads) */
+  private keyCol = new WeakMap<DatabaseSync, boolean>()
   /** his own WhatsApp ids ("<number>@s.whatsapp.net", "<lid>@lid"), from the bridge once it is connected */
   private selfJids: () => string[] = () => []
 
@@ -345,6 +411,18 @@ export class History {
     this.db = null
   }
 
+  /** "the message's file can be downloaded": WhatsApp on this Mac keeps its key (a file it never downloaded has one too) */
+  private get hasKeyExpr(): string {
+    const db = this.open()
+    let has = this.keyCol.get(db)
+    if (has == null) {
+      const cols = new Set((db.prepare('PRAGMA table_info(ZWAMEDIAITEM)').all() as any[]).map(c => String(c.name)))
+      has = ['ZMEDIAKEY', 'ZMEDIAURL', 'ZMETADATA', 'ZVCARDNAME', 'ZVCARDSTRING', 'ZFILESIZE'].every(c => cols.has(c))
+      this.keyCol.set(db, has)
+    }
+    return has ? 'mi.ZMEDIAKEY IS NOT NULL' : '0'
+  }
+
   private senderExpr = `
     CASE WHEN m.ZISFROMME=1 THEN 'me'
          WHEN s.ZSESSIONTYPE=0 THEN COALESCE(s.ZPARTNERNAME,'them')
@@ -360,7 +438,7 @@ export class History {
     const text = msgText(r)
     const t = Number(r.type)
     const m: Msg = { ref: `m${r.pk}`, chat: r.chat ?? '', at: iso(Number(r.date))!, from: r.sender, text }
-    if (r.mediaPath && MEDIA_KIND[t]) m.file = true
+    if ((r.mediaPath || r.hasKey) && MEDIA_KIND[t]) m.file = true
     return m
   }
 
@@ -525,7 +603,7 @@ export class History {
     const limit = Math.max(1, Math.min(opts.limit ?? 40, 300))
     const rows = db.prepare(`
       SELECT m.Z_PK pk, s.ZPARTNERNAME chat, m.ZMESSAGEDATE date, m.ZTEXT text, m.ZMESSAGETYPE type,
-             mi.ZMEDIALOCALPATH mediaPath, mi.ZTITLE title, ${this.senderExpr} sender
+             mi.ZMEDIALOCALPATH mediaPath, ${this.hasKeyExpr} hasKey, mi.ZTITLE title, ${this.senderExpr} sender
       ${this.msgJoins}
       WHERE m.ZCHATSESSION = ? ${older.sql}
       ORDER BY m.ZMESSAGEDATE DESC, m.Z_PK DESC LIMIT ?`).all(chatPk, ...older.args, limit + 1) as any[]
@@ -553,7 +631,7 @@ export class History {
     args.push(...older.args, Math.max(1, Math.min(opts.limit ?? 50, 300)))
     const rows = db.prepare(`
       SELECT m.Z_PK pk, s.ZPARTNERNAME chat, m.ZMESSAGEDATE date, m.ZTEXT text, m.ZMESSAGETYPE type,
-             mi.ZMEDIALOCALPATH mediaPath, mi.ZTITLE title, ${this.senderExpr} sender
+             mi.ZMEDIALOCALPATH mediaPath, ${this.hasKeyExpr} hasKey, mi.ZTITLE title, ${this.senderExpr} sender
       ${this.msgJoins}
       WHERE ${where.join(' AND ')} ${older.sql}
       ORDER BY m.ZMESSAGEDATE DESC, m.Z_PK DESC LIMIT ?`).all(...args) as any[]
@@ -600,9 +678,11 @@ export class History {
   /**
    * A message's photo, video, sticker, document or voice note, read-only. WhatsApp's own folder is
    * opened only by the history helper (never by the bridge: that is a macOS pop-up), which copies
-   * the one file into the bridge's folder. Voice notes come with a transcript made on this Mac.
+   * the one file into the bridge's folder. A file WhatsApp on this Mac never downloaded (or has since removed)
+   * is downloaded over the bridge's own WhatsApp link with the key the Mac keeps for it (fetchMissing).
+   * Voice notes come with a transcript made on this Mac.
    */
-  async media(msgRef: string): Promise<MediaResult> {
+  async media(msgRef: string, o: { fetch?: boolean } = {}): Promise<MediaResult> {
     const pk = Number(msgRef.trim().replace(/^m/, ''))
     const r = (Number.isInteger(pk) ? this.open().prepare(`
       SELECT m.ZMESSAGETYPE type, mi.ZMEDIALOCALPATH path, mi.ZTITLE title
@@ -613,39 +693,126 @@ export class History {
     const kind = MEDIA_KIND[Number(r.type)]
     if (!kind) throw new HistoryError(`${msgRef} has no photo, video, voice note or document`)
     const rel = String(r.path ?? '')
-    if (!rel) {
-      throw new HistoryError(`WhatsApp on this Mac never downloaded the ${kind} of ${msgRef} (it keeps only files that were opened or auto-downloaded). `
-        + 'He can open that chat in WhatsApp on the Mac and tap the file; then try again.')
-    }
-    if (rel.startsWith('/') || rel.split('/').includes('..') || !/^[\w@.+\- /]+$/.test(rel)) throw new HistoryError(`${msgRef} has an unusual file location; not fetched`)
-    if (!this.viaHelper()) throw new HistoryError(MEDIA_NEEDS_HELPER)
-    const a = await askHelper(this.helperSocket!, `media ${rel}`, this.copyTimeoutMs)
-    if (a.timedOut || a.slow) throw new HistoryError(this.helper?.fda ? HISTORY_HELPER_SLOW : HISTORY_BLOCKED_HELPER)
-    if (a.needsFda) throw new HistoryError(HISTORY_NEEDS_FDA)
-    if (a.denied) throw new HistoryError(HISTORY_DENIED)
-    if (a.missing) throw new HistoryError(`The ${kind} of ${msgRef} is no longer on this Mac (WhatsApp removed its file)`)
-    if (a.tooBig) throw new HistoryError(`The ${kind} of ${msgRef} is too big to fetch (over 100 MB)`)
-    if (a.error || !a.path) throw new HistoryError(`could not fetch the ${kind} of ${msgRef}: ${a.error ?? 'no answer'}`)
-    // The copy must sit in our own folder, nothing else.
-    if (dirname(resolve(a.path)) !== resolve(this.dir) || !existsSync(a.path)) throw new HistoryError('the history helper put the file somewhere this bridge does not read')
-    const out: MediaResult = { ref: `m${pk}`, kind, path: a.path }
+    // `fetch: false` (a forward being put up): only what WhatsApp on this Mac has, never a download before his yes
+    if (!rel && o.fetch === false) throw new HistoryError(`WhatsApp on this Mac never downloaded the ${kind} of ${msgRef}`)
+    const path = rel ? await this.copyFromMac(rel, kind, msgRef, pk, o.fetch !== false) : await this.fetchMissing(pk, kind, msgRef)
+    const out: MediaResult = { ref: `m${pk}`, kind, path }
     if (r.title) out.title = String(r.title)
     if (kind === 'voice note') {
-      const cached = a.path + '.txt'
+      const cached = path + '.txt'
       if (existsSync(cached)) out.transcript = readFileSync(cached, 'utf8')
       else {
         // One run per file: a retry while a long note is still being transcribed waits for the same run.
-        let run = this.transcribing.get(a.path)
+        let run = this.transcribing.get(path)
         if (!run) {
-          run = this.transcriber(a.path).catch(() => null).then(t => { if (t) writeFileSync(cached, t); return t })
-            .finally(() => this.transcribing.delete(a.path!))
-          this.transcribing.set(a.path, run)
+          run = this.transcriber(path).catch(() => null).then(t => { if (t) writeFileSync(cached, t); return t })
+            .finally(() => this.transcribing.delete(path))
+          this.transcribing.set(path, run)
         }
         const t = await run
         if (t) out.transcript = t
         else out.transcriptError = 'could not transcribe it on this Mac'
       }
     }
+    return out
+  }
+
+  /** A file WhatsApp on this Mac has: the history helper copies it into our folder. Gone from the Mac: fetched like one never downloaded. */
+  private async copyFromMac(rel: string, kind: string, msgRef: string, pk: number, fetch = true): Promise<string> {
+    if (rel.startsWith('/') || rel.split('/').includes('..') || !/^[\w@.+\- /]+$/.test(rel)) throw new HistoryError(`${msgRef} has an unusual file location; not fetched`)
+    if (!this.viaHelper()) throw new HistoryError(MEDIA_NEEDS_HELPER)
+    const a = await askHelper(this.helperSocket!, `media ${rel}`, this.copyTimeoutMs)
+    if (a.timedOut || a.slow) throw new HistoryError(this.helper?.fda ? HISTORY_HELPER_SLOW : HISTORY_BLOCKED_HELPER)
+    if (a.needsFda) throw new HistoryError(HISTORY_NEEDS_FDA)
+    if (a.denied) throw new HistoryError(HISTORY_DENIED)
+    if (a.missing) {
+      if (this.fetcher && fetch) return this.fetchMissing(pk, kind, msgRef)
+      throw new HistoryError(`The ${kind} of ${msgRef} is no longer on this Mac (WhatsApp removed its file)`)
+    }
+    if (a.tooBig) throw new HistoryError(`The ${kind} of ${msgRef} is too big to fetch (over 100 MB)`)
+    if (a.error || !a.path) throw new HistoryError(`could not fetch the ${kind} of ${msgRef}: ${a.error ?? 'no answer'}`)
+    // The copy must sit in our own folder, nothing else.
+    if (dirname(resolve(a.path)) !== resolve(this.dir) || !existsSync(a.path)) throw new HistoryError('the history helper put the file somewhere this bridge does not read')
+    return a.path
+  }
+
+  /**
+   * A file WhatsApp on this Mac never downloaded (or has since removed). Its row still holds what the phone
+   * would use to download it: the file key (ZMEDIAKEY), the link (ZMEDIAURL, valid for some weeks), the
+   * server path (ZMETADATA) and the file's SHA-256 (ZVCARDNAME). The bridge's live link downloads and
+   * decrypts it (asking the sender's phone to upload it again when the link has expired); the result must
+   * match the SHA-256 WhatsApp recorded, or it is thrown away. Kept in our folder as fetched-m<id>, so the
+   * second ask does not download again. Nothing is sent to anyone and nothing is marked read.
+   */
+  private fetchMissing(pk: number, kind: string, msgRef: string): Promise<string> {
+    let run = this.fetching.get(pk)
+    if (!run) {
+      run = this.fetchMissingOnce(pk, kind, msgRef).finally(() => this.fetching.delete(pk))
+      this.fetching.set(pk, run)
+    }
+    return run
+  }
+
+  private async fetchMissingOnce(pk: number, kind: string, msgRef: string): Promise<string> {
+    const notHere = `WhatsApp on this Mac never downloaded the ${kind} of ${msgRef}`
+    const later = 'He can open that chat in WhatsApp on the Mac and tap the file; then try again.'
+    if (this.hasKeyExpr === '0') throw new HistoryError(`${notHere} (it keeps only files that were opened or auto-downloaded). ${later}`)
+    const r = this.open().prepare(`
+      SELECT m.ZSTANZAID id, m.ZISFROMME fromMe, s.ZCONTACTJID jid, s.ZSESSIONTYPE t, gm.ZMEMBERJID participant,
+             mi.ZMEDIAKEY mediaKey, mi.ZMEDIAURL url, mi.ZMETADATA meta, mi.ZVCARDNAME sha, mi.ZVCARDSTRING mime,
+             mi.ZFILESIZE size, mi.ZTITLE title
+      FROM ZWAMESSAGE m JOIN ZWACHATSESSION s ON s.Z_PK = m.ZCHATSESSION
+      LEFT JOIN ZWAGROUPMEMBER gm ON gm.Z_PK = m.ZGROUPMEMBER
+      LEFT JOIN ZWAMEDIAITEM mi ON mi.Z_PK = m.ZMEDIAITEM
+      WHERE m.Z_PK = ?`).get(pk) as any
+    const mediaKey = r?.mediaKey ? pbBytes(Buffer.from(r.mediaKey as Uint8Array), 1) : null
+    if (!r || !mediaKey || mediaKey.length !== 32 || !r.id || !r.jid) throw new HistoryError(`${notHere}, and it has no download key, so it cannot be fetched. ${later}`)
+    if (!this.fetcher) throw new HistoryError(`${notHere}; fetching it needs the bridge's WhatsApp link, which is not running`)
+    if (Number(r.size) > MAX_FETCH_BYTES) throw new HistoryError(`The ${kind} of ${msgRef} is too big to fetch (over 100 MB)`)
+    const mime = r.mime ? String(r.mime) : undefined
+    const out = join(this.dir, `fetched-m${pk}${fetchedExt(kind, mime, r.title ? String(r.title) : undefined)}`)
+    const want = typeof r.sha === 'string' && /^[A-Za-z0-9+/]{43}=$/.test(r.sha) ? r.sha : null
+    // fetched before: used again only while it is still this message's file (refs can be reused after WhatsApp rebuilds its data)
+    if (existsSync(out) && statSync(out).size > 0) {
+      if (!want || createHash('sha256').update(readFileSync(out)).digest('base64') === want) return out
+      rmSync(out, { force: true })
+    }
+    const meta = r.meta ? pbBytes(Buffer.from(r.meta as Uint8Array), 4) : null
+    const directPath = meta && meta[0] === 0x2f ? meta.toString('utf8') : undefined // "/o1/v/..." or "/v/t62..."
+    const url = typeof r.url === 'string' && /^https:\/\/[a-z0-9.-]+\.whatsapp\.net\//i.test(r.url) ? r.url : undefined
+    if (!url && !directPath) throw new HistoryError(`${notHere}, and WhatsApp kept no download link for it, so it cannot be fetched. ${later}`)
+    const isGroup = Number(r.t) !== 0
+    if (isGroup && !r.fromMe && !r.participant) throw new HistoryError(`${notHere}, and it can't tell who sent it in that group, so it cannot be fetched. ${later}`)
+    let buf: Buffer
+    try {
+      buf = await this.fetcher({
+        kind, mediaKey, url, directPath, mime,
+        key: { remoteJid: String(r.jid), id: String(r.id), fromMe: !!r.fromMe, ...(isGroup && !r.fromMe ? { participant: String(r.participant) } : {}) },
+      })
+    } catch (e) {
+      const status = (e as any)?.output?.statusCode ?? (e as any)?.status
+      // no links, WhatsApp ids or numbers in what the session reads
+      const msg = String((e as Error)?.message ?? e).replace(/https?:\/\/\S+/g, '').replace(/\S+@(s\.whatsapp\.net|lid|g\.us|c\.us)\b/g, '').replace(/\+?\d{9,}/g, '').replace(/\s+/g, ' ').trim()
+      const why = (/^Failed to fetch stream/i.test(msg) || !msg) && status ? `WhatsApp's server answered ${status}` : msg.slice(0, 160)
+      this.onEvent('media_fetch_failed', { ref: msgRef, error: why })
+      throw new HistoryError(`${notHere}, and downloading it from WhatsApp failed (${why || 'no answer'}). `
+        + 'If the sender\'s phone no longer has it, it is gone; otherwise he can open that chat in WhatsApp on the Mac and tap the file.')
+    }
+    if (buf.length > MAX_FETCH_BYTES) throw new HistoryError(`The ${kind} of ${msgRef} is too big to fetch (over 100 MB)`)
+    const got = createHash('sha256').update(buf).digest('base64')
+    if (want && got !== want) {
+      this.onEvent('media_fetch_mismatch', { ref: msgRef, bytes: buf.length })
+      throw new HistoryError(`${notHere}; a download came back but did not match the file WhatsApp recorded, so it was thrown away`)
+    }
+    mkdirSync(this.dir, { recursive: true })
+    try {
+      writeFileSync(out + '.part', buf)
+      renameSync(out + '.part', out)
+    } catch (e) {
+      rmSync(out + '.part', { force: true })
+      throw new HistoryError(`the ${kind} of ${msgRef} was downloaded but could not be saved: ${(e as Error).message}`)
+    }
+    this.onEvent('media_fetched', { ref: msgRef, kind, bytes: buf.length, checked: !!want })
     return out
   }
 
@@ -686,7 +853,7 @@ export class History {
   }
 
   /** What a reaction needs to point at a message. */
-  messageKey(msgRef: string): { chat: ResolvedChat; key: { remoteJid: string; id: string; fromMe: boolean; participant?: string }; text: string; media?: string } {
+  messageKey(msgRef: string): { chat: ResolvedChat; key: { remoteJid: string; id: string; fromMe: boolean; participant?: string }; text: string; type?: number; media?: string } {
     const db = this.open()
     const r = db.prepare(`
       SELECT m.ZSTANZAID id, m.ZISFROMME fromMe, m.ZTEXT text, m.ZMESSAGETYPE type, s.Z_PK chatPk, gm.ZMEMBERJID participant
@@ -703,7 +870,7 @@ export class History {
       key.participant = r.participant
     }
     const media = MEDIA_KIND[Number(r.type)]
-    return { chat, key, text: r.text ?? '', ...(media ? { media } : {}) }
+    return { chat, key, text: r.text ?? '', type: Number(r.type), ...(media ? { media } : {}) }
   }
 
   /**

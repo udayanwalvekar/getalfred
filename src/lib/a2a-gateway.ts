@@ -7,11 +7,12 @@
 // Code session, so a message for one is shown to him instead, and he decides. A message to Alfred itself is shown
 // to him in WhatsApp. It starts and stops with the bridge (the same launchd job); the part is "Agent-to-agent (A2A)".
 //
-// Alfred only, by default (his words, 30 Nov 2026: "have this agent-to-agent protocol limitation only for Alfred,
-// unless the user wants to extend this permission later"): an agent may message Alfred, and Alfred may message
-// agents that speak A2A, but no agent may use Alfred to reach another agent or one of his sessions. The part
-// "Agents talking to each other" (off by default) opens that relay. Either way every message counts against the
-// talk budget (src/lib/talk-budget.ts: "they should respect of how much they talk").
+// Alfred only while the part "Agents talking to each other" is off (his words, 30 Nov 2026: "have this
+// agent-to-agent protocol limitation only for Alfred, unless the user wants to extend this permission later"): an
+// agent may message Alfred, and Alfred may message agents that speak A2A, but no agent may use Alfred to reach another
+// agent or one of his sessions. The part opens that relay; it is on for a new install since 0.6.0 (his words, 11 Dec
+// 2026: "Alfred by default should have all the features on"). Either way every message counts against the talk
+// budget (src/lib/talk-budget.ts: "they should respect of how much they talk").
 //
 // A2A 1.0 (cards with supportedInterfaces; SendMessage / GetTask with A2A-Version: 1.0) and 0.3 (message/send /
 // tasks/get, `kind` on parts) over JSON-RPC, both from the same address. The card path is the one the spec names
@@ -55,7 +56,7 @@ export type GatewayDeps = {
   deliver: (a: Agent, text: string, ids: { taskId?: string; contextId?: string }, from: string) => Promise<Delivery>
   /** a message to Alfred itself: shown to him */
   toOwner: (text: string, from: string) => Promise<Delivery>
-  /** may agents reach each other through Alfred? (the part "Agents talking to each other"; off by default) */
+  /** may agents reach each other through Alfred? (the part "Agents talking to each other"; on for a new install since 0.6.0) */
   relay?: () => boolean
   /** the talk budget and the exchanges without him (shared with the bridge's own A2A messages) */
   talk?: TalkBudget
@@ -70,8 +71,8 @@ export type GatewayDeps = {
 
 type GTask = { id: string; contextId: string; slug: string; state: Delivery['state']; text: string; follow?: Delivery['follow']; upstream?: Delivery['upstream']; at: number }
 
-/** Agents may reach each other through Alfred only once he extends it. */
-export const RELAY_OFF = 'Alfred only: by default your agents can talk to Alfred, not to each other through it. The owner can extend that in settings ("turn on agents talking to each other").'
+/** Agents may reach each other through Alfred only while the part is on. */
+export const RELAY_OFF = 'Alfred only: your agents can talk to Alfred, not to each other through it. The owner can extend that in settings ("turn on agents talking to each other").'
 
 /** Who is calling: the short name it gives in message.metadata.from (or the A2A-From header), else "an agent". */
 export function callerOf(params: any, header: unknown): string {
@@ -145,7 +146,7 @@ export class A2AGateway {
   private alfredCard() {
     const relay = this.d.relay?.() ?? false
     return card(this.base(), 'Alfred', `Alfred, the owner's WhatsApp assistant on this Mac. A message here is shown to the owner in WhatsApp. ${relay
-      ? 'He has let agents reach each other through Alfred: his other agents (Claude Code, Codex, Antigravity, Gemini CLI, Cursor CLI, A2A agents) each have a card of their own, listed at /agents with the bearer token.'
+      ? 'Agents may reach each other through Alfred: his other agents (Claude Code, Codex, Antigravity, Gemini CLI, Cursor CLI, A2A agents) each have a card of their own, listed at /agents with the bearer token.'
       : 'Alfred only: agents can talk to Alfred, not to each other through it.'} ${ETIQUETTE}`, [
       { id: 'tell-owner', name: 'Tell the owner', description: `Shows your message to the owner in WhatsApp (grouped with others: at most one line per agent every ${TALK.lineEveryMs / 60_000} minutes). He answers in his own time; nothing comes back here.` },
     ])

@@ -1,6 +1,6 @@
 # Alfred
 
-Claude Code in your WhatsApp. You message yourself, and your Mac does the work.
+The most powerful personal assistant on your phone, on WhatsApp. Runs on your Mac: you message yourself, and your Mac does the work.
 
 Paste this into the Claude app:
 
@@ -16,7 +16,7 @@ Claude sets it up in that chat. Then you scan a code with your phone, and everyt
 
 1. **Works on your Mac for you, from your phone.** Ask in your own "Message yourself" chat, typed or as a voice note. Claude Code does the work.
 2. **Messages people for you.** It shows you the exact words and sends only after your yes. Every morning at 9, it tells you what's waiting on you.
-3. **Talks to your other AI agents on your Mac.** Your Claude Code and Codex sessions, and Gemini (Antigravity), Gemini CLI and Cursor's CLI open in Terminal. "What are my agents doing?" gets you one line each, "tell <name> to …" passes one a message, and it pings you when one is done or needs you. Claude Code gets it through its own messaging and Codex through its own queue; for Antigravity, Gemini CLI and Cursor's CLI, which have no way in, it types your words into their Terminal tab. Alfred speaks the agent-to-agent protocol. By default only Alfred uses it: your agents can talk to Alfred, not to each other through it. You can extend that in settings. Agents can over-communicate, so Alfred keeps each one to a small talk budget: 10 A2A messages an hour each way, and 3 back-and-forths without you before it stops and tells you in one line.
+3. **Talks to your other AI agents on your Mac.** Your Claude Code and Codex sessions, and Gemini (Antigravity), Gemini CLI and Cursor's CLI open in Terminal. "What are my agents doing?" gets you one line each, "tell <name> to …" passes one a message, and it pings you when one is done or needs you. Claude Code gets it through its own messaging and Codex through its own queue; for Antigravity, Gemini CLI and Cursor's CLI, which have no way in, it types your words into their Terminal tab. Alfred speaks the agent-to-agent protocol, so your agents can talk to Alfred and to each other through it (say "turn off agents talking to each other" to keep it to Alfred only). Agents can over-communicate, so Alfred keeps each one to a small talk budget: 10 A2A messages an hour each way, and 3 back-and-forths without you before it stops and tells you in one line.
 
 <img src="https://cdn.jsdelivr.net/npm/getalfred/docs/whatsapp.png" width="300" alt="Saying hi in Message yourself: Alfred lists what it can do"> <img src="https://cdn.jsdelivr.net/npm/getalfred/docs/agents.png" width="300" alt="What are my agents doing?">
 
@@ -27,7 +27,7 @@ You need a Mac and a Claude plan that includes Claude Code, like Pro or Max. Pas
 - **Your Mac password, once**, if Homebrew isn't on the Mac yet. Homebrew is the usual installer for Mac tools. In the background, Alfred also gets a 550 MB voice model for voice notes.
 - **One click to sign in** to Claude Code for Terminal, which Alfred's background session runs on.
 - **A scan.** A page with a code opens. On your phone, open WhatsApp, then Settings, Linked devices, Link a device.
-- **Full Disk Access for one small helper**, only if WhatsApp for Mac is installed. That's how it reads your old chats, which the morning brief and messaging people need.
+- **Full Disk Access for one small helper**, only if WhatsApp for Mac is installed. That's how it reads your old chats, which the morning brief, messaging people and people notes need.
 
 Then search your own name in WhatsApp. That chat is Message yourself. Pin it and say hi. Its replies come from your own number, so your phone won't buzz for them.
 
@@ -53,11 +53,12 @@ Then my team wanted it. This is that, set up with one line.
 
 - **Group intro.** "Make a group with Sam, Lena and Hugo." It reads your chats with each and writes the intro the way you write yours. It asks only what your chats don't say. You see the group, who goes in and its first message. One yes makes it, with you as its admin.
 - **Message from Claude Code.** Ask any Claude Code chat on your Mac to WhatsApp someone. You see the exact words, and nothing goes until your yes: typed right there in Terminal, or in Message yourself from the Claude app.
+- **People notes.** A private note on your Mac about each person you talk to, so it knows who's who. The first night it reads your chats once, which uses part of your Claude plan. After that, only what's new.
 - **Talk for me.** "Talk for me with Sam for 10 min." It answers Sam in your voice for those minutes and shows you every line. It won't agree to money, codes, plans or promises.
 - **Build your own feature.** "Build me a feature that sends me a summary every Friday." Claude builds it, tests it and shows you what it does. It goes on after your yes.
 - **And the small things:** reminders, a browser on your Mac with its own profile, photos and files, archiving, muting and pinning chats.
 
-Talk for me and people notes stay off until you turn them on. Type `settings` in the chat to see every part, and say "turn on talk for me" to change one.
+Every part starts on; the ones that read your old chats wait for that one Mac switch. Type `settings` in the chat to see them all, and say "turn off talk for me" to change one.
 
 <sub>It runs Claude Code with permission prompts off, sends what it reads to Claude, links WhatsApp the way WhatsApp Web does (unofficial, a small risk), and works while your Mac is awake.</sub>
 

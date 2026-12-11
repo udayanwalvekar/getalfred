@@ -99,6 +99,13 @@ async function stage(o: { talker?: TalkerLine[]; busy?: boolean; dir?: string; c
       now += 1500
       return await call('POST', '/drafts', { items: [{ to, messages }], alternatives: more.alternatives, note: more.note, ...(more.sendAt ? { sendAt: new Date(more.sendAt).toISOString() } : {}) }) as { code: string; preview: string; sent?: boolean; scheduled?: boolean }
     },
+    /** the same, when the bridge may refuse it: the answer as it came back */
+    triesToPutUp: async (to: string, messages: string[], more: { alternatives?: { messages: string[] }[] } = {}) => {
+      now += 1500
+      return await b.http('POST', '/drafts', { items: [{ to, messages }], alternatives: more.alternatives })
+    },
+    /** send_check_again, when the bridge may refuse it */
+    triesToPointAt: async (ref: string) => { now += 1500; return await b.http('POST', '/drafts/show', { code: ref }) },
     /** the session points at a waiting check again (send_check_again) */
     pointsAt: async (ref: string) => { now += 1500; return await call('POST', '/drafts/show', { code: ref }) as { code: string; preview: string; sent?: boolean } },
     /** everything the session has been handed so far */
@@ -126,7 +133,7 @@ async function stage(o: { talker?: TalkerLine[]; busy?: boolean; dir?: string; c
   const got = (jid: string) => b.sock.toOthers().filter((s: any) => s.jid === jid).map((s: any) => s.content.text as string)
   const everythingSent = () => b.sock.toOthers().map((s: any) => `${s.jid}: ${s.content.text}`)
   const end = () => b.bridge.stop()
-  return { b, dir, chats, me, assistant, talker, clock, someone, got, everythingSent, end, heard }
+  return { b, dir, chats, me, assistant, talker, clock, someone, got, everythingSent, end, heard, call }
 }
 
 // ============================================================================================
@@ -163,9 +170,11 @@ test('Maya: the assistant showed the good-luck line as plain text, he wrote "App
     assert.ok(s.me.reads().includes('On it.'), 'he still hears at once that he was heard')
     assert.match((await s.assistant.results()).at(-1)!, /Sent to Maya mobile ✓[\s\S]*Do not repeat it/)
     // and that one yes cannot be used for anything else
-    const again = await s.assistant.putsUp('Maya mobile', [GOOD_LUCK])
-    assert.ok(!again.sent)
+    // (since 0.6.0 the same words put up again right after they went are not even shown to him a second time)
+    const again = await s.assistant.triesToPutUp('Maya mobile', [GOOD_LUCK])
+    assert.equal(again.status, 400)
     assert.deepEqual(s.got(MAYA), [GOOD_LUCK])
+    assert.equal(s.me.askedForYes(), 0)
   } finally { await s.end() }
 })
 
@@ -1176,3 +1185,472 @@ test('group intro: "turn off group intro" is a bridge word; while it is off a ne
     assert.match(s.me.lastReads(), /New group: Race Day Crew/)
   } finally { await s.end() }
 })
+
+// ============================================================================================
+// 10 Dec 2026, on the first user's own assistant (ported to Alfred in 0.6.0): "Send 1. Do you have the ability to reply to a specific message like I have here"
+// He swiped a two-option check with that. The bridge kept no yes (more words followed it), so the
+// assistant's send_check_again showed the check a second time, and so did option 1's words put up again.
+// His words after: "That was a question for you", then "Send it. And build it and solve that bug".
+//
+// The bridge still never sends on such a message by itself: what follows the yes is free text ("Say
+// thanks at the end" is a change, "Do you have the ability to..." is not; only a reader can tell). It
+// keeps the yes, the assistant reads all of it, and its next step sends on that one yes.
+// ============================================================================================
+
+const OPT_1 = 'haha fair, see you at 8 then'
+const OPT_2 = 'ok done, 8 it is'
+const SEND_1 = 'Send 1. Do you have the ability to reply to a specific message like I have here'
+
+test('10 Dec, as it happened: he swipes the two options with "Send 1. Do you have the ability to reply to a specific message like I have here"; the assistant points at the check and option 1 goes on that yes; nothing it does next asks him again', async () => {
+  const s = await stage()
+  try {
+    const check = await s.assistant.putsUp('Omar Haddad', [OPT_1], { alternatives: [{ messages: [OPT_2] }] })
+    await s.me.says(SEND_1, { quoting: /2 options/ })
+    await tick(120)
+    // the assistant gets all of it at once, with his yes kept and what to do
+    const m = (await s.assistant.heard()).at(-1)
+    assert.equal(m.text, SEND_1)
+    assert.match(String(m.notes), /is waiting for his yes \(ref \w+\)\. It was NOT sent yet: his message opens with a yes \("Send 1"\) and then says more[\s\S]*If the rest is about something else[\s\S]*call send_check_again with ref \w+ NOW[\s\S]*the wording he picked: 1[\s\S]*Never show him the same words again/)
+    // what the assistant did that morning, in the same order: send_check_again, then option 1's words as a new check
+    const again = await s.assistant.pointsAt(check.code)
+    assert.equal(again.sent, true, 'send_check_again sends on the yes he gave')
+    assert.deepEqual(s.got(OMAR), [OPT_1], 'the wording he picked, once')
+    assert.equal(s.me.lastReads(), '📤 Sent to Omar Haddad ✓')
+    const same = await s.assistant.triesToPutUp('Omar Haddad', [OPT_1])
+    assert.equal(same.status, 400, 'the same words again: not shown to him')
+    assert.match(same.body.error, /went a moment ago on the yes in his last message[\s\S]*Nothing was put up/)
+    const both = await s.assistant.triesToPutUp('Omar Haddad', [OPT_1], { alternatives: [{ messages: [OPT_2] }] })
+    assert.equal(both.status, 400, 'the same two options again: refused too')
+    assert.equal(s.me.askedForYes(), 1, 'he saw the words once and said yes once')
+    await s.assistant.replies('Yes: I can send a message as a reply to one particular message.')
+    // his next two messages that morning
+    await s.me.says('That was a question for you')
+    assert.equal((await s.assistant.heard()).at(-1).text, 'That was a question for you')
+    await s.me.says('Send it. And build it and solve that bug')
+    await tick(120)
+    assert.equal((await s.assistant.heard()).at(-1).text, 'Send it. And build it and solve that bug', 'nothing is waiting: all of it is for the assistant')
+    assert.deepEqual(s.everythingSent(), [`${OMAR}: ${OPT_1}`], 'one message reached one person, once')
+    assert.equal(s.me.askedForYes(), 1)
+  } finally { await s.end() }
+})
+
+test('the same morning, the other order: the assistant puts option 1\'s words up as a new check right after his "Send 1. ...": they go on that yes, and he is not shown them', async () => {
+  const s = await stage()
+  try {
+    const check = await s.assistant.putsUp('Omar Haddad', [OPT_1], { alternatives: [{ messages: [OPT_2] }] })
+    await s.me.says(SEND_1, { quoting: /2 options/ })
+    await tick(120)
+    const r = await s.assistant.putsUp('Omar Haddad', [OPT_1])
+    assert.equal(r.sent, true)
+    assert.deepEqual(s.got(OMAR), [OPT_1])
+    assert.equal((await s.assistant.triesToPointAt(check.code)).status, 409, 'send_check_again after that: already sent, nothing shown')
+    assert.equal(s.me.askedForYes(), 1)
+    assert.deepEqual(s.everythingSent(), [`${OMAR}: ${OPT_1}`])
+  } finally { await s.end() }
+})
+
+test('the same message typed without swiping, and said in a voice note: the yes is kept, the assistant points at the check, option 1 goes once', async () => {
+  for (const how of ['types', 'speaks'] as const) {
+    const s = await stage()
+    try {
+      const check = await s.assistant.putsUp('Omar Haddad', [OPT_1], { alternatives: [{ messages: [OPT_2] }] })
+      if (how === 'types') await s.me.says(SEND_1)
+      else await s.me.speaks(SEND_1)
+      await until(() => false, 200)
+      assert.deepEqual(s.everythingSent(), [], `${how}: the bridge does not send on it by itself`)
+      assert.equal((await s.assistant.pointsAt(check.code)).sent, true, how)
+      assert.deepEqual(s.got(OMAR), [OPT_1], how)
+      assert.equal(s.me.askedForYes(), 1)
+    } finally { await s.end() }
+  }
+})
+
+test('"Send it. And build it and solve that bug" while one message waits: the assistant points at it and it goes; then it builds', async () => {
+  const s = await stage()
+  try {
+    const r = await s.assistant.putsUp('Maya mobile', ['Running late, 10 min'])
+    await s.me.says('Send it. And build it and solve that bug')
+    await tick(120)
+    assert.deepEqual(s.everythingSent(), [])
+    assert.equal((await s.assistant.heard()).at(-1).text, 'Send it. And build it and solve that bug')
+    assert.equal((await s.assistant.pointsAt(r.code)).sent, true)
+    assert.deepEqual(s.got(MAYA), ['Running late, 10 min'])
+    assert.equal(s.me.askedForYes(), 1)
+  } finally { await s.end() }
+})
+
+test('a yes he then takes back or corrects is never kept: "Yes. But make it shorter", "Send 1. Actually wait", "Go. To Maya please", "Yes. One sec", "Haan. Ruk ja" send nothing, and pointing at the check only shows it again', async () => {
+  for (const words of ['Yes. But make it shorter', 'Send 1. Actually wait', 'Yes. Hmm', 'Go. To Maya please', 'Yes. One sec', 'Haan. Ruk ja', 'Send it. No no', 'Yes. Hold on', 'Send it. Not yet', 'Yes. The latter', 'Send it. Use the second one', 'Yes. Which one is better']) {
+    const s = await stage()
+    try {
+      const r = await s.assistant.putsUp('Omar Haddad', [OPT_1], { alternatives: [{ messages: [OPT_2] }] })
+      await s.me.says(words, { quoting: /2 options/ })
+      await tick(120)
+      assert.deepEqual(s.everythingSent(), [], words)
+      assert.equal((await s.assistant.heard()).at(-1).text, words, 'the assistant reads all of it')
+      assert.ok(!(await s.assistant.pointsAt(r.code)).sent, `${words}: pointing at it does not send`)
+      assert.deepEqual(s.everythingSent(), [], words)
+    } finally { await s.end() }
+  }
+})
+
+test('a yes and then a time ("Send it. Tomorrow morning", "Send it. After lunch", "Send it. EOD", "Yes. Once she is back") never goes now: the assistant puts the same words up with the time, and they are approved on that yes', async () => {
+  for (const words of ['Send it. Tomorrow morning', 'Send it. After lunch', 'Send it. In a bit', 'Send it. EOD', 'Yes. Once she is back', 'Yes. On her birthday', 'Send it. 6 pm', 'Send it. Whenever she comes online', 'Yes. As soon as she replies', 'Send it. Baad mein']) {
+    const s = await stage()
+    try {
+      const r = await s.assistant.putsUp('Maya mobile', ['Good luck!'])
+      await s.me.says(words)
+      await tick(120)
+      assert.match(String((await s.assistant.heard()).at(-1).notes), /he gave a time, or changed it/, words)
+      assert.ok(!(await s.assistant.pointsAt(r.code)).sent, `${words}: pointing at it does not send it now`)
+      assert.deepEqual(s.everythingSent(), [], words)
+    } finally { await s.end() }
+  }
+  // two wordings up, "Send 2. Tomorrow morning": the second wording with that time is approved on that yes
+  const s = await stage()
+  try {
+    await s.assistant.putsUp('Omar Haddad', [OPT_1], { alternatives: [{ messages: [OPT_2] }] })
+    await s.me.says('Send 2. Tomorrow morning')
+    await tick(120)
+    assert.deepEqual(s.everythingSent(), [])
+    const at = s.clock.now() + 20 * HOUR
+    const first = await s.assistant.putsUp('Omar Haddad', [OPT_2], { sendAt: at })
+    assert.equal(first.scheduled, true, 'approved for that time on the yes he gave')
+    assert.equal(s.me.askedForYes(), 1)
+    await s.clock.at(at + 5000)
+    await until(() => s.got(OMAR).length > 0)
+    assert.deepEqual(s.got(OMAR), [OPT_2])
+  } finally { await s.end() }
+  // but "By the way" / "After that" are not a when: the yes is kept as it is
+  for (const words of ['Send 1. By the way do you know who Ines is', 'Send 1. After that build the reply feature', 'Send 1. Next time ask me first', 'Send 1. I think we should also tell Priya about Friday']) {
+    const t = await stage()
+    try {
+      const r = await t.assistant.putsUp('Omar Haddad', [OPT_1], { alternatives: [{ messages: [OPT_2] }] })
+      await t.me.says(words)
+      await tick(120)
+      assert.equal((await t.assistant.pointsAt(r.code)).sent, true, words)
+      assert.deepEqual(t.got(OMAR), [OPT_1], words)
+      assert.equal(t.me.askedForYes(), 1, words)
+    } finally { await t.end() }
+  }
+})
+
+test('Found by the review: "Yes." and then a change, a doubt or a when in words no list knows ("Yes. Say thanks at the end", "Haan. Thoda chota kar", "Yes. Feels off", "Send it. EOD", "Yes. Tell him I\'m coming") is never sent by the bridge; the assistant reads it and the corrected words get their own yes', async () => {
+  for (const words of ['Yes. Say thanks at the end', 'Send it. Start with hi', 'Yes. Shorten it', 'Yes. In Hindi', 'Haan. Thoda chota kar', 'Yes. Emoji nikal do', 'Yes. Feels off', 'Yes. Sounds rude though', 'Yes. Sorry wrong person', 'Send it. EOD', 'Yes. On her birthday', 'Send it. Baad mein', "Yes. Tell him I'm coming"]) {
+    const s = await stage()
+    try {
+      await s.assistant.putsUp('Maya mobile', ['Running late, 10 min'])
+      if (/Tell him/.test(words)) await s.assistant.replies('Separate: Hugo is asking whether you are coming tonight.')
+      await s.me.says(words)
+      await tick(120)
+      assert.deepEqual(s.everythingSent(), [], `${words}: the bridge sent on it`)
+      const m = (await s.assistant.heard()).at(-1)
+      assert.equal(m.text, words)
+      assert.match(String(m.notes), /NOT sent/, `${words}: the assistant is told nothing went`)
+    } finally { await s.end() }
+  }
+  // said in a voice note: the same
+  const v = await stage()
+  try {
+    await v.assistant.putsUp('Maya mobile', ['Running late, 10 min'])
+    await v.me.speaks('Yes. Say thanks at the end.')
+    await until(() => false, 200)
+    assert.deepEqual(v.everythingSent(), [])
+  } finally { await v.end() }
+  // and the corrected words are a new check with its own yes
+  const s = await stage()
+  try {
+    await s.assistant.putsUp('Maya mobile', ['Running late, 10 min'])
+    await s.me.says('Yes. Say thanks at the end')
+    await tick(120)
+    const r = await s.assistant.putsUp('Maya mobile', ['Running late, 10 min. Thanks!'])
+    assert.ok(!r.sent, 'changed words do not go on the yes he gave to the old ones')
+    assert.deepEqual(s.everythingSent(), [])
+    await s.me.says('yes')
+    await until(() => s.got(MAYA).length > 0)
+    assert.deepEqual(s.got(MAYA), ['Running late, 10 min. Thanks!'])
+    assert.equal(s.me.askedForYes(), 2, 'once for each wording he was shown')
+  } finally { await s.end() }
+})
+
+test('Found by the review: the rest is about something else but holds a "change" word or a number ("Send 1. Also cancel my gym reminder", "Send 1. Remind me at 6 to call mom", "Yes. And don\'t forget the invoice for Hugo"): the yes is kept and he is not shown the options again', async () => {
+  for (const [words, want] of [
+    ['Send 1. Also cancel my gym reminder', OPT_1], ['Send 2. Remind me at 6 to call mom', OPT_2], ["Yes. And don't forget the invoice for Hugo", OPT_1],
+    ['Send it. I think we should also tell Priya about Friday', OPT_1], ['Send 2. Actually what happened to the reading list', OPT_2], ['Yes. And fix that bug', OPT_1],
+  ] as const) {
+    const s = await stage()
+    try {
+      const r = await s.assistant.putsUp('Omar Haddad', [OPT_1], { alternatives: [{ messages: [OPT_2] }] })
+      await s.me.says(words)
+      await tick(120)
+      assert.deepEqual(s.everythingSent(), [], words)
+      assert.equal((await s.assistant.pointsAt(r.code)).sent, true, `${words}: send_check_again must send on that yes`)
+      assert.deepEqual(s.got(OMAR), [want], words)
+      assert.equal(s.me.askedForYes(), 1, words)
+    } finally { await s.end() }
+  }
+})
+
+test('the bridge kept his yes for the assistant to settle; the assistant puts the very same thing up again instead of pointing at the check: it goes on that yes, he is not shown it twice', async () => {
+  // the picked wording alone
+  let s = await stage()
+  try {
+    await s.assistant.putsUp('Omar Haddad', [OPT_1], { alternatives: [{ messages: [OPT_2] }] })
+    await s.me.says('Send 2. Also what time is the call')
+    await tick(120)
+    assert.deepEqual(s.everythingSent(), [])
+    const r = await s.assistant.putsUp('Omar Haddad', [OPT_2])
+    assert.equal(r.sent, true, 'sent on the yes he already gave')
+    assert.deepEqual(s.got(OMAR), [OPT_2])
+    assert.equal(s.me.lastReads(), '📤 Sent to Omar Haddad ✓')
+    assert.equal(s.me.askedForYes(), 1)
+  } finally { await s.end() }
+  // the same two options again, after a plain yes the bridge held because a question was open
+  s = await stage()
+  try {
+    await s.assistant.putsUp('Omar Haddad', [OPT_1], { alternatives: [{ messages: [OPT_2] }] })
+    await s.me.says('hmm one sec')
+    await s.assistant.replies('No rush. Shall I send it?')
+    await s.me.says('yes')
+    await tick(120)
+    const r = await s.assistant.putsUp('Omar Haddad', [OPT_1], { alternatives: [{ messages: [OPT_2] }] })
+    assert.equal(r.sent, true)
+    assert.deepEqual(s.got(OMAR), [OPT_1], '"yes" sends the first')
+    assert.equal(s.me.askedForYes(), 1)
+  } finally { await s.end() }
+  // a single message, same words
+  s = await stage()
+  try {
+    await s.assistant.putsUp('Maya mobile', ['Running late, 10 min'])
+    await s.me.says('hmm one sec')
+    await s.assistant.replies('No rush. Shall I send it?')
+    await s.me.says('yes')
+    await tick(120)
+    assert.equal((await s.assistant.putsUp('Maya mobile', ['Running late, 10 min'])).sent, true)
+    assert.deepEqual(s.got(MAYA), ['Running late, 10 min'])
+    assert.equal(s.me.askedForYes(), 1)
+  } finally { await s.end() }
+  // but different words, or the wording he did not pick, are a new check with its own yes
+  s = await stage()
+  try {
+    await s.assistant.putsUp('Omar Haddad', [OPT_1], { alternatives: [{ messages: [OPT_2] }] })
+    await s.me.says('Send 2. Also what time is the call')
+    await tick(120)
+    const r = await s.assistant.putsUp('Omar Haddad', [OPT_1])
+    assert.ok(!r.sent, 'he picked 2; the first wording does not go on that yes')
+    assert.deepEqual(s.everythingSent(), [])
+  } finally { await s.end() }
+})
+
+test('he swipes the check and says yes in his own words ("go for it bro, do the needful"): the assistant points at it and it goes, no second ask', async () => {
+  const s = await stage()
+  try {
+    const r = await s.assistant.putsUp('Maya mobile', ['Good luck!'])
+    await s.me.says('go for it bro, do the needful', { quoting: /To Maya mobile/ })
+    await tick(120)
+    assert.deepEqual(s.got(MAYA), [], 'the bridge only sends on a yes it is sure of')
+    assert.match(String((await s.assistant.heard()).at(-1).notes), /it is not a plain yes the bridge knows[\s\S]*send_check_again/)
+    assert.equal((await s.assistant.pointsAt(r.code)).sent, true)
+    assert.deepEqual(s.got(MAYA), ['Good luck!'])
+    assert.equal(s.me.askedForYes(), 1)
+  } finally { await s.end() }
+})
+
+test('Found by the review: a 👍 reaction waits and he says "Yes. Make it a heart": the ❤️ the assistant then puts up is a new check; the old 👍 never goes as if it were that', async () => {
+  const reactions = (s: any) => s.b.sock.sent.filter((x: any) => x.content.react && x.content.react.key?.remoteJid === LENA).map((x: any) => `${x.content.react.text} on ${x.content.react.key.id}`)
+  let s = await stage()
+  try {
+    await s.call('POST', '/drafts', { items: [{ to: 'Lena Ortiz', react: { message: 'm3', emoji: '👍' } }] })
+    await s.me.says('Yes. Make it a heart')
+    await tick(120)
+    const fixed = await s.call('POST', '/drafts', { items: [{ to: 'Lena Ortiz', react: { message: 'm3', emoji: '❤️' } }] })
+    assert.ok(!fixed.sent, 'the corrected reaction waits for its own yes')
+    assert.deepEqual(reactions(s), [])
+    await s.me.says('yes')
+    await until(() => reactions(s).length > 0)
+    assert.deepEqual(reactions(s), ['❤️ on IN-2'], 'only the heart')
+  } finally { await s.end() }
+  // a kept yes for a 👍 on one message is not a yes for another emoji on another message
+  s = await stage()
+  try {
+    await s.call('POST', '/drafts', { items: [{ to: 'Lena Ortiz', react: { message: 'm3', emoji: '👍' } }] })
+    await s.me.says('go for it bro, do the needful')
+    await tick(120)
+    const other = await s.call('POST', '/drafts', { items: [{ to: 'Lena Ortiz', react: { message: 'm1', emoji: '🙏' } }] })
+    assert.ok(!other.sent)
+    assert.deepEqual(reactions(s), [])
+  } finally { await s.end() }
+  // and after the 👍 went on his yes, a ❤️ on another message is shown, not refused as "this already went"
+  s = await stage()
+  try {
+    await s.call('POST', '/drafts', { items: [{ to: 'Lena Ortiz', react: { message: 'm3', emoji: '👍' } }] })
+    await s.me.says('yes')
+    await until(() => reactions(s).length > 0)
+    const next = await s.b.http('POST', '/drafts', { items: [{ to: 'Lena Ortiz', react: { message: 'm1', emoji: '❤️' } }] })
+    assert.equal(next.status, 200)
+    assert.deepEqual(reactions(s), ['👍 on IN-2'])
+  } finally { await s.end() }
+})
+
+test('Found by the review: "this already went" is only said when it did, and only right after: the same line a day later, or after a send that failed, is put up as usual', async () => {
+  let s = await stage()
+  try {
+    await s.assistant.putsUp('Omar Haddad', ['Good morning ❤️'])
+    await s.me.says('yes')
+    await until(() => s.got(OMAR).length > 0)
+    assert.equal((await s.assistant.triesToPutUp('Omar Haddad', ['Good morning ❤️'])).status, 400, 'right after it went: not shown again')
+    await s.clock.passes(24 * HOUR)
+    const again = await s.assistant.triesToPutUp('Omar Haddad', ['Good morning ❤️'])
+    assert.equal(again.status, 200, 'the next morning it is a new message')
+    assert.match(s.me.lastReads(), /Say \*yes\* to send/)
+  } finally { await s.end() }
+  s = await stage()
+  try {
+    s.b.sock.failFor.add(MAYA)
+    await s.assistant.putsUp('Maya mobile', ['Running late, 10 min'])
+    await s.me.says('yes')
+    await tick(200)
+    assert.match(s.me.lastReads(), /NOT sent to Maya mobile/)
+    s.b.sock.failFor.delete(MAYA)
+    assert.equal((await s.assistant.triesToPutUp('Maya mobile', ['Running late, 10 min'])).status, 200, 'it did not go: putting it up again is right')
+  } finally { await s.end() }
+})
+
+test('"Send 3. Also, what time is the call" with two wordings up: nothing goes and no yes is kept; the assistant reads it', async () => {
+  const s = await stage()
+  try {
+    const r = await s.assistant.putsUp('Omar Haddad', [OPT_1], { alternatives: [{ messages: [OPT_2] }] })
+    await s.me.says('Send 3. Also, what time is the call')
+    await tick(120)
+    assert.deepEqual(s.everythingSent(), [])
+    assert.equal((await s.assistant.heard()).at(-1).text, 'Send 3. Also, what time is the call')
+    assert.ok(!(await s.assistant.pointsAt(r.code)).sent)
+  } finally { await s.end() }
+})
+
+test('Found by the review: two people waiting, "Send Maya\'s. Also remind me about the gym at 6": the yes is kept for Maya\'s only (pointing at Omar\'s first sends nothing), and pointing at Maya\'s sends it', async () => {
+  const s = await stage()
+  try {
+    const maya = await s.assistant.putsUp('Maya mobile', ['Running late, 10 min'])
+    const omar = await s.assistant.putsUp('Omar Haddad', ['see you at 8'])
+    await s.me.says("Send Maya's. Also remind me about the gym at 6")
+    await tick(120)
+    assert.deepEqual(s.everythingSent(), [])
+    assert.match(String((await s.assistant.heard()).at(-1).notes), new RegExp(`To Maya mobile: "Running late, 10 min" is waiting for his yes \\(ref ${maya.code}\\)`))
+    // the assistant points at the wrong one first: that yes was kept for Maya's only, so Omar's is only shown again
+    assert.ok(!(await s.assistant.pointsAt(omar.code)).sent, 'never Omar\'s on a yes for Maya\'s')
+    assert.deepEqual(s.everythingSent(), [])
+    assert.equal((await s.assistant.pointsAt(maya.code)).sent, true)
+    assert.deepEqual(s.everythingSent(), [`${MAYA}: Running late, 10 min`], 'only the one he named')
+    assert.ok(!(await s.assistant.pointsAt(omar.code)).sent, 'that yes is used up: Omar\'s is only shown')
+  } finally { await s.end() }
+})
+
+test('Found by the review: two people waiting and "Yes. Also who is Ines" names neither: the bridge asks "Which one do I send?" itself, the assistant gets the question about Ines, and it cannot pick the person for him', async () => {
+  const s = await stage()
+  try {
+    const maya = await s.assistant.putsUp('Maya mobile', ['Running late, 10 min'])
+    const omar = await s.assistant.putsUp('Omar Haddad', ['see you at 8'])
+    await s.me.says('Yes. Also who is Ines')
+    await tick(120)
+    assert.deepEqual(s.everythingSent(), [])
+    assert.match(s.me.lastReads(), /^📤 Which one do I send\?/)
+    const m = (await s.assistant.heard()).at(-1)
+    assert.equal(m.text, 'Yes. Also who is Ines', 'the assistant still gets all of it')
+    assert.match(String(m.notes), /The bridge has asked him "Which one do I send\?" itself[\s\S]*do NOT call send_check_again[\s\S]*Just answer the rest/)
+    // the assistant pointing at one of them sends nothing: no yes was kept for it to use
+    assert.ok(!(await s.assistant.pointsAt(omar.code)).sent)
+    assert.deepEqual(s.everythingSent(), [])
+    // (pointing showed Omar's again, so the bridge's question is asked afresh by his next plain yes)
+    await s.me.says('yes')
+    assert.match(s.me.lastReads(), /Which one do I send\?/)
+    await s.me.says('the first one')
+    await until(() => s.got(MAYA).length > 0)
+    assert.deepEqual(s.everythingSent(), [`${MAYA}: Running late, 10 min`])
+    assert.ok(maya.code)
+  } finally { await s.end() }
+  // the usual way: the assistant just answers the rest, and his one word then sends
+  const t = await stage()
+  try {
+    await t.assistant.putsUp('Maya mobile', ['Running late, 10 min'])
+    await t.assistant.putsUp('Omar Haddad', ['see you at 8'])
+    await t.me.says('Send it. Also who is Ines')
+    await tick(120)
+    await t.assistant.replies('Ines is in Book Club; he recommended a review agency.')
+    await t.me.says('2')
+    await until(() => t.got(OMAR).length > 0)
+    assert.deepEqual(t.everythingSent(), [`${OMAR}: see you at 8`])
+    assert.equal(t.me.reads().filter(x => /Which one do I send/.test(x)).length, 1, 'asked which one once')
+  } finally { await t.end() }
+})
+
+test('Found by the review: the bridge asked "Which one do I send?" and he answers "1. Also what time is the call": the first is the one, it goes on that yes, and the question reaches the assistant', async () => {
+  const s = await stage()
+  try {
+    const maya = await s.assistant.putsUp('Maya mobile', ['Running late, 10 min'])
+    await s.assistant.putsUp('Omar Haddad', ['see you at 8'])
+    await s.me.says('yes')
+    assert.match(s.me.lastReads(), /Which one do I send\?/)
+    await s.me.says('1. Also what time is the call')
+    await tick(120)
+    const m = (await s.assistant.heard()).at(-1)
+    assert.equal(m.text, '1. Also what time is the call')
+    assert.match(String(m.notes), new RegExp(`ref ${maya.code}`))
+    assert.equal((await s.assistant.pointsAt(maya.code)).sent, true)
+    assert.deepEqual(s.everythingSent(), [`${MAYA}: Running late, 10 min`])
+  } finally { await s.end() }
+})
+
+test('Found by the review (0.6.0): a yes that opens a longer message is held by the same doubts as a plain yes: after a question of the assistant\'s it gets the "first decide" note, never "NOW"', async () => {
+  const s = await stage()
+  try {
+    await s.assistant.putsUp('Maya mobile', ['Running late, 10 min'])
+    await s.assistant.replies('Also, want me to book the table for 8?')
+    await s.me.says('Yes. And what is on my calendar tomorrow?')
+    await tick(120)
+    assert.deepEqual(s.everythingSent(), [])
+    const notes = String((await s.assistant.heard()).at(-1).notes)
+    assert.match(notes, /you asked him a question after it was shown, so his words may answer that\. First decide what his words were about/, 'the same note as a plain yes')
+    assert.doesNotMatch(notes, /NOW, before anything else/)
+  } finally { await s.end() }
+  // (a check put up from one of his Claude chats: test/terminal.test.ts)
+})
+
+test('Found by the review (0.6.0): "Not yet, let me check" after a yes takes it back; a when with no clock time ("Send it. When I tell you") never lets the same words go now', async () => {
+  for (const words of ['Yes. Not yet, let me check with her first', 'Send it. Not now', 'Yes. Not today']) {
+    const s = await stage()
+    try {
+      await s.assistant.putsUp('Maya mobile', ['Running late, 10 min'])
+      await s.me.says(words)
+      await tick(120)
+      assert.doesNotMatch(String((await s.assistant.heard()).at(-1).notes ?? ''), /he gave a time/, `${words}: not a time`)
+      const again = await s.assistant.triesToPutUp('Maya mobile', ['Running late, 10 min'])
+      assert.equal(again.status, 200)
+      assert.ok(!again.body.sent, `${words}: the same words are shown, never sent`)
+      assert.deepEqual(s.everythingSent(), [], words)
+    } finally { await s.end() }
+  }
+  for (const words of ['Send it. When I tell you', 'Yes. Until she replies, hold it', 'Send it. After lunch']) {
+    const s = await stage()
+    try {
+      await s.assistant.putsUp('Maya mobile', ['Running late, 10 min'])
+      await s.me.says(words)
+      await tick(120)
+      const again = await s.assistant.triesToPutUp('Maya mobile', ['Running late, 10 min'])
+      assert.equal(again.status, 200)
+      assert.ok(!again.body.sent, `${words}: with no send time the same words are only shown`)
+      assert.deepEqual(s.everythingSent(), [], words)
+    } finally { await s.end() }
+  }
+  // "Send it. Right now" is a when that is now: the same words go on that yes
+  const s = await stage()
+  try {
+    await s.assistant.putsUp('Maya mobile', ['Running late, 10 min'], { sendAt: s.clock.now() + 3 * HOUR })
+    await s.me.says('Send it. Right now please')
+    await tick(120)
+    const now = await s.assistant.putsUp('Maya mobile', ['Running late, 10 min'])
+    assert.equal(now.sent, true)
+    assert.deepEqual(s.got(MAYA), ['Running late, 10 min'])
+  } finally { await s.end() }
+})
+

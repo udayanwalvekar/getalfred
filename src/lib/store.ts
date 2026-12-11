@@ -253,6 +253,10 @@ export class Store {
   addPreviewMsg(code: string, msgId: string): void {
     this.db.prepare('INSERT OR IGNORE INTO preview_msgs(msg_id,code) VALUES(?,?)').run(msgId, code)
   }
+  /** What his message `msgId` approved and is going or gone in full (sending, sent, or waiting for its time; not one that failed in part or whole). */
+  approvedBy(msgId: string): Draft[] {
+    return (this.db.prepare("SELECT * FROM drafts WHERE approved_by_msg_id=? AND status IN ('sent','sending','scheduled')").all(msgId) as any[]).map(rowToDraft)
+  }
   /** Did exactly these bubbles already go (or are they set to go) to this chat since `since`? */
   alreadyGoing(chatRef: string, messages: string[], since: number): boolean {
     const rows = this.db.prepare("SELECT items FROM drafts WHERE status IN ('sent','sending','scheduled','partial') AND created_at>=?").all(since) as any[]

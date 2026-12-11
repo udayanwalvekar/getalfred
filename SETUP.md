@@ -145,7 +145,7 @@ Run `~/.alfred/current/bin/cli status`. When WhatsApp is connected, say:
 - "Your other AI agents on this Mac (Claude Code, Codex, Antigravity, Gemini CLI, Cursor's CLI) can be reached from
   WhatsApp now." Nothing to set up.
 - "Alfred speaks the agent-to-agent protocol.
-  By default only Alfred uses it: your agents can talk to Alfred, not to each other through it. You can extend that in settings. Agents can over-communicate, so Alfred keeps each one to a small talk budget." Nothing to set up.
+  Your agents can talk to Alfred, and, unless that is switched off in settings, to each other through it. Agents can over-communicate, so Alfred keeps each one to a small talk budget." Nothing to set up.
 - "The first time Alfred passes a message to an agent in a Terminal tab, your Mac asks once whether "node" may control
   Terminal. That's Alfred. Say OK."
 
@@ -153,7 +153,7 @@ If something failed, say what the log says in one plain line, and offer to try a
 
 ## 9. Old chats (offer once)
 Only if `/Applications/WhatsApp.app` exists.
-Say: "The morning brief and messaging people need Alfred to read your old chats. That needs one switch in System Settings. Want it?"
+Say: "The morning brief, messaging people and people notes need Alfred to read your old chats. That needs one switch in System Settings. Want it?"
 On yes, start `~/.alfred/current/bin/cli history` in the background. System Settings and a Finder window open. Say:
 - "Drag the file wa-history-copy from the Finder window into the list in System Settings."
 - "Make sure its switch is on."

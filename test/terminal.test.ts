@@ -597,6 +597,21 @@ test('his one yes on WhatsApp sends the app chat\'s words once; a second yes sen
   } finally { await t.end() }
 })
 
+test('0.6.0 port: "Yes. And ..." on a check from the Claude app is held like a plain yes there: other things were said after it, so the session is told to decide first', async () => {
+  const t = await terminal()
+  try {
+    await t.chat().putsUp({ items: [{ to: 'Lena Ortiz', messages: ['running late'] }] }, APP)
+    await t.b.http('POST', '/self/send', { text: 'Your 3 pm moved to 4.' }) // the session says something after it
+    await onPhone(t, 'Yes. And what is on tomorrow?')
+    await tick(200)
+    assert.deepEqual(t.got(LENA), [])
+    const ev = (await t.b.http('GET', '/events?after=0&wait=0')).body.events as any[]
+    const m = ev.filter(e => e.kind === 'message').at(-1)
+    assert.equal(m?.payload?.text, 'Yes. And what is on tomorrow?')
+    assert.match(String(m?.payload?.notes), /other things were said after it was shown, so his yes may be about those\. First decide what his words were about/)
+  } finally { await t.end() }
+})
+
 test('"no" on WhatsApp drops it; anything else leaves it unsent and it is not put up again; the same words are refused unless he asks', async () => {
   const t = await terminal()
   try {

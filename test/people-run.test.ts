@@ -58,16 +58,18 @@ test('people run: with the part off nothing at all happens: nothing read, writte
   assert.equal(ask.calls.length, 0)
   assert.equal(freshened, 0)
   assert.deepEqual(s.notices, [])
-  // and the switch itself: off until features.ts knows the part, and while it is off in the settings file
+  // and the switch itself: off while it is off in the settings file
   const state = tmp()
-  assert.equal(peopleOn(state), false)
-  writeSettings(state, normalize({ features: { history: true } }))
+  writeSettings(state, normalize({ features: { people: false, history: true } }))
   assert.equal(peopleOn(state), false)
 })
 
 test('people run: the switch is the settings file\'s, and needs old chats (once features.ts knows the part)', { skip: !FEATURE_NAMES.includes('people' as any) && 'features.ts does not list the part yet' }, () => {
   const state = tmp()
-  assert.equal(peopleOn(state), false, 'off by default')
+  assert.equal(peopleOn(state), true, 'a new install (no settings file yet): on since 0.6.0')
+  // a file from an older version that has no line for people notes (that install had them off): still off
+  writeFileSync(join(state, 'kit-settings.json'), JSON.stringify({ version: 1, features: { history: true } }))
+  assert.equal(peopleOn(state), false, 'an older install keeps them off')
   writeSettings(state, normalize({ features: { people: true, history: true } }))
   assert.equal(peopleOn(state), true)
   writeSettings(state, normalize({ features: { people: true, history: false } }))
@@ -76,7 +78,7 @@ test('people run: the switch is the settings file\'s, and needs old chats (once 
 
 test('people run: the command, with the part off, says so and leaves everything alone', () => {
   const state = tmp(), home = tmp()
-  writeSettings(state, normalize({}))
+  writeSettings(state, normalize({ features: { people: false } }))
   for (const mode of ['build', 'refresh']) {
     const r = spawnSync(process.execPath, [join(REPO, 'scripts', 'people.ts'), mode, '--no-fetch'], {
       env: { ...process.env, CLAUDE_WA_STATE: state, CLAUDE_WA_HOME: home, CLAUDE_WA_NO_CONFIG: '1', CLAUDE_WA_CLAUDE_BIN: '/nonexistent/claude', CLAUDE_WA_PORT: '1' },

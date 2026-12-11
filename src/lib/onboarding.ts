@@ -17,8 +17,12 @@ export function firstName(pushName: unknown): string | null {
   return clean.length >= 2 && clean.length <= 20 ? clean : null
 }
 
-/** The welcome: one short message with what it can do, then one more. Only what is switched on is promised. */
-export function welcomeMessages(name: string | null, s: KitSettings): string[] {
+/**
+ * The welcome: one short message with what it can do, then one more. Only what is switched on is promised.
+ * `historyReady` false = old chats are switched on but this Mac can't read them yet (the history helper's switch).
+ * `first` false = this Mac was linked before and welcomed then (a re-link): the people notes paragraph is not said again.
+ */
+export function welcomeMessages(name: string | null, s: KitSettings, o: { historyReady?: boolean; first?: boolean } = {}): string[] {
   // the browser rides on the first bullet, so build your own feature gets one of its own and the welcome stays at five
   // (his "highlight the build any feature you want proactively", 30 Nov 2026; a bullet is at most 37 characters)
   const can: string[] = [isOn(s, 'browser') ? 'Work on your laptop, browser too' : 'Work on your laptop for you']
@@ -32,9 +36,17 @@ export function welcomeMessages(name: string | null, s: KitSettings): string[] {
     `Hi${name ? ` ${name}` : ''}! I run on your laptop, but you can talk to me here. I can:\n\n${can.map(c => `• ${c}`).join('\n')}`,
     `You can send me ${isOn(s, 'voice') ? 'voice notes, photos, anything' : 'messages, photos, anything'}.`
       // message from your Claude: one plain line, and that it changed their Claude Code (two small hooks)
-      + (isOn(s, 'fromClaude') ? '\n\nIn any Claude chat on this laptop, you can also ask Claude to WhatsApp someone. You say yes in that chat, or here from the Claude app. For that I added two small hooks to your Claude Code.' : ''),
+      + (isOn(s, 'fromClaude') ? '\n\nIn any Claude chat on this laptop, you can also ask Claude to WhatsApp someone. You say yes in that chat, or here from the Claude app. For that I added two small hooks to your Claude Code.' : '')
+      // people notes start on (0.6.0): the first read uses part of their Claude plan, so a new install hears it once,
+      // here. Said whenever the switch is on, also while old chats are still off (setup from the Claude app turns them
+      // on after this welcome): then it says the read waits for them.
+      + (s.features.people && o.first !== false ? `\n\n${PEOPLE_WELCOME(isOn(s, 'people') && o.historyReady !== false)}` : ''),
   ]
 }
+
+/** The welcome's line about people notes: on, when the first read happens, what it costs, how to stop it. */
+export const PEOPLE_WELCOME = (tonight: boolean) =>
+  `People notes are on. ${tonight ? "Tonight I'll read your chats" : "Once I can read your old chats, I'll read them that night"} once and make a private note on this laptop about each person you talk to. That first read uses part of your Claude plan, more if you have years of chats. Say 'turn off people notes' to stop it.`
 
 /**
  * "settings": every part with ✅ (working) or ⬜, then, in one line, what switched-on parts still wait for, then how
@@ -59,10 +71,10 @@ export function settingsText(s: KitSettings, briefAt?: string, o: { historyReady
   return [`Here's what's on:`, '', ...rows, '', ...notes, ...(notes.length ? [''] : []), how].join('\n')
 }
 
-/** What settings (and SETUP.md, the README) say about agent-to-agent. */
+/** What settings (and SETUP.md, the README) say about agent-to-agent. Agents talking to each other is on for a new install since 0.6.0. */
 export const A2A_WORDS = (relay: boolean) => relay
-  ? `Alfred speaks the agent-to-agent protocol. You let your agents talk to each other through it too ('turn off agents talking to each other' to go back to Alfred only). Agents can over-communicate, so Alfred keeps each one to a small talk budget: ${TALK.perHour} A2A messages an hour each way, and ${TALK.rounds} back-and-forths without you, then one line to you.`
-  : `Alfred speaks the agent-to-agent protocol. By default only Alfred uses it: your agents can talk to Alfred, not to each other through it. Say 'turn on agents talking to each other' to extend it. Agents can over-communicate, so Alfred keeps each one to a small talk budget: ${TALK.perHour} A2A messages an hour each way, and ${TALK.rounds} back-and-forths without you, then one line to you.`
+  ? `Alfred speaks the agent-to-agent protocol. Your agents can talk to Alfred, and to each other through it ('turn off agents talking to each other' to keep it to Alfred only). Agents can over-communicate, so Alfred keeps each one to a small talk budget: ${TALK.perHour} A2A messages an hour each way, and ${TALK.rounds} back-and-forths without you, then one line to you.`
+  : `Alfred speaks the agent-to-agent protocol. Only Alfred uses it now: your agents can talk to Alfred, not to each other through it. Say 'turn on agents talking to each other' to extend it. Agents can over-communicate, so Alfred keeps each one to a small talk budget: ${TALK.perHour} A2A messages an hour each way, and ${TALK.rounds} back-and-forths without you, then one line to you.`
 
 /** What he types to switch a part: its name in the chat, or the short form people say ("old chats"). */
 const sayName = (f: Feature) => f === 'history' ? 'old chats' : labelOf(f).toLowerCase()

@@ -3,7 +3,7 @@
   "title": "Alfred",
   "npm": "getalfred",
   "port": 4517,
-  "tagline": "A WhatsApp assistant on your Mac: Claude Code in your WhatsApp. You message yourself, and your laptop does the work.",
+  "tagline": "The most powerful personal assistant on your phone, on WhatsApp. Runs on your Mac: you message yourself, and your Mac does the work.",
   "formerly": "genie",
   "setup": "https://udayan.co/alfred/setup",
   "source": "https://github.com/udayanwalvekar/getalfred"

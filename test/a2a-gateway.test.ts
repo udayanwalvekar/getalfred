@@ -215,14 +215,15 @@ test('over A2A the bridge\'s marks never come through; a contextId is capped; Co
   } finally { await g.b.bridge.stop() }
 })
 
-test('Alfred only, by default: an agent may message Alfred, but may not use Alfred to reach another agent or one of his sessions', async () => {
+test('Alfred only, while agents talking to each other is off: an agent may message Alfred, but may not use Alfred to reach another agent or one of his sessions', async () => {
   assert.equal(isOn(DEFAULTS, 'a2aGateway'), true, 'Alfred speaks it')
-  assert.equal(isOn(DEFAULTS, 'agentRelay'), false, 'agents talking to each other: off until he turns it on')
-  assert.ok(OFF_BY_DEFAULT.includes('agentRelay'))
+  assert.equal(isOn(DEFAULTS, 'agentRelay'), true, 'agents talking to each other: on for a new install since 0.6.0')
+  assert.ok(!OFF_BY_DEFAULT.includes('agentRelay'))
+  const ALFRED_ONLY: KitSettings = { ...DEFAULTS, features: { ...DEFAULTS.features, agentRelay: false } }
   const dir = tmp()
   const deps = gatewayDeps(DEFAULTS, dir, 4517)!
   assert.equal(deps.port, 4519); assert.ok(existsSync(join(dir, A2A_TOKEN_FILE)), 'the token, readable only by him')
-  const g = await gatewayBridge({ features: DEFAULTS })
+  const g = await gatewayBridge({ features: ALFRED_ONLY })
   try {
     const card = (await g.call('/.well-known/agent-card.json', { token: null })).body
     assert.match(card.description, /Alfred only: agents can talk to Alfred, not to each other through it\./)
@@ -230,7 +231,7 @@ test('Alfred only, by default: an agent may message Alfred, but may not use Alfr
     assert.equal(o.body.result.task.status.state, 'TASK_STATE_COMPLETED', 'a message for Alfred is fine')
     assert.equal(g.b.sock.toSelf().at(-1)!.content.text, '⚛️ 🤖 Over A2A, a program calling itself “Builder” says: “the nightly build failed”')
     const l = await g.call('/agents')
-    assert.equal(l.status, 403); assert.match(l.body.error, /^Alfred only: by default your agents can talk to Alfred, not to each other through it/)
+    assert.equal(l.status, 403); assert.match(l.body.error, /^Alfred only: your agents can talk to Alfred, not to each other through it/)
     const relayed = await g.rpc(`/a/${slugOf(geminiCli)}/`, 'SendMessage', g.msg('summarise the README', true, 'Builder'))
     assert.equal(relayed.body.error.code, -32000); assert.match(relayed.body.error.message, /turn on agents talking to each other/)
     assert.equal((await g.call(`/a/${slugOf(geminiCli)}/.well-known/agent-card.json`)).status, 403, 'no card for his agents either')
@@ -244,9 +245,13 @@ test('Alfred only, by default: an agent may message Alfred, but may not use Alfr
     assert.deepEqual(g.typed, [[801, 'summarise the README']])
     assert.equal((await g.call('/agents')).status, 200)
   } finally { await g.b.bridge.stop() }
-  const s = settingsText(DEFAULTS)
-  assert.match(s, /Alfred speaks the agent-to-agent protocol\. By default only Alfred uses it: your agents can talk to Alfred, not to each other through it\. Say 'turn on agents talking to each other' to extend it\. Agents can over-communicate, so Alfred keeps each one to a small talk budget: 10 A2A messages an hour each way, and 3 back-and-forths without you, then one line to you\./)
+  const s = settingsText(ALFRED_ONLY)
+  assert.match(s, /Alfred speaks the agent-to-agent protocol\. Only Alfred uses it now: your agents can talk to Alfred, not to each other through it\. Say 'turn on agents talking to each other' to extend it\. Agents can over-communicate, so Alfred keeps each one to a small talk budget: 10 A2A messages an hour each way, and 3 back-and-forths without you, then one line to you\./)
   assert.match(s, /• ⬜ Agents talking to each other/)
+  // a new install: on, and settings says how to keep it to Alfred only, and the budget
+  const d = settingsText(DEFAULTS)
+  assert.match(d, /• ✅ Agents talking to each other/)
+  assert.match(d, /Alfred speaks the agent-to-agent protocol\. Your agents can talk to Alfred, and to each other through it \('turn off agents talking to each other' to keep it to Alfred only\)\. Agents can over-communicate, so Alfred keeps each one to a small talk budget: 10 A2A messages an hour each way, and 3 back-and-forths without you, then one line to you\./)
   assert.deepEqual(parseSwitch('turn on agents talking to each other'), { feature: 'agentRelay', on: true })
 })
 

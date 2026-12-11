@@ -28,10 +28,10 @@ export const FEATURES = {
   browser: 'a browser of its own on this Mac (its own profile, not his everyday browser), for looking things up and filling pages',
   agents: 'his other AI agents on this Mac: Claude Code, Codex and Antigravity (Gemini) sessions, Gemini CLI and Cursor CLI open in Terminal, and A2A agents he connects; what each is doing, and passing a message to one (Claude Code: its own messaging; Codex: codex queue; Antigravity, Gemini CLI, Cursor CLI: typed into their Terminal tab; A2A agents: over A2A)',
   agentPings: 'a ping on WhatsApp when one of his Claude Code, Codex or Antigravity sessions finishes a long job or waits for him (needs agents)',
-  a2aGateway: 'agent-to-agent (A2A): Alfred speaks the agent-to-agent protocol on this Mac (127.0.0.1 only, a token needed). Alfred only by default: his agents can message Alfred (shown to him) and Alfred can message agents that speak A2A, never one agent another through Alfred; each agent keeps to a talk budget (needs agents)',
-  agentRelay: 'agents talking to each other: lets his agents reach each other (and his sessions) through Alfred\'s A2A address, each its own way; off by default (agents can over-communicate), and the talk budget still applies (needs agent-to-agent)',
-  people: 'people notes: a private page about each person he really talks to and each group he takes part in, read once from his chat history and kept up to date every night (off by default: the first read uses part of his Claude plan; needs chat history)',
-  talkForMe: 'talk for me: for the minutes he sets, the assistant replies by itself to one person he names, in his voice; every line is shown to him (off by default; needs chat history)',
+  a2aGateway: 'agent-to-agent (A2A): Alfred speaks the agent-to-agent protocol on this Mac (127.0.0.1 only, a token needed). his agents can message Alfred (shown to him) and Alfred can message agents that speak A2A; one agent reaches another through Alfred only while agents talking to each other is on; each agent keeps to a talk budget (needs agents)',
+  agentRelay: 'agents talking to each other: lets his agents reach each other (and his sessions) through Alfred\'s A2A address, each its own way; agents can over-communicate, so the talk budget always applies (needs agent-to-agent)',
+  people: 'people notes: a private page about each person he really talks to and each group he takes part in, read once from his chat history and kept up to date every night (the first read, the first night, uses part of his Claude plan: the welcome says so; needs chat history)',
+  talkForMe: 'talk for me: for the minutes he sets, the assistant replies by itself to one person he names, in his voice; it starts only on his own words in his own chat, and every line is shown to him (needs chat history)',
   fromClaude: 'message from your Claude: in any Claude chat on this Mac, Claude can put a WhatsApp message to someone up for his yes: typed in a Claude Code chat in Terminal (two small hooks in his Claude Code settings), or here on WhatsApp from the Claude app (needs send checks)',
   addons: 'build your own feature: "build me a feature that …" has a helper build an add-on (skills, rules, scheduled tasks, a connection his Claude Code already has), tested, switched on only after his yes',
 } as const
@@ -131,19 +131,28 @@ export type KitSettings = {
 }
 
 /**
- * Parts that start switched off: he turns them on himself, in the chat. A saved switch always wins: setup saves every
- * switch (kit-config), so an install whose file says a part is off keeps it off after an update. Only a part the file
- * has no line for (a new install, or a part newer than the file) gets its default.
+ * Parts that start switched off for a new install: none since 0.6.0 (his words, 11 Dec 2026: "Alfred by default should
+ * have all the features on"). A saved switch always wins: setup saves every switch (kit-config), so an install whose
+ * file says a part is off keeps it off after an update. Only a part the file has no line for gets a default (see
+ * readSettings for files made by versions before 0.6.0).
  */
-// agents talking to each other through Alfred too (his words, 30 Nov 2026: "have this agent-to-agent protocol limitation
-// only for Alfred, unless the user wants to extend this permission later"): Alfred's own A2A use is on, the relay is not
-export const OFF_BY_DEFAULT: Feature[] = ['people', 'talkForMe', 'agentRelay']
+export const OFF_BY_DEFAULT: Feature[] = []
+
+/**
+ * Parts that started off before 0.6.0: people notes (their first read uses a real part of his Claude plan), talk for
+ * me (it answers someone by itself) and agents talking to each other (his words, 30 Nov 2026: "have this
+ * agent-to-agent protocol limitation only for Alfred, unless the user wants to extend this permission later"). A
+ * settings file made by an older version, before the part existed and never switched since, has no line for it; that
+ * install had it off, so it stays off: an update changes nothing he had. New installs have no file yet: all on.
+ */
+export const OFF_BEFORE_0_6: Feature[] = ['people', 'talkForMe', 'agentRelay']
 
 export const DEFAULTS: KitSettings = {
   version: SETTINGS_VERSION,
-  // every part on, except people notes (their first read uses a real part of his Claude plan) and talk for me (it
-  // answers someone by itself): he turns those on himself. Build your own feature is on since 30 Nov 2026 (the first
-  // user: "let's turn it on, no, by default. Why is it turned off?"); each add-on still goes on only on his yes.
+  // every part on (since 0.6.0, his "all the features on"). Each one that acts for him still waits for him: talk for
+  // me starts only on his own words, a message to anyone only on his yes, an add-on only on his yes, and agents
+  // talking to each other keep to the talk budget. The welcome tells a new install that people notes read their
+  // chats the first night (src/lib/onboarding.ts).
   features: Object.fromEntries(FEATURE_NAMES.map(f => [f, !OFF_BY_DEFAULT.includes(f)])) as Record<Feature, boolean>,
   replyPrefix: '⚛️ ',
   model: 'sonnet',
@@ -169,8 +178,18 @@ export function normalize(raw: unknown): KitSettings {
 
 export function readSettings(stateDir: string): KitSettings {
   const p = join(stateDir, SETTINGS_FILE)
-  if (!existsSync(p)) return normalize({})
-  try { return normalize(JSON.parse(readFileSync(p, 'utf8'))) } catch { return normalize({}) }
+  if (!existsSync(p)) return normalize({}) // a new install: the defaults (kit-config saves them at setup)
+  let j: any = {}
+  try { j = JSON.parse(readFileSync(p, 'utf8')) } catch { /* unreadable: the defaults, as for any install that has a file */ }
+  return normalize(savedBefore06(j))
+}
+
+/** A file that exists keeps people notes, talk for me and agents talking to each other off when it has no line for them (OFF_BEFORE_0_6). */
+function savedBefore06(raw: unknown): unknown {
+  const j = (raw && typeof raw === 'object' ? raw : {}) as any
+  const features = { ...(j.features && typeof j.features === 'object' ? j.features : {}) }
+  for (const f of OFF_BEFORE_0_6) if (typeof features[f] !== 'boolean') features[f] = false
+  return { ...j, features }
 }
 
 export function writeSettings(stateDir: string, s: KitSettings): void {

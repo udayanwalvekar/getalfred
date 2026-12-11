@@ -381,7 +381,7 @@ test('a quote-reply to an old voice note says which note, when, and what it says
   const db = new DatabaseSync(src)
   const sentAt = Date.now() / 1000 - 2 * 86400
   db.prepare('INSERT INTO ZWACHATSESSION VALUES (?,?,?,?,?,?,?,?,?,?)').run(20, 0, 0, 0, 0, sentAt - APPLE, SELF_JID, null, 'You', 50)
-  db.prepare('INSERT INTO ZWAMEDIAITEM VALUES (?,?,?,?)').run(20, 50, 'Media/voice.opus', null)
+  db.prepare('INSERT INTO ZWAMEDIAITEM (Z_PK, ZMESSAGE, ZMEDIALOCALPATH, ZTITLE) VALUES (?,?,?,?)').run(20, 50, 'Media/voice.opus', null)
   db.prepare('INSERT INTO ZWAMESSAGE VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(50, 1, 3, 20, null, 20, sentAt - APPLE, null, null, 'OLDVOICE1', null)
   db.close()
   const downloaded: any[] = []

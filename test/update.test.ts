@@ -78,25 +78,29 @@ test('a newer release: tested before it switches, then in use; the one before is
   assert.match(m.run('update').stdout, /0\.1\.1 is the latest/)
 })
 
-test('build your own feature is on for a new install; an install whose saved settings say off keeps it off after an update (30 Nov 2026)', () => {
+test('every part is on for a new install (0.6.0); an install whose saved settings say off keeps it off after an update', () => {
   const saved = (m: ReturnType<typeof setUp>) => readFileSync(join(m.app, 'state', 'kit-settings.json'), 'utf8')
   const fresh = setUp('0.1.0')
-  assert.equal(JSON.parse(saved(fresh)).features.addons, true, 'a new install: on')
-  assert.match(readFileSync(join(fresh.app, 'home', 'CLAUDE.md'), 'utf8'), /## Build your own feature: add-ons/)
-  // made by a version from before the change: its setup saved every switch, build your own feature off
+  const features = JSON.parse(saved(fresh)).features
+  assert.deepEqual(Object.keys(features).filter(f => !features[f]), [], 'a new install: every part on')
+  for (const h of ['## Build your own feature: add-ons', '## People notes: who is who in his chats', '## Talk for me: replying to one person']) {
+    assert.ok(readFileSync(join(fresh.app, 'home', 'CLAUDE.md'), 'utf8').includes(h), `the session reads: ${h}`)
+  }
+  // made by a version from before the change (0.5.0 started these four off at one time or another): its setup saved every switch
   const before = setUp('0.1.0', root => {
     const f = join(root, 'src', 'lib', 'features.ts'), text = readFileSync(f, 'utf8')
-    assert.ok(text.includes("OFF_BY_DEFAULT: Feature[] = ['people', 'talkForMe', 'agentRelay']"))
-    writeFileSync(f, text.replace("OFF_BY_DEFAULT: Feature[] = ['people', 'talkForMe', 'agentRelay']", "OFF_BY_DEFAULT: Feature[] = ['people', 'talkForMe', 'agentRelay', 'addons']"))
+    assert.ok(text.includes('OFF_BY_DEFAULT: Feature[] = []'))
+    writeFileSync(f, text.replace('OFF_BY_DEFAULT: Feature[] = []', "OFF_BY_DEFAULT: Feature[] = ['people', 'talkForMe', 'agentRelay', 'addons']"))
   })
   const was = saved(before)
-  assert.equal(JSON.parse(was).features.addons, false, 'the old version saved it off')
+  for (const f of ['people', 'talkForMe', 'agentRelay', 'addons']) assert.equal(JSON.parse(was).features[f], false, `the old version saved ${f} off`)
   makeRelease(before.rel, '0.1.1'); before.releases('0.1.0', '0.1.1')
   const r = before.run('update')
   assert.equal(r.status, 0, r.stdout + r.stderr)
   assert.equal(before.now(), '0.1.1')
   assert.equal(saved(before), was, 'his saved switches are left exactly as they were')
-  assert.doesNotMatch(readFileSync(join(before.app, 'home', 'CLAUDE.md'), 'utf8'), /add-ons/, 'and the session is not told about add-ons')
+  const rules = readFileSync(join(before.app, 'home', 'CLAUDE.md'), 'utf8')
+  assert.doesNotMatch(rules, /add-ons|## People notes|## Talk for me/, 'and the session is not told about them')
 })
 
 test('a release whose own tests fail is never switched to, and updates skip it from then on', () => {

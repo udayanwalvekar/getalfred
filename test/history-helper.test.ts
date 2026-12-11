@@ -363,9 +363,9 @@ function withMedia(): { src: string; dir: string } {
   writeFileSync(join(dir, 'Message/Media/chat1/a/b/note-1.opus'), 'OPUSBYTES')
   writeFileSync(join(dir, 'secret.txt'), 'NOT FOR YOU')
   const db = new DatabaseSync(src)
-  db.prepare('INSERT INTO ZWAMEDIAITEM VALUES (?,?,?,?)').run(2, 20, 'Media/chat1/a/b/photo-1.jpg', null)
-  db.prepare('INSERT INTO ZWAMEDIAITEM VALUES (?,?,?,?)').run(3, 21, 'Media/chat1/a/b/note-1.opus', null)
-  db.prepare('INSERT INTO ZWAMEDIAITEM VALUES (?,?,?,?)').run(4, 22, null, null) // never downloaded on this Mac
+  db.prepare('INSERT INTO ZWAMEDIAITEM (Z_PK, ZMESSAGE, ZMEDIALOCALPATH, ZTITLE) VALUES (?,?,?,?)').run(2, 20, 'Media/chat1/a/b/photo-1.jpg', null)
+  db.prepare('INSERT INTO ZWAMEDIAITEM (Z_PK, ZMESSAGE, ZMEDIALOCALPATH, ZTITLE) VALUES (?,?,?,?)').run(3, 21, 'Media/chat1/a/b/note-1.opus', null)
+  db.prepare('INSERT INTO ZWAMEDIAITEM (Z_PK, ZMESSAGE, ZMEDIALOCALPATH, ZTITLE) VALUES (?,?,?,?)').run(4, 22, null, null) // never downloaded on this Mac
   const m = db.prepare('INSERT INTO ZWAMESSAGE VALUES (?,?,?,?,?,?,?,?,?,?,?)')
   m.run(20, 0, 1, 2, null, 2, 1, null, null, 'P-1', null)
   m.run(21, 0, 3, 2, null, 3, 2, null, null, 'V-1', null)

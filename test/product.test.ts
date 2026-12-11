@@ -32,7 +32,9 @@ const WELCOME_1 = `⚛️ Hi Sam! I run on your laptop, but you can talk to me h
 • Send you a brief every morning
 • Talk to your other AI agents
 • Build any feature you want`
-const WELCOME_2 = '⚛️ You can send me voice notes, photos, anything.\n\nIn any Claude chat on this laptop, you can also ask Claude to WhatsApp someone. You say yes in that chat, or here from the Claude app. For that I added two small hooks to your Claude Code.'
+const PEOPLE_TONIGHT = "People notes are on. Tonight I'll read your chats once and make a private note on this laptop about each person you talk to. That first read uses part of your Claude plan, more if you have years of chats. Say 'turn off people notes' to stop it."
+const PEOPLE_LATER = "People notes are on. Once I can read your old chats, I'll read them that night once and make a private note on this laptop about each person you talk to. That first read uses part of your Claude plan, more if you have years of chats. Say 'turn off people notes' to stop it."
+const WELCOME_2 = `⚛️ You can send me voice notes, photos, anything.\n\nIn any Claude chat on this laptop, you can also ask Claude to WhatsApp someone. You say yes in that chat, or here from the Claude app. For that I added two small hooks to your Claude Code.\n\n${PEOPLE_TONIGHT}`
 
 test('just linked, he says "hi": two messages, word for word, and the hi never costs a model turn', async () => {
   const dir = tmp()
@@ -73,12 +75,42 @@ test('the welcome promises only what is switched on, and works without a name', 
   assert.match(m1!, /• Work on your laptop for you\n/, 'browser off: the first bullet without it')
   assert.doesNotMatch(welcomeMessages('Sam', off('addons'))[0]!, /feature/, 'build your own feature off: no word about it')
   for (const said of ['turn off build any feature', 'turn on build any feature you want']) assert.equal(parseSwitch(said)?.feature, 'addons', 'the welcome\'s own words switch it')
-  assert.equal(m2, 'You can send me messages, photos, anything.\n\nIn any Claude chat on this laptop, you can also ask Claude to WhatsApp someone. You say yes in that chat, or here from the Claude app. For that I added two small hooks to your Claude Code.')
-  assert.equal(welcomeMessages(null, off('browser', 'agents', 'voice', 'fromClaude'))[1], 'You can send me messages, photos, anything.', 'message from your Claude off: no word about hooks')
+  assert.equal(m2, `You can send me messages, photos, anything.\n\nIn any Claude chat on this laptop, you can also ask Claude to WhatsApp someone. You say yes in that chat, or here from the Claude app. For that I added two small hooks to your Claude Code.\n\n${PEOPLE_TONIGHT}`)
+  assert.equal(welcomeMessages(null, off('browser', 'agents', 'voice', 'fromClaude', 'people'))[1], 'You can send me messages, photos, anything.', 'message from your Claude off: no word about hooks')
   assert.doesNotMatch(welcomeMessages('Sam', off('history'))[1]!, /hooks/, 'it needs old chats too')
   assert.doesNotMatch(welcomeMessages('Sam', off('history'))[0]!, /Message people|brief every morning/, 'both need old chats')
   assert.equal(firstName('  Sam  Rivera '), 'Sam')
   assert.equal(firstName('📱'), null)
+})
+
+test('people notes start on (0.6.0): the welcome says once that they are on, when the first read happens, that it uses part of the Claude plan, and how to stop it', () => {
+  assert.equal(welcomeMessages('Sam', DEFAULTS)[1]!.split('\n\n').at(-1), PEOPLE_TONIGHT)
+  assert.equal(welcomeMessages('Sam', DEFAULTS, { historyReady: true })[1]!.split('\n\n').at(-1), PEOPLE_TONIGHT)
+  // old chats switched on, but this Mac can't read them yet (the history helper's switch): no promise of tonight
+  assert.equal(welcomeMessages('Sam', DEFAULTS, { historyReady: false })[1]!.split('\n\n').at(-1), PEOPLE_LATER)
+  // old chats still off (setup from the Claude app turns them on after the welcome): still told, the read waits for them
+  assert.equal(welcomeMessages('Sam', off('history'))[1]!.split('\n\n').at(-1), PEOPLE_LATER)
+  assert.doesNotMatch(welcomeMessages('Sam', off('people')).join('\n'), /People notes/, 'off (an install that has them off): not a word')
+  // a re-link (repair, a phone that logged out) gets the welcome again, but not this: nothing is "tonight" then
+  assert.doesNotMatch(welcomeMessages('Sam', DEFAULTS, { first: false }).join('\n'), /People notes/)
+  assert.deepEqual(parseSwitch('turn off people notes'), { feature: 'people', on: false }, 'the welcome\'s own words switch them off')
+})
+
+test('linked again later (repair, a phone that logged out): the welcome comes again, without the people notes paragraph', async () => {
+  const dir = tmp()
+  writeFileSync(join(dir, WELCOME_DUE), 'now')
+  const b = await startBridge({ dir, deps: { timings: FAST, agentTickMs: 0 } })
+  try {
+    say(b, 'L1', 'hi', 'Sam Rivera')
+    await until(() => b.sock.toSelf().length >= 2)
+    assert.match(b.sock.toSelf()[1]!.content.text, /People notes are on/, 'the first link: told once')
+    writeFileSync(join(dir, WELCOME_DUE), 'again') // what a new link writes
+    say(b, 'L2', 'hi', 'Sam Rivera')
+    await until(() => b.sock.toSelf().length >= 4)
+    await tick(100)
+    assert.equal(b.sock.toSelf()[2]!.content.text, WELCOME_1)
+    assert.doesNotMatch(b.sock.toSelf()[3]!.content.text, /People notes/, 'not "tonight" again')
+  } finally { await b.bridge.stop() }
 })
 
 test('group intro in the welcome and settings: said in the messaging bullet while it is on (no extra bullet; gone when it or what it needs is off), its own line in settings, and the names he uses switch it', () => {
@@ -148,7 +180,7 @@ test('"turn off old chats" says what else goes with it; "turn off the lights" is
   try {
     say(b, 'O1', 'turn off old chats')
     await until(() => b.sock.toSelf().length >= 1)
-    assert.equal(b.sock.toSelf()[0]!.content.text, '⚛️ Read your old chats is off. So are Morning brief, Message people for you, Group intro, Message from your Claude and Tidy your chats, since they need it.')
+    assert.equal(b.sock.toSelf()[0]!.content.text, '⚛️ Read your old chats is off. So are Morning brief, Message people for you, Group intro, Message from your Claude, Tidy your chats, People notes and Talk for me, since they need it.')
     say(b, 'O2', 'turn off the lights')
     await until(async () => (await toSession(b)).length > 0 as any, 2000)
     await tick(300)
@@ -330,14 +362,14 @@ test('"turn on old chats" before the laptop switch: it says first what it still 
   try {
     say(b, 'H1', 'turn on old chats')
     await until(() => b.sock.toSelf().length >= 1)
-    assert.equal(b.sock.toSelf()[0]!.content.text, `⚛️ Read your old chats is on. It needs one switch on your laptop first: open Terminal and type npx ${readProduct().npm} history. Then Morning brief, Message people for you, Group intro, Message from your Claude and Tidy your chats work too.`)
+    assert.equal(b.sock.toSelf()[0]!.content.text, `⚛️ Read your old chats is on. It needs one switch on your laptop first: open Terminal and type npx ${readProduct().npm} history. Then Morning brief, Message people for you, Group intro, Message from your Claude, Tidy your chats, People notes and Talk for me work too.`)
   } finally { await b.bridge.stop() }
   // one part comes along: "works"
   const one = await startBridge({ deps: { timings: FAST, agentTickMs: 0, features: off('history', 'reminders'), historyReady: () => false } })
   try {
     say(one, 'H2', 'turn on old chats')
     await until(() => one.sock.toSelf().length >= 1)
-    assert.match(one.sock.toSelf()[0]!.content.text, /Then Message people for you, Group intro, Message from your Claude and Tidy your chats work too\.$/)
+    assert.match(one.sock.toSelf()[0]!.content.text, /Then Message people for you, Group intro, Message from your Claude, Tidy your chats, People notes and Talk for me work too\.$/)
   } finally { await one.bridge.stop() }
 })
 
@@ -345,7 +377,7 @@ test('settings tells one truth: a part that waits for old chats is not ticked an
   const noHistory = off('history')
   const t = settingsText(noHistory)
   assert.match(t, /• ⬜ Morning brief at 9/)
-  assert.match(t, /Morning brief, Message people for you, Group intro, Message from your Claude and Tidy your chats need old chats: say 'turn on old chats'\./)
+  assert.match(t, /Morning brief, Message people for you, Group intro, Message from your Claude, Tidy your chats, People notes and Talk for me need old chats: say 'turn on old chats'\./)
   assert.match(t, /• ✅ Build your own feature/)
   assert.match(t, /Say 'turn off reminders' to change one\.$/, 'the morning brief is off, so the example is another part, never build your own feature')
   // old chats switched on, but the laptop switch is not done yet: nothing that needs it is ticked, and he is told

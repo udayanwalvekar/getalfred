@@ -28,6 +28,7 @@ You need a Mac and a Claude plan that includes Claude Code, like Pro or Max. Pas
 - **One click to sign in** to Claude Code for Terminal, which Alfred's background session runs on.
 - **A scan.** A page with a code opens. On your phone, open WhatsApp, then Settings, Linked devices, Link a device.
 - **Full Disk Access for one small helper**, only if WhatsApp for Mac is installed. That's how it reads your old chats, which the morning brief, messaging people and people notes need.
+- **Your Chrome logins, if you want.** Alfred's browser can use them, so it opens your sites signed in as you. Your Mac asks once to let it read Chrome's key; banking and payment sites are left out.
 
 Then search your own name in WhatsApp. That chat is Message yourself. Pin it and say hi. Its replies come from your own number, so your phone won't buzz for them.
 
@@ -56,7 +57,8 @@ Then my team wanted it. This is that, set up with one line.
 - **People notes.** A private note on your Mac about each person you talk to, so it knows who's who. The first night it reads your chats once, which uses part of your Claude plan. After that, only what's new.
 - **Talk for me.** "Talk for me with Sam for 10 min." It answers Sam in your voice for those minutes and shows you every line. It won't agree to money, codes, plans or promises.
 - **Build your own feature.** "Build me a feature that sends me a summary every Friday." Claude builds it, tests it and shows you what it does. It goes on after your yes.
-- **And the small things:** reminders, a browser on your Mac with its own profile, photos and files, archiving, muting and pinning chats.
+- **Your browser, signed in as you.** Alfred has its own hidden Chrome on your Mac. With your yes, it copies your Chrome logins into it once, so it opens your sites signed in as you. Banking and payment sites are left out, the logins stay on your Mac, and every page it opens is logged there. It submits, buys, books or posts only after your yes. For a site that won't copy, say "sign me in to linkedin.com" and a window opens on your Mac. "Forget my logins" deletes them all.
+- **And the small things:** reminders, photos and files, archiving, muting and pinning chats.
 
 Every part starts on; the ones that read your old chats wait for that one Mac switch. Type `settings` in the chat to see them all, and say "turn off talk for me" to change one.
 

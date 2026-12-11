@@ -70,7 +70,7 @@ test('setup writes his own paths and generic names: nothing points at another pe
   const { kit, home, c } = setUpKit()
   assert.equal(c.KIT_DIR, kit)
   assert.equal(c.CLAUDE_WA_STATE, join(home, `.${PRODUCT.name}`, 'state'))
-  assert.deepEqual(labels(c), { bridge: `local.${PRODUCT.name}.bridge`, session: `local.${PRODUCT.name}.session`, history: `local.${PRODUCT.name}.history` })
+  assert.deepEqual(labels(c), { bridge: `local.${PRODUCT.name}.bridge`, session: `local.${PRODUCT.name}.session`, history: `local.${PRODUCT.name}.history`, browser: `local.${PRODUCT.name}.browser` })
   assert.deepEqual(parseConfig(renderConfig(c)), c, 'config.env reads back exactly')
   for (const k of ['bridge', 'session', 'history'] as const) {
     const p = plist(k, c)

@@ -11,6 +11,8 @@
 #   <name> history          the one switch for reading old chats (Full Disk Access)
 #   <name> settings | on X | off X    which parts are on (the same as typing "settings" in the chat)
 #   <name> message '<json>' | chats NAME   what Claude runs in his Claude Code chats to WhatsApp someone after his yes
+#   <name> browser import | no | wipe | done | log | status   Alfred's own browser: copy the Chrome logins (after the
+#                           person's yes: one Mac keychain prompt), note a no, forget every login, close a sign-in window
 #   <name> start | stop | restart | logs | version | help
 #
 # With no terminal (an agent runs it, or <NAME>_PLAIN=1) it prints plain lines and asks nothing.
@@ -412,6 +414,7 @@ start_services() {
   fi
   load_service $LABEL_PREFIX.bridge && load_service $LABEL_PREFIX.session || return 1
   load_service $LABEL_PREFIX.people || log "the people notes job did not load"   # nightly; does nothing while the part is off
+  browser_service
   local i; for i in {1..30}; do bridge_get /ping >/dev/null && break; sleep 1; done
   bridge_get /ping >/dev/null || return 1
   # the 9:00 morning brief, once, and only when it is really on (it needs old chats; a later run never brings back
@@ -420,9 +423,29 @@ start_services() {
   return 0
 }
 
+# Alfred's own browser: running while it is in use (its launchd file is made), stopped and taken out while not.
+browser_service() {
+  if [[ -r $APP/launchd/$LABEL_PREFIX.browser.plist ]]; then load_service $LABEL_PREFIX.browser || log "the browser did not load"
+  else launchctl bootout $DOMAIN/$LABEL_PREFIX.browser 2>/dev/null; rm -f $HOME/Library/LaunchAgents/$LABEL_PREFIX.browser.plist; fi
+  return 0
+}
+
+# Alfred's own browser stopped, all of it: a sign-in window's helper first, killed outright (its tidy-up would start the
+# browser again), then the launchd job, then any Chrome on its profile (the window too), waited for: Chrome writes its
+# cookies as it ends, so nothing may delete the profile before it is gone.
+browser_halt() {
+  pkill -KILL -f "$APP/.*scripts/browser\.ts login" 2>/dev/null
+  launchctl bootout $DOMAIN/$LABEL_PREFIX.browser 2>/dev/null
+  local pat="--user-data-dir=$STATE/browser( |\$)" i
+  pkill -f -- "$pat" 2>/dev/null
+  for i in {1..40}; do pgrep -f -- "$pat" >/dev/null || return 0; sleep 0.25; done
+  pkill -KILL -f -- "$pat" 2>/dev/null; sleep 0.5; return 0
+}
+
 stop_services() {
   local l
   for l in $LABEL_PREFIX.session $LABEL_PREFIX.bridge $LABEL_PREFIX.people; do launchctl bootout $DOMAIN/$l 2>/dev/null; done
+  browser_halt
   ${TMUX_BIN:-tmux} kill-session -t "=$TMUXNAME" 2>/dev/null
   return 0
 }
@@ -503,6 +526,11 @@ cmd_install() {
   write_config || fail "could not write this Mac's settings" "See $LOG"
   ok "$TITLE $VERSION" "${APP/#$HOME/~}"
   link_command; log "the $NAME command: $( case $? in 0) print linked ;; 1) print 'linked, not on PATH' ;; *) print 'not linked' ;; esac )"   # an extra, never mentioned
+  # Alfred's own browser: Chrome for Testing (Playwright's, ~150 MB), only when this Mac has none yet
+  if browser_in_use; then
+    step "Getting $TITLE's browser" kit $APP/current/scripts/browser.ts install && ok "$TITLE's browser" "hidden, its own profile" \
+      || warn "$TITLE's browser is not ready yet" "it gets ready by itself later"
+  fi
   # voice notes: their tools and the 550 MB voice model download in the background
   if [[ -z ${(P)STANDIN_VAR} ]]; then
     ( nohup zsh $SELF voice-setup >>$APP/logs/voice-setup.log 2>&1 & ) >/dev/null 2>&1
@@ -534,6 +562,7 @@ cmd_install() {
   elif (( started == 2 )); then done_add "$(warn "$TITLE is set up but not started" "tell the person: Claude Code will run with permission prompts off, so it can work while they're away; WhatsApp links like WhatsApp Web (unofficial); it works while the laptop is awake. After their yes: $ACCEPT_VAR=1 $RUN start")"
   else done_add "$(warn "$TITLE did not start" "see $STATE/bridge.log")"; fi
   load_service $(update_plist >/dev/null; print $LABEL_PREFIX.update) && done_add "$(okline 'Updates' 'it checks at login and twice a day')"
+  (( started == 0 )) && browser_screen
   local was=$(istate_get installed)
   istate_set installed $VERSION; istate_set installed_at "$(date -u +%FT%TZ)"
   [[ -n $was && $was != $VERSION ]] && vcmp $VERSION $was && { istate_set previous $was; tell_whats_new $VERSION }
@@ -544,6 +573,35 @@ cmd_install() {
 
   # 7. What to do now
   finish_screen
+}
+
+# Alfred's own browser is in use here: switched on, not "off" in config.env, its launchd file made (kit-config files).
+browser_in_use() { [[ ${BROWSER:-headless} != off && -n $BROWSER_PORT && -r $APP/launchd/$LABEL_PREFIX.browser.plist ]] }
+
+# The person's Chrome logins in Alfred's browser: asked once, here, in plain words (what is copied, that it stays on
+# this Mac, banking left out, one Mac prompt). No terminal: nothing here; the chat asks (SETUP.md "Your Chrome logins").
+browser_screen() {
+  browser_in_use || return 0
+  local st; st=$(kit $APP/current/scripts/browser.ts status 2>/dev/null)
+  if [[ $st == *'"imported":true'* ]]; then done_add "$(okline "$TITLE's browser" 'signed in with your Chrome logins')"; return 0; fi
+  if [[ $st != *'"chromeLogins":true'* ]]; then
+    done_add "$(skipline "$TITLE's browser" 'starts signed out; on WhatsApp, say: sign me in to linkedin.com')"; return 0
+  fi
+  if (( ! FANCY )); then say "$TITLE's browser is ready, signed out. This Mac has Chrome logins it could use: ask the person first (SETUP.md, Your Chrome logins)."; return 0; fi
+  clear_screen; header
+  ASK_DEFAULT=2 ask "Use your Chrome logins in $TITLE's browser?" "It opens your sites signed in as you. Copied once from Chrome, banking sites left out. They stay on this Mac." \
+    "Copy them|your Mac asks once: click Allow" "Not now|on WhatsApp, say copy my logins any time"
+  if (( REPLY != 1 )); then
+    kit $APP/current/scripts/browser.ts asked no >/dev/null 2>&1
+    done_add "$(skipline 'Chrome logins not copied' 'on WhatsApp, say copy my logins any time')"; return 0
+  fi
+  kit $APP/current/scripts/browser.ts asked yes >/dev/null 2>&1
+  say "  ${D}Your Mac asks to let $TITLE read Chrome's key (Chrome Safe Storage): click Allow.${R}"
+  local out; out=$(kit $APP/current/scripts/browser.ts import 2>>$LOG); log "browser import: $out"
+  if [[ $out == *'"ok":true'* ]]; then
+    local n=${${out#*\"sites\":}%%[,\}]*}
+    done_add "$(okline 'Chrome logins copied' "$n sites; banking sites left out")"
+  else done_add "$(skipline 'Chrome logins not copied' 'on WhatsApp, say copy my logins to try again')"; fi
 }
 
 claude_fallback() {
@@ -704,8 +762,8 @@ cmd_voice_setup() {
     mkdir -p ${model:h}
     curl -fL --retry 3 -o $model.part https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin && mv $model.part $model
   fi
-  # Playwright's own browser, only when there is no Google Chrome to use
-  [[ -d "/Applications/Google Chrome.app" ]] || $NODE $APP/current/node_modules/playwright/cli.js install chromium
+  # Alfred's own browser, when the setup could not get it (no network then): then start it
+  if browser_in_use && kit $APP/current/scripts/browser.ts install; then loaded $LABEL_PREFIX.browser && launchctl kickstart $DOMAIN/$LABEL_PREFIX.browser 2>/dev/null; fi
   write_config && loaded $LABEL_PREFIX.bridge && launchctl kickstart -k $DOMAIN/$LABEL_PREFIX.bridge
   log "voice setup done"
 }
@@ -728,6 +786,12 @@ cmd_status() {
   grep -h PROBLEM $STATE/session.log 2>/dev/null | tail -1 | sed 's/^/  ✗ /'
   local fda; fda=$(zsh $APP/current/scripts/history-helper.sh status 2>/dev/null | head -1)
   [[ $fda == *"Full Disk Access: ON"* ]] && ok "Old chats" "readable" || skip "Old chats" "$RUN history"
+  if browser_in_use; then
+    local bs; bs=$(kit $APP/current/scripts/browser.ts status 2>/dev/null)
+    if [[ $bs == *'"signingIn":true'* ]]; then ok "$TITLE's browser" "a sign-in window is open on this Mac"
+    elif [[ $bs == *'"running":true'* ]]; then ok "$TITLE's browser" "$( [[ $bs == *'"imported":true'* ]] && print 'signed in with your Chrome logins' || print 'running, signed out' )"
+    else warn "$TITLE's browser is not running" "$RUN restart"; fi
+  fi
   ok "Version $VERSION" "last update check: $(istate_get last_check || print never)"
   local bad=$(istate_get bad_versions); [[ -n $bad ]] && warn "skipped after failing their checks: $bad"
   say ""
@@ -815,6 +879,10 @@ activate() {  # activate VERSION [1 = the services ran before: always start them
   if [[ ! -f $APP/versions/$v/home/claude-skill.md && -f $APP/current/home/claude-skill.md ]]; then
     CLAUDE_WA_CONFIG=$CONF $NODE $APP/current/scripts/kit-config.ts unskill >>$LOG 2>&1
   fi
+  # and one from before Alfred's own browser (0.7.0) can't run or stop it: it stops here (its profile, the logins, stays)
+  if [[ ! -f $APP/versions/$v/scripts/browser.ts ]]; then
+    browser_halt; rm -f $HOME/Library/LaunchAgents/$LABEL_PREFIX.browser.plist $APP/launchd/$LABEL_PREFIX.browser.plist
+  fi
   [[ -e $APP/current ]] && [[ ${$(readlink $APP/current):t} != $v ]] && ln -sfn $(readlink $APP/current) $APP/previous
   link_config $APP/versions/$v
   ln -sfn versions/$v $APP/current
@@ -825,6 +893,7 @@ activate() {  # activate VERSION [1 = the services ran before: always start them
   if (( force )) || loaded $LABEL_PREFIX.bridge; then
     load_service $LABEL_PREFIX.bridge && load_service $LABEL_PREFIX.session || return 1
     load_service $LABEL_PREFIX.people || log "the people notes job did not load"   # an update from a version without it loads it here
+    [[ -f $APP/versions/$v/scripts/browser.ts ]] && browser_service
     local i; for i in {1..40}; do bridge_get /ping >/dev/null && break; sleep 1; done
     bridge_get /ping >/dev/null || { log "after switching to $v the bridge does not answer"; return 1 }
     # the bridge stays up (not a crash loop started by launchd)
@@ -932,9 +1001,10 @@ cmd_uninstall() {
   else unlinked=2; fi
   (( unlinked == 1 )) && ok "WhatsApp unlinked" "this laptop is gone from Linked devices"
   (( unlinked == 0 )) && warn "WhatsApp did not confirm the unlink" "on the phone: Settings > Linked devices > $TITLE > Log out"
-  # 2. the background services, first: nothing running may re-make the hooks or the skill after they are taken out
+  # 2. the background services, first: nothing running may re-make the hooks or the skill after they are taken out.
+  browser_halt   # Alfred's browser, its sign-in window and its Chrome, gone before the profile is deleted
   local l
-  for l in update session bridge history people; do
+  for l in update session bridge history people browser; do
     launchctl bootout $DOMAIN/$LABEL_PREFIX.$l 2>/dev/null
     rm -f $HOME/Library/LaunchAgents/$LABEL_PREFIX.$l.plist
   done
@@ -1027,6 +1097,13 @@ case $cmd in
   settings) load_conf; kit $APP/current/scripts/features.ts chat; say "  ${D:-}Change one: type it in WhatsApp (turn off morning brief), or: $RUN off <part>${R:-}" ;;
   on|off) load_conf; kit $APP/current/scripts/features.ts $cmd "$@" ;;
   message) load_conf; kit $ROOT/scripts/message.ts message "$@" ;;
+  browser) load_conf
+           case $1 in
+             import) kit $APP/current/scripts/browser.ts asked yes >/dev/null 2>&1; kit $APP/current/scripts/browser.ts import ;;
+             no) kit $APP/current/scripts/browser.ts asked no && say "noted: the Chrome logins are not copied (on WhatsApp: copy my logins)" ;;
+             wipe|done|log|status|remove-banking) kit $APP/current/scripts/browser.ts "$@" ;;
+             *) say "usage: $RUN browser import | no | wipe | done | log [days] | status"; exit 2 ;;
+           esac ;;
   chats) load_conf; kit $ROOT/scripts/message.ts chats "$@" ;;
   start) load_conf; start_services; case $? in 0) ok "started" ;; 2) warn "not started" "run it in Terminal, or after the person's yes: $ACCEPT_VAR=1 $RUN start"; exit 1 ;; *) warn "did not start" "see $STATE/bridge.log"; exit 1 ;; esac ;;
   stop) load_conf; stop_services; ok "stopped" ;;

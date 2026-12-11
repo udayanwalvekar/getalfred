@@ -100,6 +100,7 @@ export const TOOL_FEATURE: Record<string, Feature> = {
   tidy_chats: 'tidy',
   talk_for_me_reply: 'talkForMe', talk_for_me_status: 'talkForMe',
   addon_ready: 'addons', my_features: 'addons',
+  browser_sign_in: 'browser',
 }
 /** Is this tool offered? (reminders / cancel_reminder also serve approved timed messages, so send checks keep them) */
 function offered(name: string, s: KitSettings): boolean {
@@ -300,6 +301,11 @@ export const TOOLS = [
     inputSchema: { type: 'object', properties: { feature: { type: 'string' }, on: { type: 'boolean' } }, required: ['feature', 'on'] },
   },
   {
+    name: 'browser_sign_in',
+    description: 'Only when he asks to be signed in to a site in your browser ("sign me in to LinkedIn"): opens a sign-in window for that site on his Mac, on your browser\'s own profile. url = the site\'s sign-in page, https (for LinkedIn: https://www.linkedin.com/login). Never a bank or payment site (refused). He signs in himself and quits the window; it closes by itself after 10 minutes, and the login stays in your browser. The bridge tells him itself; do not repeat it. Until the window closes your browser tools cannot reach the browser.',
+    inputSchema: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] },
+  },
+  {
     name: 'agents',
     description: 'His other agents on this Mac (not you): Claude Code, Codex and Antigravity (Google\'s Gemini agent, `agy`) sessions with working / idle / waiting for him; Gemini CLI and Cursor CLI open in Terminal; the A2A agents he connected. Name, folder, what each was last asked or last said. One line each, ready to send. Use it for "what are my agents doing?", "is codex done?", "what is gemini up to?".',
     inputSchema: { type: 'object', properties: {} },
@@ -463,6 +469,8 @@ export async function callTool(b: BridgeClient, name: string, a: any, s: KitSett
       return (await b.get('/settings')).text
     case 'set_feature':
       return (await b.post('/settings', { feature: a.feature, on: a.on === true })).text
+    case 'browser_sign_in':
+      return (await b.post('/browser/signin', { url: a.url })).text
     case 'agents':
       return (await b.get('/agents')).text
     case 'tell_agent':

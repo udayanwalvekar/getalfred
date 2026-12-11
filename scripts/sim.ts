@@ -34,7 +34,7 @@ sock.sendMessage = async (jid, content, opts) => {
 
 const deps: any = {
   stateDir, port, token: loadOrCreateToken(stateDir), makeSocket: async () => sock, history: null, reconnect: true,
-  // the switches in <stateDir>/kit-settings.json (write one to switch a part off for a run)
+  // the switches in <stateDir>/kit-settings.json (write one with "version": 2 to switch a part off for a run: an older file reads as every part on)
   features: readSettings(stateDir),
   // never the Mac owner's own Claude Code and Codex sessions: a sim's agents live in its own state folder
   // (28 Nov 2026: a sim with the real folders pinged the stand-in phone about one of his real agents)

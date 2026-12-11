@@ -27,6 +27,8 @@ import { addHooks, guard, hasHooks, removeHooks } from '../src/lib/claude-hooks.
 import { installSkill, removeSkill, renderSkill, skillNames, skillPath } from '../src/lib/claude-skill.ts'
 import { cliPath } from '../src/lib/product.ts'
 import { CODE_VERSION } from '../src/lib/features.ts'
+import { BROWSER_FILES, RESERVED_PORTS } from '../src/lib/agent-chrome.ts'
+import { createServer } from 'node:net'
 
 export const KIT = fileURLToPath(new URL('..', import.meta.url)).replace(/\/$/, '')
 export const CONFIG_FILE = 'config.env'
@@ -54,8 +56,13 @@ export type KitConfig = {
   APP_DIR: string
   /** "1" = a stand-in WhatsApp (tests and sandbox runs only): nothing real is linked or sent */
   STANDIN: string
-  /** the browser the session may use: "headless" (default), "window", or "off" */
+  /** the browser the session may use: "headless" (default: hidden), "window" (shown, for checking it by eye), or "off" */
   BROWSER: string
+  /**
+   * Alfred's own browser's DevTools port on 127.0.0.1 (src/lib/agent-chrome.ts): picked once at setup from the free
+   * ports after the bridge's (never 9222 or 9224), then kept, so the session's browser tools always find it.
+   */
+  BROWSER_PORT: string
   /** a Claude token kept in the keychain instead of a file: "service/account" (empty = the token file or the Claude Code login) */
   TOKEN_KEYCHAIN: string
   /** the keychain file to read it from, when HOME can't find the login keychain (sandboxes) */
@@ -68,7 +75,7 @@ export type KitConfig = {
 }
 
 const KEYS: (keyof KitConfig)[] = ['KIT_DIR', 'CLAUDE_WA_STATE', 'CLAUDE_WA_PORT', 'CLAUDE_WA_TMUX_NAME', 'LABEL_PREFIX', 'NODE_BIN', 'CLAUDE_BIN', 'TMUX_BIN', 'WHISPER_BIN', 'FFMPEG_BIN', 'WHISPER_MODEL',
-  'HOME_DIR', 'HELPER_BIN', 'LAUNCHD_DIR', 'APP_DIR', 'STANDIN', 'BROWSER', 'TOKEN_KEYCHAIN', 'TOKEN_KEYCHAIN_FILE', 'CLAUDE_CONFIG_DIR']
+  'HOME_DIR', 'HELPER_BIN', 'LAUNCHD_DIR', 'APP_DIR', 'STANDIN', 'BROWSER', 'BROWSER_PORT', 'TOKEN_KEYCHAIN', 'TOKEN_KEYCHAIN_FILE', 'CLAUDE_CONFIG_DIR']
 
 /** `command -v name` in a login-like PATH (Homebrew on Apple silicon and Intel, the native claude installer). */
 export function which(name: string, home = homedir()): string {
@@ -79,7 +86,7 @@ export function which(name: string, home = homedir()): string {
 }
 
 /** The settings setup writes; anything not found is left empty (setup says what is missing). */
-export function detect(o: { kit?: string; home?: string; state?: string; port?: number; tmux?: string; labelPrefix?: string; whichFn?: (n: string) => string; appDir?: string; standin?: boolean; browser?: string; claudeConfig?: string } = {}): KitConfig {
+export function detect(o: { kit?: string; home?: string; state?: string; port?: number; tmux?: string; labelPrefix?: string; whichFn?: (n: string) => string; appDir?: string; standin?: boolean; browser?: string; browserPort?: number | string; claudeConfig?: string } = {}): KitConfig {
   const home = o.home ?? homedir()
   const w = o.whichFn ?? ((n: string) => which(n, home))
   const model = join(home, 'models', 'whisper', 'ggml-large-v3-turbo-q5_0.bin')
@@ -105,6 +112,7 @@ export function detect(o: { kit?: string; home?: string; state?: string; port?: 
     APP_DIR: app,
     STANDIN: o.standin ? '1' : '',
     BROWSER: o.browser ?? 'headless',
+    BROWSER_PORT: o.browserPort ? String(o.browserPort) : '',
     TOKEN_KEYCHAIN: process.env.CLAUDE_WA_TOKEN_KEYCHAIN ?? '',
     TOKEN_KEYCHAIN_FILE: process.env.CLAUDE_WA_TOKEN_KEYCHAIN_FILE ?? '',
     CLAUDE_CONFIG_DIR: o.claudeConfig ?? '',
@@ -152,7 +160,33 @@ export const labels = (c: Pick<KitConfig, 'LABEL_PREFIX'>) => ({
   bridge: `${c.LABEL_PREFIX}.bridge`,
   session: `${c.LABEL_PREFIX}.session`,
   history: `${c.LABEL_PREFIX}.history`,
+  browser: `${c.LABEL_PREFIX}.browser`,
 })
+
+/**
+ * A free port for Alfred's own browser: the first one from the bridge's port + 10 that nothing on this Mac listens on
+ * (the bridge has its port, + 1 for the stand-in's control and + 2 for the A2A address). Never 9222 or 9224 (the
+ * usual DevTools ports; another browser on this Mac may have them).
+ */
+export async function freeBrowserPort(bridgePort: number, isFree: (p: number) => Promise<boolean> = portFree): Promise<number> {
+  for (let p = bridgePort + 10; p < bridgePort + 200 && p < 65536; p++) {
+    if (RESERVED_PORTS.includes(p)) continue
+    if (await isFree(p)) return p
+  }
+  throw new Error('no free port for the browser')
+}
+
+/** Nothing listens on 127.0.0.1:port right now. */
+export function portFree(port: number): Promise<boolean> {
+  return new Promise(r => {
+    const srv = createServer()
+    srv.once('error', () => r(false))
+    srv.listen(port, '127.0.0.1', () => srv.close(() => r(true)))
+  })
+}
+
+/** Is Alfred's own browser in use here? (switched on, not "off" in config.env, and a port) */
+export const browserOn = (c: KitConfig, s?: KitSettings): boolean => c.BROWSER !== 'off' && !!c.BROWSER_PORT && (!s || isOn(s, 'browser'))
 
 /** The PATH every service gets: the programs setup found first, then the system. */
 export function servicePath(c: KitConfig): string {
@@ -178,6 +212,8 @@ export function serviceEnv(c: KitConfig): Record<string, string> {
   // the installed product: every service reads the one shared settings file, whichever version runs
   if (c.APP_DIR) { env.CLAUDE_WA_CONFIG = join(c.APP_DIR, CONFIG_FILE); env.CLAUDE_WA_APP_DIR = c.APP_DIR }
   if (c.STANDIN === '1') env.CLAUDE_WA_STANDIN = '1'
+  // where Playwright keeps Chrome for Testing, when the person moved it (Alfred's browser runs the one there)
+  if (process.env.PLAYWRIGHT_BROWSERS_PATH) env.PLAYWRIGHT_BROWSERS_PATH = process.env.PLAYWRIGHT_BROWSERS_PATH
   env.CLAUDE_WA_HOME = c.HOME_DIR
   // a service may end itself to restart (launchd starts it again): the bridge does this after a switch changed
   env.CLAUDE_WA_SERVICE = '1'
@@ -186,7 +222,7 @@ export function serviceEnv(c: KitConfig): Record<string, string> {
 
 const xml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
-export function plist(component: 'bridge' | 'session' | 'history', c: KitConfig): string {
+export function plist(component: 'bridge' | 'session' | 'history' | 'browser', c: KitConfig): string {
   const l = labels(c)[component]
   const log = (name: string) => `  <key>StandardOutPath</key><string>${xml(join(c.CLAUDE_WA_STATE, name))}</string>\n  <key>StandardErrorPath</key><string>${xml(join(c.CLAUDE_WA_STATE, name))}</string>`
   const env = Object.entries(serviceEnv(c)).map(([k, v]) => `<key>${k}</key><string>${xml(v)}</string>`).join('')
@@ -202,6 +238,22 @@ export function plist(component: 'bridge' | 'session' | 'history', c: KitConfig)
   <key>StandardErrorPath</key><string>${xml(join(c.CLAUDE_WA_STATE, 'history-helper.log'))}</string>
   <key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>60</integer>
   <key>ProcessType</key><string>Background</string>
+</dict></plist>
+`
+  }
+  if (component === 'browser') {
+    // Alfred's own browser (scripts/browser.ts run): Chrome for Testing, hidden, DevTools on 127.0.0.1:BROWSER_PORT only.
+    // Restarted when it stops by itself; left stopped when it ends cleanly (no Chrome for Testing yet: the bridge or setup
+    // gets it, then starts it). Not Background: the session browses with it while he waits.
+    const benv = Object.entries(serviceEnv(c)).filter(([k]) => k !== 'CLAUDE_WA_SERVICE').map(([k, v]) => `<key>${k}</key><string>${xml(v)}</string>`).join('')
+    return `${head}<!-- Alfred's own browser: hidden Chrome for Testing with its own profile; his logins copied only on his yes. -->
+<plist version="1.0"><dict>
+  <key>Label</key><string>${l}</string>
+  <key>ProgramArguments</key>${args([c.NODE_BIN, 'scripts/browser.ts', 'run'])}
+  <key>WorkingDirectory</key><string>${xml(c.KIT_DIR)}</string>
+  <key>EnvironmentVariables</key><dict>${benv}</dict>
+${log(BROWSER_FILES.chromeLog)}
+  <key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict><key>ThrottleInterval</key><integer>10</integer>
 </dict></plist>
 `
   }
@@ -253,6 +305,12 @@ export function sessionSettings(c: KitConfig): string {
         // a token kept in the keychain instead: the session never asks the keychain for it (a guard, like the rest)
         ...(c.TOKEN_KEYCHAIN ? ['Bash(*find-generic-password*)', 'Bash(*dump-keychain*)'] : []),
         `Read(${p}/bridge.sqlite3*)`,
+        // Alfred's own browser: its profile holds his logins; the session browses through its browser tools only
+        `Read(${p}/${BROWSER_FILES.profile}/**)`,
+        ...(c.BROWSER_PORT ? [`Bash(*${c.BROWSER_PORT}*)`] : []),
+        'Bash(*Chrome Safe Storage*)',
+        // copying his logins (one keychain prompt) and wiping them are his own words to the bridge, never the session's
+        'Bash(*browser.ts*)', 'Bash(*browser import*)', 'Bash(*browser wipe*)',
         `Edit(${p}/**)`,
         ...kitFiles.map(f => `Edit(${kit}/${f})`),
         ...homeFiles,
@@ -292,19 +350,18 @@ export function mcpConfig(c: KitConfig, s?: KitSettings): string {
 }
 
 /**
- * The browser the session can use: Playwright's MCP server (Microsoft), shipped with the kit (no download at
- * use), with its OWN browser profile in the state folder: never the person's everyday Chrome, its logins or
- * tabs. Headless by default (nothing opens on the screen while the person is away); BROWSER="window" shows it.
- * Google Chrome if installed, else Playwright's own Chromium (setup downloads it once).
+ * The browser the session can use: Playwright's MCP server (Microsoft), shipped with the kit, driving ALFRED'S OWN
+ * browser over DevTools on 127.0.0.1:BROWSER_PORT (src/lib/agent-chrome.ts, launchd <prefix>.browser): hidden, its
+ * own profile, signed in with the person's logins copied from their everyday Chrome on their yes (banking sites never),
+ * every page logged. It uses that browser's own pages (not a fresh, signed-out context). Before 0.7.0 the MCP server
+ * started a browser of its own with an empty profile (the owner, 11 Dec 2026: "It should work exactly like mine, no?").
  */
 export function browserServer(c: KitConfig, s?: KitSettings): Record<string, unknown> | null {
-  if (c.BROWSER === 'off' || (s && !isOn(s, 'browser'))) return null
+  if (c.BROWSER === 'off' || (s && !isOn(s, 'browser')) || !c.BROWSER_PORT) return null
   const cli = join(c.KIT_DIR, 'node_modules', '@playwright', 'mcp', 'cli.js')
-  const profile = join(c.APP_DIR || c.CLAUDE_WA_STATE, 'browser-profile')
-  const chrome = existsSync('/Applications/Google Chrome.app')
   return {
     command: c.NODE_BIN,
-    args: [cli, ...(c.BROWSER === 'window' ? [] : ['--headless']), '--user-data-dir', profile, '--browser', chrome ? 'chrome' : 'chromium', '--image-responses', 'omit'],
+    args: [cli, '--cdp-endpoint', `http://127.0.0.1:${c.BROWSER_PORT}`, '--image-responses', 'omit'],
   }
 }
 
@@ -353,6 +410,10 @@ export function writeFiles(c: KitConfig): string[] {
     }
   }
   for (const k of ['bridge', 'session', 'history'] as const) out.push([join(launchd, `${labels(c)[k]}.plist`), plist(k, c)])
+  // Alfred's own browser: its launchd file while it is in use, none while it is off (the bridge stops it then)
+  const browserFile = join(launchd, `${labels(c).browser}.plist`)
+  if (browserOn(c, s)) out.push([browserFile, plist('browser', c)])
+  else rmSync(browserFile, { force: true })
   // people notes, once a night: always written and loaded; the script does nothing while the part is off
   out.push([join(launchd, `${peopleLabel(c)}.plist`), peoplePlist(c, serviceEnv(c))])
   mkdirSync(launchd, { recursive: true })
@@ -449,6 +510,10 @@ if (isMain(import.meta.url)) {
         claudeConfig: arg(rest, '--claude-config') ?? was.CLAUDE_CONFIG_DIR ?? ((arg(rest, '--app-dir') ?? was.APP_DIR) ? (process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')) : ''),
       })
       if (!['headless', 'window', 'off'].includes(c.BROWSER)) throw new Error('--browser must be headless, window or off')
+      // Alfred's own browser's port: what was picked before, else a free one now (kept from then on)
+      c.BROWSER_PORT = arg(rest, '--browser-port') ?? was.BROWSER_PORT ?? ''
+      if (!c.BROWSER_PORT) c.BROWSER_PORT = String(await freeBrowserPort(Number(c.CLAUDE_WA_PORT)))
+      if (!/^\d{2,5}$/.test(c.BROWSER_PORT) || RESERVED_PORTS.includes(Number(c.BROWSER_PORT))) throw new Error('--browser-port must be a number, not 9222 or 9224')
       if (!/^\d{2,5}$/.test(c.CLAUDE_WA_PORT)) throw new Error('--port must be a number')
       if (!/^[A-Za-z0-9._-]+$/.test(c.CLAUDE_WA_TMUX_NAME) || !/^[A-Za-z0-9.-]+$/.test(c.LABEL_PREFIX)) throw new Error('--tmux / --label-prefix: letters, digits, dots and dashes only')
       writeFileSync(CONFIG_FILE_PATH, renderConfig(c))
@@ -476,9 +541,9 @@ if (isMain(import.meta.url)) {
     } else if (mode === 'show') {
       process.stdout.write(renderConfig(readConfig()))
     } else if (mode === 'label') {
-      console.log(labels(readConfig())[rest[0] as 'bridge' | 'session' | 'history'] ?? '')
+      console.log(labels(readConfig())[rest[0] as 'bridge' | 'session' | 'history' | 'browser'] ?? '')
     } else {
-      console.error('usage: kit-config.ts write [--state DIR] [--port N] [--tmux NAME] [--label-prefix P] [--claude-config DIR] | files | show | unhook | unskill | hooked | skilled | label <bridge|session|history>')
+      console.error('usage: kit-config.ts write [--state DIR] [--port N] [--tmux NAME] [--label-prefix P] [--claude-config DIR] | files | show | unhook | unskill | hooked | skilled | label <bridge|session|history|browser>')
       process.exit(2)
     }
   } catch (e) {

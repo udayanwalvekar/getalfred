@@ -12,6 +12,7 @@ In short:
    Claude Code for Terminal and its sign-in.
 4. Start `npx -y getalfred@latest` in the background. A page with a code opens; they scan it with their phone.
 5. Check it works: `~/.alfred/current/bin/cli status`.
+6. Offer two things, once each: reading their old chats, and their Chrome logins in Alfred's own browser.
 
 Alfred's code is public, so anyone can read what runs on their Mac: it is the `getalfred` package on npm (https://www.npmjs.com/package/getalfred). Show them any command you run if they ask.
 
@@ -161,6 +162,28 @@ On yes, start `~/.alfred/current/bin/cli history` in the background. System Sett
 Check `~/.alfred/current/bin/cli status` every 15 seconds (up to 5 minutes) until it says old chats are readable.
 If they say not now: tell them they can ask you, or any Claude chat on this Mac, any time.
 If it says it needs Apple's command line tools, run `xcode-select --install`, say "Click Install", wait, then try again.
+
+## 10. Their Chrome logins (offer once)
+Alfred has its own browser on this Mac: hidden, with its own profile. It can use their Chrome logins, so it opens their
+sites signed in as them. Nothing is copied without their yes.
+Only if `~/Library/Application Support/Google/Chrome/Default/Cookies` exists (they use Google Chrome). Else say:
+"Alfred's browser starts signed out. To sign in to a site, say sign me in to the site in WhatsApp, like sign me in to
+linkedin.com. A window opens on this Mac." Then stop.
+
+Say:
+- "Alfred's browser can use your Chrome logins, so it opens your sites signed in as you."
+- "I'd copy them once from Chrome. Banking and payment sites are left out. The logins stay on this Mac."
+- "Your Mac asks once to let Alfred read Chrome's key. Want that?"
+
+On yes, start it in the background:
+```
+nohup ~/.alfred/current/bin/cli browser import > "${TMPDIR:-/tmp}/alfred-browser.log" 2>&1 &
+```
+Say: "Your Mac is asking to let Alfred read Chrome's key. Click Allow."
+Read the log every 10 seconds, up to 11 minutes. A line with `"ok":true` has the number of sites: say "Done. Alfred's
+browser is signed in as you on N sites." Anything else: say in one plain line that nothing was copied, and that they can
+say copy my logins in WhatsApp any time.
+On no: run `~/.alfred/current/bin/cli browser no`, and say they can say copy my logins in WhatsApp any time.
 
 ## Rules
 - Run the setup, `link` and `repair` in the background: they wait for the phone, longer than one command may run.

@@ -37,8 +37,8 @@ import { lastActivity } from './lib/idle.ts'
 import { handedOverSeqs, queueState } from './lib/watchdog.ts'
 import { ClaudeAuth, TOKEN_FILE, makePicker, type Picker } from './lib/reactpick.ts'
 import { ccdState } from './lib/ccd.ts'
-import { CLAUDE_CONFIG_DIR, isMain, KIT_DIR, PORT, STANDIN, STATE_DIR, TMUX_NAME } from './lib/paths.ts'
-import { CHAT_LABELS, DEFAULTS, type Feature, FEATURE_NAMES, HEADS_UP_LABEL, type KitSettings, isOn, isSettingsAsk, parseSwitch, readSettings, writeSettings } from './lib/features.ts'
+import { CLAUDE_CONFIG_DIR, CONFIG_FILE_PATH, isMain, KIT_DIR, PORT, STANDIN, STATE_DIR, TMUX_NAME } from './lib/paths.ts'
+import { type AllOn, CHAT_LABELS, DEFAULTS, type Feature, FEATURE_NAMES, HEADS_UP_LABEL, type KitSettings, allOnDue, allOnLine, commitAllOn, isOn, isSettingsAsk, markAllOnTold, parseSwitch, readAllOn, readSettings, writeSettings } from './lib/features.ts'
 import { firstName, isGreeting, settingsText, switchedText, welcomeMessages } from './lib/onboarding.ts'
 import { type Agent, type AgentKind, type AgentSources, AgentWatcher, isAgentsAsk, listAgents, oneLine, renderAgents } from './lib/agents.ts'
 import { A2AAgents, A2AError, cleanWords, secretProblem } from './lib/a2a.ts'
@@ -52,6 +52,8 @@ import { type Addon, AddonError, type AddonState, NAME_RE, addonsDirFor, firstDu
 import { classify } from './lib/approval.ts'
 import { keepAskingForWaiting } from './lib/offline-catchup.ts'
 import { pickWaVersion } from './lib/wa-version.ts'
+import { ASK_ANSWER_MS, ASK_NO, BROWSER_OFF, type BrowserControl, COPYING, GETTING_READY, browserAskLine, browserWords, forgotText, importedText, readAsk, saysNo, scriptBrowser, writeAsk } from './lib/browser-control.ts'
+import { signInUrl } from './lib/agent-chrome.ts'
 import { MAX_MINUTES as TALK_MAX_MINUTES, TalkError, TalkForMe, type TalkCommand, type TalkWindow, parseTalkCommand, renderWindow, replyProblem } from './lib/talkforme.ts'
 
 export { STATE_DIR }
@@ -236,6 +238,20 @@ export type BridgeDeps = {
   claudeAccount?: () => string
   /** which parts are switched on (<state>/kit-settings.json); unset = all on */
   features?: KitSettings
+  /**
+   * An install from before 0.6.1: every part goes on once, at start (features.ts allOnDue; `features` already has every
+   * part on). Tests pass one to play the first start after the update.
+   */
+  allOn?: AllOn | null
+  /** after the one-time switch-on: re-make the session's files (its rules, skills, hooks). Tests leave it out. */
+  afterAllOn?: () => Promise<void>
+  /** how long after the switch-on the bridge says its line itself when the update's news has not (ms; default 10 minutes) */
+  allOnLineAfterMs?: number
+  /**
+   * Alfred's own browser (src/lib/browser-control.ts): "copy my logins (again)", "forget my logins", his yes to the
+   * one-time ask, the session's browser_sign_in. Left out = none of these (tests that are not about it).
+   */
+  browser?: BrowserControl | null
   /** create a connected-or-connecting WhatsApp socket */
   makeSocket: () => Promise<SockLike>
   /** download the media of an inbound message */
@@ -649,12 +665,7 @@ export class Bridge {
         return `${text} It was on with ${w.name}: that ended now (${w.sends} message${w.sends === 1 ? '' : 's'} sent).`
       }
     }
-    // The morning brief is a daily task in the reminder list: off takes it out, on puts one in (once).
-    if (!isOn(after, 'headsUp')) for (const r of this.reminders.pending().filter(r => r.label === HEADS_UP_LABEL)) this.reminders.cancel(r.id)
-    else if (!isOn(before, 'headsUp') && !this.reminders.pending().some(r => r.label === HEADS_UP_LABEL)) {
-      const { HEADS_UP_TEXT, nextAt } = await import('../scripts/heads-up.ts')
-      this.reminders.add({ at: nextAt(9, 0, new Date(this.now())), text: HEADS_UP_TEXT, kind: 'task', repeat: 'daily', label: HEADS_UP_LABEL }, this.now())
-    }
+    await this.briefTask(before, after)
     log('switched', { feature: f, on })
     // People notes: what the first read will cover and cost, before it happens tonight (counted in a child process, no model)
     if (f === 'people' && isOn(after, 'people') && !isOn(before, 'people')) {
@@ -670,6 +681,183 @@ export class Bridge {
     return text
   }
 
+  /** The morning brief is a daily task in the reminder list: off takes it out, on puts one in (once). */
+  private async briefTask(before: KitSettings, after: KitSettings): Promise<void> {
+    if (!isOn(after, 'headsUp')) for (const r of this.reminders.pending().filter(r => r.label === HEADS_UP_LABEL)) this.reminders.cancel(r.id)
+    else if (!isOn(before, 'headsUp') && !this.reminders.pending().some(r => r.label === HEADS_UP_LABEL)) {
+      const { HEADS_UP_TEXT, nextAt } = await import('../scripts/heads-up.ts')
+      this.reminders.add({ at: nextAt(9, 0, new Date(this.now())), text: HEADS_UP_TEXT, kind: 'task', repeat: 'daily', label: HEADS_UP_LABEL }, this.now())
+    }
+  }
+
+  /**
+   * 0.6.1: an install from before gets every part switched on, once (his words, 11 Dec 2026: "They should get
+   * everything switched on."). The bridge already runs with every part on (readSettings reads an older file so, and
+   * main() builds it from that); this does the rest of what switching a part on does: the morning brief's daily task,
+   * the add-ons' tasks, the session's files made again (the session follows once idle: its stamp differs). Then it
+   * saves the file as version 2 with the note (commitAllOn), so this never runs again and a later "turn off X" sticks.
+   * He hears it once (tellWhatsNew, tellAllOnLate), never a "Counting your chats" or second people-notes message.
+   * Never stops the bridge from starting.
+   */
+  private async allOnAtStart(): Promise<void> {
+    const a = this.d.allOn
+    if (!a) return
+    try {
+      // The brief's daily task, as when he switches it on. Without the history helper it waits: setting up old chats
+      // sets it then (bin/cli history_setup -> scripts/features.ts on history), so no 9:00 brief that can't read a chat.
+      if (this.d.historyReady?.() ?? true) await this.briefTask(a.before, this.settings)
+      if (a.switchedOn.includes('addons')) this.syncAddons()
+      if (a.switchedOn.length) await this.d.afterAllOn?.()
+      commitAllOn(this.d.stateDir, a)
+      log('switched_all_on', { switchedOn: a.switchedOn, tell: a.tell })
+    } catch (e) { log('all_on_failed', { error: String((e as Error).message).slice(0, 200) }) }
+  }
+
+  /**
+   * The update's news, with 0.7.0's two lines taken out where they must not go: the switch-on's where nothing he sees
+   * changed (`tell` false) or he has already been told; the Chrome logins ask where it does not fit this Mac
+   * (browserAskDue). null = nothing left to say. Says which of them went.
+   */
+  private newsWithAllOn(text: string): { text: string | null; tells: boolean; asks: boolean } {
+    const lines = text.split('\n')
+    const bare = (l: string) => l.replace(/^[•*-] /, '').trim()
+    const a = allOnLine(), b = browserAskLine()
+    const hasA = lines.some(l => bare(l) === a), hasB = lines.some(l => bare(l) === b)
+    if (!hasA && !hasB) return { text, tells: false, asks: false }
+    const n = readAllOn(this.d.stateDir)
+    const tells = hasA && !!n && n.tell && !n.toldAt
+    const asks = hasB && this.browserAskDue()
+    const rest = lines.filter(l => !(bare(l) === a && !tells) && !(bare(l) === b && !asks))
+    return { text: rest.slice(1).some(l => l.trim()) ? rest.join('\n') : null, tells, asks }
+  }
+
+  /**
+   * The one-time "use your Chrome logins?" (0.7.0), for an install from before it only (a new one is asked at setup):
+   * the browser on, a Chrome with logins on this Mac, none copied yet, never asked.
+   */
+  private browserAskDue(): boolean {
+    const b = this.d.browser
+    if (!b || !this.on('browser') || !readAllOn(this.d.stateDir) || readAsk(this.d.stateDir).askedAt) return false
+    try { return b.available() && !b.imported() && b.hasChromeLogins() } catch { return false }
+  }
+
+  /** He is being asked (the update's news, or the bridge's own line), marked before the send: never asked twice. */
+  private markAsked(): void {
+    writeAsk(this.d.stateDir, { askedAt: new Date(this.now()).toISOString(), by: 'whatsapp' })
+  }
+  /** The ask's message ids: a quote-reply to it is an answer to it. */
+  private askSent(ids: string[]): void {
+    const a = readAsk(this.d.stateDir)
+    if (a.askedAt && !a.answer) writeAsk(this.d.stateDir, { ...a, ids })
+  }
+  /** The ask did not reach him (the send failed): not asked, so the bridge's own line asks later. */
+  private unmarkAsked(): void {
+    const a = readAsk(this.d.stateDir)
+    if (a.askedAt && !a.answer) writeAsk(this.d.stateDir, {})
+  }
+  /** What the bridge tags the message that carries the ask: his yes counts only while it is the last thing he got. */
+  static readonly ASK_TAG = 'browser-ask'
+
+  /**
+   * "copy my logins (again)", "forget my logins", and his first message after the one-time ask when it is a plain
+   * yes or no. The work runs in the background (a keychain prompt can wait minutes); he is told when it is done.
+   * The kill switch works with the browser switched off too: the logins are still in its profile.
+   */
+  private async onBrowserWords(ev: InboundEvent, text: string, prevAt: number): Promise<boolean> {
+    const words = browserWords(text)
+    const ask = readAsk(this.d.stateDir)
+    const open = !!ask.askedAt && !ask.answer
+    const now = new Date(this.now()).toISOString()
+    const answer = (a: 'yes' | 'no' | 'lapsed') => { if (open) writeAsk(this.d.stateDir, { ...ask, answer: a, answeredAt: now }) }
+    // his own words answer it too, also before it was ever put (then it never is)
+    const said = (a: 'yes' | 'no') => { if (open) answer(a); else if (!ask.askedAt) writeAsk(this.d.stateDir, { askedAt: now, by: 'whatsapp', answer: a, answeredAt: now }) }
+    if (words === 'forget') { said('no'); return this.forgetLogins(ev) }
+    if (words === 'import') { said('yes'); return this.copyLogins(ev) }
+    if (!open) return false
+    // only his first message after the ask, within a day, while the ask is still the last thing he got (no question
+    // of the session's, no brief, no notice since), not a quote-reply to something else, and no message for anyone
+    // waiting for his yes: a "yes" meant for anything else never opens a keychain prompt
+    const at = Date.parse(ask.askedAt!)
+    const quotedOther = !!ev.extracted.quoted && !(ask.ids ?? []).includes(String(ev.extracted.quoted.id ?? ''))
+    if (!(prevAt < at && this.now() - at < ASK_ANSWER_MS) || this.store.getMeta('last_self_tag') !== Bridge.ASK_TAG || quotedOther
+      || waitingChecks(this.store).length) { answer('lapsed'); return false }
+    const v = classify(text)
+    if (v.kind === 'approve' && v.strength !== 'ack' && v.when == null && v.pick == null && !v.bare) { answer('yes'); return this.copyLogins(ev) }
+    if (v.kind === 'deny' || saysNo(text)) { answer('no'); await this.sendSelf(ASK_NO, undefined, 'msg', true, 'notice'); return this.consume(ev, 'browser') }
+    answer('lapsed')
+    return false
+  }
+
+  private copying = false
+  private copyLogins(ev: InboundEvent): true {
+    this.consume(ev, 'browser')
+    const b = this.d.browser!
+    const say = (t: string) => this.sendSelf(t, undefined, 'msg', true, 'notice').catch(e => log('browser_say_failed', { error: String((e as Error).message).slice(0, 200) }))
+    if (!this.on('browser') || !b.available()) { void say(BROWSER_OFF); return true }
+    if (this.copying) { void say('Still copying: click Allow on your Mac if it is asking.'); return true }
+    this.copying = true
+    void (async () => {
+      try {
+        if (!b.hasChromeLogins()) { await say(importedText({ ok: false, error: 'no-chrome' })); return }
+        // the browser first (right after an update it may still need its one-time download), then the keychain prompt
+        if (!(await b.running())) {
+          await say(GETTING_READY)
+          if (!(await b.ready())) { await say(importedText({ ok: false, error: 'not-running' })); log('browser_import', { ok: false, error: 'not-ready' }); return }
+        }
+        await say(COPYING)
+        const r = await b.importLogins()
+        log('browser_import', r.ok ? { ok: true, sites: r.sites } : { ok: false, error: r.error })
+        if (r.ok || r.error !== 'cancelled') await say(importedText(r)) // cancelled by "forget my logins": that answer says it
+      } catch (e) { log('browser_import', { ok: false, error: String((e as Error).message).slice(0, 200) }) } finally { this.copying = false }
+    })()
+    return true
+  }
+
+  private forgetLogins(ev: InboundEvent): true {
+    this.consume(ev, 'browser')
+    const b = this.d.browser!
+    void (async () => {
+      try {
+        const r = await b.forget()
+        log('browser_forget', { ok: r.ok, sites: r.sites })
+        await this.sendSelf(forgotText(r), undefined, 'msg', true, 'notice')
+      } catch (e) { log('browser_forget', { ok: false, error: String((e as Error).message).slice(0, 200) }) }
+    })()
+    return true
+  }
+
+  /**
+   * 0.7.0's lines when the update's news never carried them (the install skipped 0.7.0, or that version's news is
+   * empty): the switch-on's line, and "use your Chrome logins?" where it fits this Mac, in ONE message, once, a while
+   * after the switch-on (the update's news normally comes within a minute, after the updater restarts the bridge).
+   * People notes wait for this before their first read.
+   */
+  private tellAllOnLate(): void {
+    const n = readAllOn(this.d.stateDir)
+    const tellDue = () => { const x = readAllOn(this.d.stateDir); return !!x?.tell && !x.toldAt }
+    if (!n || (!tellDue() && !this.browserAskDue()) || this.allOnTimer) return
+    // a while after the switch-on: the update's news comes within a minute of it (the updater restarts the bridge)
+    const wait = Math.max(0, Date.parse(n.at) + (this.d.allOnLineAfterMs ?? 10 * 60_000) - this.now())
+    this.allOnTimer = setTimeout(() => {
+      this.allOnTimer = null
+      void (async () => {
+        if (this.status !== 'connected') return // not connected: the next connect tries again
+        const tell = tellDue(), ask = this.browserAskDue()
+        if (!tell && !ask) return
+        // first: a restart mid-send must not say it twice
+        if (tell) markAllOnTold(this.d.stateDir, new Date(this.now()))
+        if (ask) this.markAsked()
+        try {
+          const ids = await this.sendSelf([...(tell ? [allOnLine()] : []), ...(ask ? [browserAskLine()] : [])].join('\n\n'), undefined, ask ? Bridge.ASK_TAG : 'msg', true, 'notice')
+          if (ask) this.askSent(ids)
+          log('all_on_told', { by: 'bridge', ...(tell ? {} : { only: 'browser' }), ...(ask ? { browserAsk: true } : {}) })
+        } catch (e) { if (ask) this.unmarkAsked(); log('all_on_tell_failed', { error: String((e as Error).message).slice(0, 200) }) }
+      })()
+    }, Number.isFinite(wait) ? wait : 0)
+    this.allOnTimer.unref?.()
+  }
+  private allOnTimer: ReturnType<typeof setTimeout> | null = null
+
   /** "Morning brief at 9": the hour the daily task really runs at, when it has been moved. */
   private briefAt(): string | undefined {
     const r = this.reminders.pending().find(r => r.label === HEADS_UP_LABEL)
@@ -682,7 +870,7 @@ export class Bridge {
    * Words the bridge answers itself, at once and without a model: the welcome on his first message after
    * linking, "settings", "turn off <part>", and "what are my agents doing?". True = handled here.
    */
-  private async onBridgeWord(ev: InboundEvent, raw: any): Promise<boolean> {
+  private async onBridgeWord(ev: InboundEvent, raw: any, prevAt = 0): Promise<boolean> {
     const text = ev.text.trim()
     const due = join(this.d.stateDir, WELCOME_DUE)
     if (existsSync(due)) {
@@ -697,6 +885,8 @@ export class Bridge {
     if (!text) return false
     // Build your own feature: his yes to a new add-on, "my features", "turn off X", "remove X" (X = one of his add-ons)
     if (this.on('addons') && await this.onAddonWords(text, ev, raw)) return true
+    // Alfred's own browser: "copy my logins (again)", "forget my logins", his answer to the one-time ask
+    if (this.d.browser && await this.onBrowserWords(ev, text, prevAt)) return true
     if (isSettingsAsk(text)) {
       await this.sendSelf(settingsText(this.settings, this.briefAt(), { historyReady: this.d.historyReady?.(), product: RUN() }), undefined, 'msg', true, 'notice')
       return this.consume(ev, 'settings')
@@ -731,8 +921,15 @@ export class Bridge {
     try { w = JSON.parse(readFileSync(p, 'utf8')) } catch { return false }
     if (!w.version || !w.text || this.store.getMeta('whats_new_told') === w.version) return false
     this.store.setMeta('whats_new_told', w.version) // before sending: a restart mid-send must not say it twice
-    try { await this.sendSelf(String(w.text).slice(0, 1500), undefined, 'msg', true, 'notice') } catch (e) { log('whats_new_failed', { error: String((e as Error).message).slice(0, 200) }); return false }
-    log('whats_new_told', { version: w.version })
+    const news = this.newsWithAllOn(String(w.text))
+    if (!news.text) { log('whats_new_skipped', { version: w.version, why: 'only the switch-on line, and it is not for this install' }); return false }
+    if (news.tells) markAllOnTold(this.d.stateDir, new Date(this.now()))
+    if (news.asks) this.markAsked()
+    try {
+      const ids = await this.sendSelf(news.text.slice(0, 1500), undefined, news.asks ? Bridge.ASK_TAG : 'msg', true, 'notice')
+      if (news.asks) this.askSent(ids)
+    } catch (e) { if (news.asks) this.unmarkAsked(); log('whats_new_failed', { error: String((e as Error).message).slice(0, 200) }); return false }
+    log('whats_new_told', { version: w.version, ...(news.tells ? { allOn: true } : {}), ...(news.asks ? { browserAsk: true } : {}) })
     return true
   }
 
@@ -811,7 +1008,7 @@ export class Bridge {
       this.store.setMeta('logged_out_at', '')
       log('connected', { me: this.me ? redact(this.selfJid!) : null })
       this.reportStuckDrafts()
-      void this.tellWhatsNew().then(() => this.tellAddonSkips())
+      void this.tellWhatsNew().then(() => { this.tellAllOnLate(); return this.tellAddonSkips() })
     } else if (u.connection === 'close') {
       const code = u.lastDisconnect?.error?.output?.statusCode ?? u.lastDisconnect?.error?.statusCode
       this.lastDisconnectCode = typeof code === 'number' ? code : null
@@ -902,7 +1099,7 @@ export class Bridge {
     // 1b) "stop": a bridge word like "go", decided here without any model.
     if (isStop(ev.text) && !ev.extracted.forwarded && !this.answersReminder(ev.text) && await this.onStop(ev, raw)) return
     // 1c) The welcome after linking, "settings", "turn off X", "what are my agents doing?": the bridge answers.
-    if (!ev.extracted.forwarded && outcome.kind === 'none' && await this.onBridgeWord(ev, raw)) return
+    if (!ev.extracted.forwarded && outcome.kind === 'none' && await this.onBridgeWord(ev, raw, prevAt)) return
 
     // 2) A normal message for Claude.
     if (this.d.ackEmoji) this.reactSelf(raw.key, this.d.ackEmoji).catch(() => {})
@@ -3290,7 +3487,7 @@ export class Bridge {
     this.remindTimer = setInterval(() => void this.remindTick().catch(e => log('remind_tick_error', { error: String(e?.message ?? e).slice(0, 200) })), this.t.remindTickMs)
     this.remindTimer.unref()
     this.syncAddons()
-    return new Promise<void>(r => this.server!.listen(this.d.port, '127.0.0.1', () => r())).then(() => this.startGateway())
+    return new Promise<void>(r => this.server!.listen(this.d.port, '127.0.0.1', () => r())).then(() => this.allOnAtStart()).then(() => this.startGateway())
   }
 
   /** Alfred's A2A address: on with the part, on 127.0.0.1 only. A port already taken is logged, never fatal. */
@@ -3442,6 +3639,20 @@ export class Bridge {
         await this.sendSelf(said, undefined, 'msg', true, 'notice')
         if (was !== this.settings) setTimeout(() => void this.d.afterSwitch?.(this.settings).catch(e => log('after_switch_failed', { error: String((e as Error).message).slice(0, 200) })), 300).unref()
         return json(res, 200, { text: `${said} ${TOLD}`, changed: was !== this.settings })
+      }
+      case 'POST /browser/signin': {
+        // The session's browser_sign_in: "sign me in to linkedin.com". A window on his Mac, on the browser's own
+        // profile; he signs in and quits it, or it closes by itself after 10 minutes, the login kept.
+        off('browser', 'the browser')
+        if (!this.d.browser) throw new BridgeError(503, 'the browser is not set up on this Mac')
+        const u = signInUrl(String(body.url ?? ''))
+        if ('error' in u) throw new BridgeError(400, u.error)
+        const r = await this.d.browser.signIn(u.url)
+        if (!r.ok) throw new BridgeError(500, `the sign-in window did not open${r.error ? `: ${r.error}` : ''}`)
+        const said = `A sign-in window for ${u.host} is opening on your Mac. Sign in there, then quit it with Cmd-Q. It closes by itself in 10 minutes, and the login stays in my browser.`
+        await this.sendSelf(said, undefined, 'msg', true, 'notice')
+        log('browser_sign_in', { host: u.host })
+        return json(res, 200, { text: `${said} ${TOLD} Until he quits it (10 minutes at most) your browser tools can't reach the browser: wait for him to say he's done.` })
       }
       case 'GET /agents': {
         off('agents', 'his agents')
@@ -3676,6 +3887,7 @@ export class Bridge {
     if (this.agentTimer) clearInterval(this.agentTimer)
     if (this.a2aTimer) clearInterval(this.a2aTimer)
     if (this.a2aLinesTimer) clearInterval(this.a2aLinesTimer)
+    if (this.allOnTimer) clearTimeout(this.allOnTimer)
     await this.flushA2ALines().catch(() => {}) // what may go now goes; the rest stays on disk for the next start
     await this.gateway?.close().catch(() => {})
     this.gateway = null
@@ -4142,6 +4354,34 @@ async function ensurePeopleJob(): Promise<void> {
 }
 
 /**
+ * Alfred's own browser (0.7.0), running while the part is on, stopped while it is off. An update is run by the version
+ * before it, which knows nothing of the browser: so the new bridge gets Chrome for Testing when this Mac has none
+ * (Playwright's own download, ~150 MB, in the background) and loads the browser's launchd job itself. A browser still
+ * running an older version's code is restarted once, so it runs this one's.
+ */
+async function ensureBrowser(s: KitSettings): Promise<void> {
+  try {
+    const { readConfig, labels, browserOn } = await import('../scripts/kit-config.ts')
+    const { ensureLoaded, ensureUnloaded, kickstart } = await import('./lib/launchd.ts')
+    const c = readConfig()
+    const label = labels(c).browser
+    if (!browserOn(c, s)) { const r = await ensureUnloaded(label); if (r !== 'already') log('browser_job', { result: r }); return }
+    if (!c.LAUNCHD_DIR) return
+    const was = await ensureLoaded(label, c.LAUNCHD_DIR) // its file in LaunchAgents (prepare starts it)
+    // Chrome for Testing when the Mac has none, the job started when it is loaded but stopped, then it answers
+    const { execFile } = await import('node:child_process')
+    const out = await new Promise<string>(r => execFile(process.execPath, [join(KIT_DIR, 'scripts', 'browser.ts'), 'prepare'], { timeout: 20 * 60_000, cwd: KIT_DIR }, (_e, so) => r(String(so ?? ''))))
+    let ok = false
+    try { ok = JSON.parse(out.trim().split('\n').at(-1) ?? '{}').ok === true } catch {}
+    if (was !== 'already' || !ok) { log('browser_job', { result: was, running: ok }); return }
+    let ran = ''
+    try { ran = JSON.parse(readFileSync(join(STATE_DIR, 'browser-run.json'), 'utf8')).version ?? '' } catch {}
+    const { CODE_VERSION } = await import('./lib/features.ts')
+    if (ran && ran !== CODE_VERSION) log('browser_job', { result: await kickstart(label) ? 'restarted on this version' : 'restart failed' })
+  } catch (e) { log('browser_job', { result: 'failed', error: String((e as Error).message).slice(0, 200) }) }
+}
+
+/**
  * The A2A address's port and token, or nothing while the part is off: then there is no server, and no
  * token file is made either. Switching it on restarts the bridge, which makes the token then.
  */
@@ -4177,6 +4417,9 @@ async function main(): Promise<void> {
   // launchd agent) once it is installed: macOS's Allow dies with the asking process, so a copy made by
   // anything this bridge starts would bring a pop-up back at every bridge restart.
   // Which parts are on (<state>/kit-settings.json, read at start; node scripts/features.ts changes it and restarts the bridge).
+  // A file from before 0.6.1 reads as every part on; the bridge does the rest of that switch-on once, at start (allOn).
+  let allOn: AllOn | null = null
+  try { allOn = allOnDue(STATE_DIR) } catch (e) { log('all_on_failed', { error: String((e as Error).message).slice(0, 200) }) }
   const settings = readSettings(STATE_DIR)
   const history = new History({
     workDir: join(STATE_DIR, 'history-copy'), helperSocket: join(STATE_DIR, 'history-helper.sock'), onEvent: log, requireHelper: true,
@@ -4235,6 +4478,10 @@ async function main(): Promise<void> {
     pickReaction,
     claudeAccount: () => auth.source,
     features: settings,
+    allOn,
+    afterAllOn: applyAddons, // the same as after an add-on changed: the session's files made again, no restart needed
+    // Alfred's own browser (src/lib/agent-chrome.ts): scripts/browser.ts in a child process, with this bridge's settings
+    browser: scriptBrowser({ stateDir: STATE_DIR, kitDir: KIT_DIR, configFile: CONFIG_FILE_PATH }),
     selfPrefix: process.env.CLAUDE_WA_PREFIX ?? settings.replyPrefix,
     ...split,
   })
@@ -4251,7 +4498,7 @@ async function main(): Promise<void> {
   // A job a newer version added (the nightly people notes) is loaded by nobody after an update run by the older
   // version: the bridge, already the new one, loads it (28 Nov 2026: 0.1.5 -> 0.2.0 left it unloaded).
   // Two minutes on: a bridge that an update's health check rolls back is gone by then (and start/restart has loaded it).
-  if (process.env.CLAUDE_WA_SERVICE === '1') setTimeout(() => void ensurePeopleJob(), 120_000).unref()
+  if (process.env.CLAUDE_WA_SERVICE === '1') setTimeout(() => { void ensurePeopleJob(); void ensureBrowser(settings) }, 120_000).unref()
   const shutdown = () => { void bridge.stop().then(() => process.exit(0)) }
   process.on('SIGTERM', shutdown)
   process.on('SIGINT', shutdown)

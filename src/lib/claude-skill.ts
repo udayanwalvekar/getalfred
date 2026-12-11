@@ -53,7 +53,7 @@ export const SKILL_LINES: Record<Feature, string> = {
   addons: '"build me a feature that …": Claude builds it as an add-on, tests it, and switches it on only after their yes ("my features" lists them)',
   reminders: '"remind me at 6 to call Sam", and tasks at a time',
   voice: 'they can talk instead of typing; it hears the voice note',
-  browser: 'a browser of its own on this Mac (its own profile, never their everyday logins), to look things up and fill in pages',
+  browser: 'its own hidden Chrome on this Mac, signed in as them with the logins copied once from their Chrome on their yes (banking sites never; they stay on this Mac), to look things up and fill in pages; on WhatsApp "sign me in to <site>", "copy my logins again", "forget my logins"',
   agents: '"what are my agents doing?": their Claude Code, Codex and Antigravity (Gemini) chats on this Mac, Gemini CLI and Cursor CLI open in Terminal, and A2A agents they connected, one line each, and passing one a message',
   agentPings: 'a ping when one of their Claude Code, Codex or Antigravity chats finishes a long job or waits for them',
   a2aGateway: 'Alfred speaks the agent-to-agent (A2A) protocol on this Mac: their agents (you too) can talk to Alfred (see "Alfred over A2A" below)',

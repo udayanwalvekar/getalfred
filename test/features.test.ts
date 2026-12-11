@@ -4,10 +4,11 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { DEFAULTS, FEATURE_NAMES, type Feature, type KitSettings, OFF_BEFORE_0_6, OFF_BY_DEFAULT, isOn, normalize, readSettings, renderRules, sessionTag, writeSettings } from '../src/lib/features.ts'
+import { ALL_ON_RELEASE, CODE_VERSION, DEFAULTS, FEATURE_NAMES, type Feature, type KitSettings, OFF_BEFORE_0_6, OFF_BY_DEFAULT, allOnDue, allOnLine, allOnUntold, commitAllOn, isOn, markAllOnTold, normalize, readAllOn, readSettings, renderRules, sessionTag, writeSettings } from '../src/lib/features.ts'
 import { TOOLS, instructions, toolsFor, callTool } from '../src/channel.ts'
+import { browserAskLine } from '../src/lib/browser-control.ts'
 import { decideWatch, emptyState, sessionModel } from '../src/lib/watchdog.ts'
 import { HEADS_UP_LABEL } from '../scripts/heads-up.ts'
 import { SELF_JID, selfMsg, startBridge, tick, tmp, until } from './helpers.ts'
@@ -98,7 +99,7 @@ test('group intro reads before it writes (30 Nov 2026): his chat with each, thei
 test('the settings file: a version, every part on by default, the Sonnet session, the ⚛️ prefix; a broken file falls back value by value', () => {
   const dir = tmp()
   assert.deepEqual(readSettings(dir), DEFAULTS, 'no file yet: everything on')
-  assert.equal(DEFAULTS.version, 1)
+  assert.equal(DEFAULTS.version, 2, 'version 2 since 0.6.1 (the one-time switch-on of installs from before)')
   assert.deepEqual(FEATURE_NAMES.filter(f => !DEFAULTS.features[f]), [], 'every part on (his words, 11 Dec 2026: "Alfred by default should have all the features on")')
   assert.deepEqual(OFF_BY_DEFAULT, [])
   assert.equal(DEFAULTS.features.addons, true, 'build your own feature is on by default (his words, 30 Nov 2026: "let\'s turn it on, no, by default")')
@@ -113,28 +114,191 @@ test('the settings file: a version, every part on by default, the Sonnet session
   assert.notEqual(sessionTag(DEFAULTS), sessionTag(off('voice')), 'flipping a part changes the stamp the watchdog compares')
 })
 
-test('0.6.0: every part on for a new install; an install that already has a settings file keeps what it had, also a file from before a part existed', () => {
+test('0.6.1: a settings file from before reads as every part on and is due its one-time switch-on; once noted, his switches win again', () => {
   const fresh = tmp()
   assert.ok(FEATURE_NAMES.every(f => readSettings(fresh).features[f]), 'no file yet (a new install): every part on')
-  // a file saved by 0.5.0's setup: every switch written, three of them off
+  assert.equal(allOnDue(fresh), null, 'a new install has nothing to switch on')
+  // a file saved by 0.5.0's setup: every switch written, some of them off, his own prefix and model
   const saved = tmp()
-  writeFileSync(join(saved, 'kit-settings.json'), JSON.stringify({ version: 1, features: { ...DEFAULTS.features, people: false, talkForMe: false, agentRelay: false } }))
-  assert.deepEqual(FEATURE_NAMES.filter(f => !readSettings(saved).features[f]), ['agentRelay', 'people', 'talkForMe'], 'a saved switch always wins')
-  // a file from an older version, made before those parts existed and never switched since: no line for them, and that install had them off
+  writeFileSync(join(saved, 'kit-settings.json'), JSON.stringify({ version: 1, features: { ...DEFAULTS.features, people: false, talkForMe: false, agentRelay: false, headsUp: false }, replyPrefix: '🤖 ', model: 'opus', effort: 'high' }))
+  assert.deepEqual(FEATURE_NAMES.filter(f => !readSettings(saved).features[f]), [], 'read as every part on (his words, 11 Dec 2026: "They should get everything switched on.")')
+  assert.deepEqual([readSettings(saved).replyPrefix, readSettings(saved).model, readSettings(saved).effort], ['🤖 ', 'opus', 'high'], 'his prefix and model are kept')
+  const due = allOnDue(saved, false)!
+  assert.deepEqual(due.switchedOn, ['headsUp', 'agentRelay', 'people', 'talkForMe'], 'what goes on: what that install had off')
+  assert.equal(due.tell, true)
+  assert.equal(due.before.features.people, false)
+  assert.notEqual(sessionTag(due.before), sessionTag(due.after), 'the session\'s stamp changes, so it is made again once idle')
+  assert.ok(commitAllOn(saved, due))
+  assert.equal(JSON.parse(readFileSync(join(saved, 'kit-settings.json'), 'utf8')).version, 2)
+  const note = readAllOn(saved)!
+  assert.deepEqual([note.version, note.switchedOn, note.tell, note.toldAt], [CODE_VERSION, due.switchedOn, true, undefined], 'the switch-on is noted')
+  assert.ok(allOnUntold(saved, 'people'), 'people notes wait until he has been told')
+  markAllOnTold(saved, new Date())
+  assert.equal(allOnUntold(saved, 'people'), false)
+  assert.equal(allOnDue(saved), null, 'once only')
+  assert.equal(commitAllOn(saved, due), false, 'a second save does nothing')
+  // a later "turn off people notes" sticks
+  writeSettings(saved, { ...readSettings(saved), features: { ...readSettings(saved).features, people: false } })
+  assert.equal(readSettings(saved).features.people, false)
+  assert.equal(allOnDue(saved), null)
+  // a rollback to 0.6.0, which saves his next switch as version 1: still his (the note says the switch-on was done)
+  writeFileSync(join(saved, 'kit-settings.json'), JSON.stringify({ version: 1, features: { ...DEFAULTS.features, people: false, talkForMe: false } }))
+  assert.deepEqual(FEATURE_NAMES.filter(f => !readSettings(saved).features[f]), ['people', 'talkForMe'], 'nothing is switched on again')
+  assert.equal(allOnDue(saved), null)
+  // a file from an older version, made before those parts existed: they were off (as 0.6.0 read it), so they go on now
   const old = tmp()
   writeFileSync(join(old, 'kit-settings.json'), JSON.stringify({ version: 1, features: { talker: true, history: true, sendChecks: false } }))
   assert.deepEqual(OFF_BEFORE_0_6, ['people', 'talkForMe', 'agentRelay'])
-  for (const f of OFF_BEFORE_0_6) assert.equal(readSettings(old).features[f], false, `${f}: still off`)
-  assert.equal(readSettings(old).features.sendChecks, false, 'its own lines are kept')
-  assert.equal(readSettings(old).features.addons, true, 'a part that was on by default before stays on by default')
-  // an unreadable file: the defaults, but as an install that has a file (those three off, as before 0.6.0)
+  assert.deepEqual(allOnDue(old)!.switchedOn, ['sendChecks', 'agentRelay', 'people', 'talkForMe'])
+  // a file with no version at all, and an unreadable one: from before too
+  const noVersion = tmp()
+  writeFileSync(join(noVersion, 'kit-settings.json'), JSON.stringify({ features: { voice: false } }))
+  assert.ok(readSettings(noVersion).features.voice)
+  assert.ok(allOnDue(noVersion)!.switchedOn.includes('voice'))
   const broken = tmp()
   writeFileSync(join(broken, 'kit-settings.json'), '{ not json')
-  assert.deepEqual(FEATURE_NAMES.filter(f => !readSettings(broken).features[f]), ['agentRelay', 'people', 'talkForMe'])
-  // a switch he makes is saved whole: every line written, so the old-file rule never touches it again
-  writeSettings(old, { ...readSettings(old), features: { ...readSettings(old).features, people: true } })
-  assert.equal(readSettings(old).features.people, true)
-  assert.equal(readSettings(old).features.talkForMe, false)
+  assert.deepEqual(FEATURE_NAMES.filter(f => !readSettings(broken).features[f]), [])
+  assert.deepEqual(allOnDue(broken)!.switchedOn, ['agentRelay', 'people', 'talkForMe'])
+  // a 0.6.0 install with every part on: due (to save version 2), but nothing goes on and he hears nothing
+  const allOn060 = tmp()
+  writeFileSync(join(allOn060, 'kit-settings.json'), JSON.stringify({ ...DEFAULTS, version: 1 }))
+  assert.deepEqual([allOnDue(allOn060)!.switchedOn, allOnDue(allOn060)!.tell], [[], false])
+  // only old chats off: he hears of it only when they can be read
+  const noChats = tmp()
+  writeFileSync(join(noChats, 'kit-settings.json'), JSON.stringify({ ...DEFAULTS, version: 1, features: { ...DEFAULTS.features, history: false } }))
+  assert.deepEqual([allOnDue(noChats, false)!.tell, allOnDue(noChats, true)!.tell], [false, true])
+  // the first save by anyone over a file from before (a setup run's "off history") is the switch-on: everything else on, noted
+  const setupRun = tmp()
+  writeFileSync(join(setupRun, 'kit-settings.json'), JSON.stringify({ ...DEFAULTS, version: 1, features: { ...DEFAULTS.features, people: false } }))
+  writeSettings(setupRun, { ...readSettings(setupRun), features: { ...readSettings(setupRun).features, history: false } })
+  assert.deepEqual(FEATURE_NAMES.filter(f => !readSettings(setupRun).features[f]), ['history'])
+  assert.deepEqual(readAllOn(setupRun)!.switchedOn, ['people'])
+  // a switch he made from 0.6.1 on: saved whole as version 2, and nothing ever switches it back
+  const mine = tmp()
+  writeSettings(mine, off('talkForMe'))
+  assert.equal(JSON.parse(readFileSync(join(mine, 'kit-settings.json'), 'utf8')).version, 2)
+  assert.equal(readSettings(mine).features.talkForMe, false)
+  assert.equal(allOnDue(mine), null)
+  assert.equal(readAllOn(mine), null, 'a new install has no note')
+})
+
+// The first start after the update to 0.6.1, as src/bridge.ts main() does it: settings read (every part on), the
+// switch-on due, then the bridge does the rest at start. The updater writes whats-new.json after that start and
+// restarts the bridge, which then tells him once (bin/cli tell_whats_new formats it so).
+const WHATSNEW = readFileSync(new URL('../WHATSNEW.md', import.meta.url), 'utf8')
+const newsOf = (v: string) => `Updated to ${v}. What's new:\n` + (WHATSNEW.split(/\n(?=## )/).find(s => s.startsWith(`## ${v}\n`)) ?? '').split('\n').slice(1).filter(l => l.trim()).map(l => l.replace(/^[-*] /, '• ')).slice(0, 4).join('\n')
+const NEWS = newsOf(ALL_ON_RELEASE)
+// 0.6.1 goes out inside 0.7.0 (the owner: "wait and send the combined one"); its second line asks about the Chrome logins
+// (test/browser.test.ts). These bridges have no browser, so the bridge takes that line out: he gets the switch-on line.
+const NEWS_ALL_ON = `Updated to ${ALL_ON_RELEASE}. What's new:\n• ${allOnLine()}`
+const startAfterUpdate = (dir: string, ready: boolean, deps: Record<string, unknown> = {}) =>
+  startBridge({ dir, deps: { agentTickMs: 0, features: readSettings(dir), allOn: allOnDue(dir, ready), historyReady: () => ready, ...deps } })
+const toSelf = (sock: any) => sock.toSelf().map((m: any) => m.content.text as string)
+function updatedTo(dir: string, version = ALL_ON_RELEASE, text = NEWS) { writeFileSync(join(dir, 'whats-new.json'), JSON.stringify({ version, text })) }
+
+test('0.6.1: an install from before gets every part on at its first start, hears it once in the update\'s line, and a later "turn off" sticks', async () => {
+  assert.equal(CODE_VERSION, ALL_ON_RELEASE, 'this is the release that tells him')
+  assert.equal(allOnLine(), 'Everything in Alfred is now switched on for you, including people notes and Talk for me. People notes read your chats tonight, which uses part of your Claude plan. Type settings to see it all, or say turn off people notes.', 'the line is WHATSNEW.md\'s')
+  assert.equal(NEWS, `${NEWS_ALL_ON}\n• ${browserAskLine()}`)
+  const dir = tmp()
+  writeFileSync(join(dir, 'kit-settings.json'), JSON.stringify({ version: 1, features: { ...DEFAULTS.features, people: false, talkForMe: false, agentRelay: false, headsUp: false, addons: false } }))
+  const due = allOnDue(dir)!
+  assert.notEqual(sessionTag(due.before), sessionTag(readSettings(dir)), 'the session started under 0.6.0 is out of date: made again once idle')
+  const a = await startAfterUpdate(dir, true)
+  try {
+    assert.deepEqual(FEATURE_NAMES.filter(f => !a.bridge.on(f)), [], 'the bridge runs with every part on')
+    const file = JSON.parse(readFileSync(join(dir, 'kit-settings.json'), 'utf8'))
+    assert.equal(file.version, 2, 'saved as version 2: never again')
+    assert.deepEqual(FEATURE_NAMES.filter(f => !file.features[f]), [])
+    assert.equal(readAllOn(dir)!.tell, true)
+    assert.ok(allOnUntold(dir, 'people'), 'people notes do not read before he has been told')
+    assert.equal(a.bridge.reminders.pending().filter(r => r.label === HEADS_UP_LABEL).length, 1, 'the morning brief\'s daily task is in, as when he switches it on')
+    await tick(100)
+    assert.deepEqual(toSelf(a.sock), [], 'no message of its own at once (no "Counting your chats", no people-notes paragraph)')
+  } finally { await a.bridge.stop() }
+  // the updater writes the line, then restarts the bridge: he hears it once
+  updatedTo(dir)
+  const b = await startAfterUpdate(dir, true, { allOnLineAfterMs: 50 })
+  try {
+    await until(() => toSelf(b.sock).length >= 1)
+    await tick(150)
+    assert.deepEqual(toSelf(b.sock), [`⚛️ ${NEWS_ALL_ON}`], 'once: the bridge does not say it again itself')
+    assert.ok(readAllOn(dir)!.toldAt)
+    assert.equal(allOnUntold(dir, 'people'), false, 'told: people notes may read tonight')
+    // later he turns people notes off: it sticks
+    b.sock.emit('messages.upsert', { type: 'notify', messages: [selfMsg('OFF1', 'turn off people notes')] })
+    await until(() => /People notes are off/.test(toSelf(b.sock).at(-1) ?? ''))
+  } finally { await b.bridge.stop() }
+  const c = await startAfterUpdate(dir, true, { allOnLineAfterMs: 50 })
+  try {
+    await tick(150)
+    assert.equal(c.bridge.on('people'), false, 'his "turn off people notes" stays after a restart')
+    assert.equal(readSettings(dir).features.people, false)
+    assert.deepEqual(toSelf(c.sock), [], 'and the line is not said again')
+    assert.equal(c.bridge.reminders.pending().filter(r => r.label === HEADS_UP_LABEL).length, 1, 'one daily brief, not two')
+  } finally { await c.bridge.stop() }
+})
+
+test('0.6.1: an install that skips 0.6.1 (straight to a later version) still hears the line once, from the bridge, after that version\'s own news', async () => {
+  const dir = tmp()
+  writeFileSync(join(dir, 'kit-settings.json'), JSON.stringify({ version: 1, features: { ...DEFAULTS.features, people: false } }))
+  const a = await startAfterUpdate(dir, true, { allOnLineAfterMs: 60_000 })
+  await a.bridge.stop()
+  updatedTo(dir, '9.9.9', "Updated to 9.9.9. What's new:\n• A small fix so WhatsApp works every time.")
+  const b = await startAfterUpdate(dir, true, { allOnLineAfterMs: 50 })
+  try {
+    await until(() => toSelf(b.sock).length >= 2)
+    await tick(100)
+    assert.deepEqual(toSelf(b.sock), ["⚛️ Updated to 9.9.9. What's new:\n• A small fix so WhatsApp works every time.", `⚛️ ${allOnLine()}`])
+    assert.equal(allOnUntold(dir, 'people'), false)
+  } finally { await b.bridge.stop() }
+  const c = await startAfterUpdate(dir, true, { allOnLineAfterMs: 50 })
+  try { await tick(200); assert.deepEqual(toSelf(c.sock), [], 'once') } finally { await c.bridge.stop() }
+})
+
+test('0.6.1: a 0.6.0 install that already had every part on is left as it was and hears nothing; one that only had old chats off without the helper too', async () => {
+  for (const [what, features, ready] of [
+    ['every part on', { ...DEFAULTS.features }, true],
+    ['old chats skipped at setup, no helper', { ...DEFAULTS.features, history: false }, false],
+  ] as const) {
+    const dir = tmp()
+    writeFileSync(join(dir, 'kit-settings.json'), JSON.stringify({ ...DEFAULTS, version: 1, features }))
+    const tagBefore = sessionTag(readSettings(dir))
+    const a = await startAfterUpdate(dir, ready, { allOnLineAfterMs: 50 })
+    try {
+      await tick(150)
+      assert.deepEqual(toSelf(a.sock), [], `${what}: no message at start`)
+      assert.equal(a.bridge.reminders.pending().filter(r => r.label === HEADS_UP_LABEL).length, 0, `${what}: no brief task added`)
+    } finally { await a.bridge.stop() }
+    assert.equal(sessionTag(readSettings(dir)), tagBefore, `${what}: the session's stamp is the same, so it is not made again`)
+    assert.equal(readAllOn(dir)!.tell, false)
+    updatedTo(dir)
+    const b = await startAfterUpdate(dir, ready, { allOnLineAfterMs: 50 })
+    try {
+      await tick(200)
+      assert.deepEqual(toSelf(b.sock), [], `${what}: the update's line is not sent`)
+    } finally { await b.bridge.stop() }
+    // a news section with more than the line: only the line is taken out
+    rmSync(join(dir, 'bridge.sqlite3'), { force: true })
+    updatedTo(dir, ALL_ON_RELEASE, `${NEWS}\n• A small fix so WhatsApp works every time.`)
+    const c = await startAfterUpdate(dir, ready)
+    try {
+      await until(() => toSelf(c.sock).length >= 1)
+      assert.deepEqual(toSelf(c.sock), [`⚛️ Updated to ${ALL_ON_RELEASE}. What's new:\n• A small fix so WhatsApp works every time.`], `${what}: the rest of the news still goes`)
+    } finally { await c.bridge.stop() }
+  }
+  // old chats off by his choice while they could be read: they go on, and he hears it
+  const dir = tmp()
+  writeFileSync(join(dir, 'kit-settings.json'), JSON.stringify({ ...DEFAULTS, version: 1, features: { ...DEFAULTS.features, history: false } }))
+  const a = await startAfterUpdate(dir, true)
+  await a.bridge.stop()
+  updatedTo(dir)
+  const b = await startAfterUpdate(dir, true)
+  try { await until(() => toSelf(b.sock).length >= 1); assert.deepEqual(toSelf(b.sock), [`⚛️ ${NEWS_ALL_ON}`]) } finally { await b.bridge.stop() }
+  // a brand-new install (no settings file until setup saves one): never due
+  const fresh = tmp()
+  assert.equal(allOnDue(fresh), null)
+  assert.equal(existsSync(join(fresh, 'kit-settings.json')), false)
 })
 
 test('send checks off: he asks "reply to Sam", the assistant has no way to send and is told to say so plainly; his "yes" is just a word, and nothing reaches anyone', async () => {

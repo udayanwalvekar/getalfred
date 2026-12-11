@@ -15,7 +15,7 @@ import { type RunOpts, peopleOn, progressText, readyText, runPeople, statusLines
 import { guardPage, hasNumber, pageProblems, splitPage, findSec } from '../src/lib/people-pages.ts'
 import { estimateInChild, estimateLines, estimatePeople, peopleOnText } from '../src/lib/people-estimate.ts'
 import { PEOPLE_JOB, peopleLabel, peoplePlist } from '../src/lib/people-job.ts'
-import { FEATURE_NAMES, normalize, writeSettings } from '../src/lib/features.ts'
+import { FEATURE_NAMES, allOnDue, allOnUntold, markAllOnTold, normalize, readSettings, writeSettings } from '../src/lib/features.ts'
 
 const DAY = 86_400_000
 const REPO = new URL('..', import.meta.url).pathname.replace(/\/$/, '')
@@ -67,9 +67,12 @@ test('people run: with the part off nothing at all happens: nothing read, writte
 test('people run: the switch is the settings file\'s, and needs old chats (once features.ts knows the part)', { skip: !FEATURE_NAMES.includes('people' as any) && 'features.ts does not list the part yet' }, () => {
   const state = tmp()
   assert.equal(peopleOn(state), true, 'a new install (no settings file yet): on since 0.6.0')
-  // a file from an older version that has no line for people notes (that install had them off): still off
-  writeFileSync(join(state, 'kit-settings.json'), JSON.stringify({ version: 1, features: { history: true } }))
-  assert.equal(peopleOn(state), false, 'an older install keeps them off')
+  // a file from before 0.6.1 (version 1), people notes off: on since 0.6.1 (existing installs got every part switched on once)
+  writeFileSync(join(state, 'kit-settings.json'), JSON.stringify({ version: 1, features: { history: true, people: false } }))
+  assert.equal(peopleOn(state), true, 'an install from before 0.6.1: on')
+  // saved by 0.6.1 or later: his switch wins
+  writeFileSync(join(state, 'kit-settings.json'), JSON.stringify({ version: 2, features: { history: true, people: false } }))
+  assert.equal(peopleOn(state), false, 'his "turn off people notes" since then: off')
   writeSettings(state, normalize({ features: { people: true, history: true } }))
   assert.equal(peopleOn(state), true)
   writeSettings(state, normalize({ features: { people: true, history: false } }))
@@ -89,6 +92,23 @@ test('people run: the command, with the part off, says so and leaves everything 
   }
   assert.deepEqual(readdirSync(home), [])
   assert.deepEqual(readdirSync(state).sort(), ['kit-settings.json'])
+})
+
+test('people run: switched on by 0.6.1 for an install from before, the command reads nothing until he has been told', () => {
+  const state = tmp(), home = tmp()
+  writeFileSync(join(state, 'kit-settings.json'), JSON.stringify({ version: 1, features: { history: true, people: false } }))
+  writeSettings(state, readSettings(state), allOnDue(state, true)) // the bridge's first start on 0.6.1 (commitAllOn)
+  assert.ok(allOnUntold(state, 'people'))
+  const run = () => spawnSync(process.execPath, [join(REPO, 'scripts', 'people.ts'), 'build', '--no-fetch'], {
+    env: { ...process.env, CLAUDE_WA_STATE: state, CLAUDE_WA_HOME: home, CLAUDE_WA_NO_CONFIG: '1', CLAUDE_WA_CLAUDE_BIN: '/nonexistent/claude', CLAUDE_WA_PORT: '1' },
+    encoding: 'utf8', timeout: 30_000,
+  })
+  const r = run()
+  assert.equal(r.status, 0, r.stderr)
+  assert.match(r.stdout, /has not been told yet: nothing was read/)
+  assert.deepEqual(readdirSync(home), [])
+  markAllOnTold(state, new Date())
+  assert.doesNotMatch(run().stdout, /has not been told yet/, 'told: it runs')
 })
 
 test('people run: the first build makes a page for each person he really talks to, closest first, and tells him once', async () => {

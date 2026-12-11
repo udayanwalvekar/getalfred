@@ -20,6 +20,7 @@ import { HOME_DIR, PORT, STATE_DIR, isMain } from '../src/lib/paths.ts'
 import { ClaudeAuth, TOKEN_FILE } from '../src/lib/reactpick.ts'
 import { estimatePeople } from '../src/lib/people-estimate.ts'
 import { bridgeFreshen, bridgeNotice, claudeAsk, peopleOn, runPeople, statusLines } from '../src/lib/people-run.ts'
+import { allOnUntold } from '../src/lib/features.ts'
 
 const argv = process.argv.slice(2)
 const has = (k: string) => argv.includes(k)
@@ -49,6 +50,9 @@ export async function main(): Promise<number> {
     console.error('usage: people.ts estimate [--json] | build [--dry-run] | refresh [--dry-run] | status')
     return 2
   }
+  // 0.6.1 switched people notes on for an install from before: nothing is read until he has been told (the bridge
+  // tells him once: the update's line, or its own a while after)
+  if (allOnUntold(STATE_DIR, 'people')) { console.log('people notes went on with the update and he has not been told yet: nothing was read'); return 0 }
   const auth = new ClaudeAuth({ path: join(STATE_DIR, TOKEN_FILE) })
   const max = { buildPeople: num('--max-people'), people: num('--max-people'), buildGroups: num('--max-groups'), groups: num('--max-groups') }
   const caps = Object.fromEntries(Object.entries(max).filter(([, v]) => v != null))

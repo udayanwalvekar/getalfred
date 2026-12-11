@@ -1,6 +1,10 @@
 # What's new
 One section per release. After an update, the first lines of its section reach the person once on WhatsApp.
 
+## 0.7.0
+- Everything in Alfred is now switched on for you, including people notes and Talk for me. People notes read your chats tonight, which uses part of your Claude plan. Type settings to see it all, or say turn off people notes.
+- My browser can now use your Chrome logins, so I can open your sites signed in as you. I'd copy them once into my own browser on this Mac; banking and payment sites are left out, and the logins stay on this Mac. Want that? Say yes, then click Allow when your Mac asks.
+
 ## 0.6.0
 
 ## 0.5.0

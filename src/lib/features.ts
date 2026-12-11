@@ -12,7 +12,27 @@ import { join } from 'node:path'
 export const SETTINGS_FILE = 'kit-settings.json'
 /** the label of the seeded daily task (scripts/heads-up.ts sets it; the bridge leaves it alone while headsUp is off) */
 export const HEADS_UP_LABEL = 'morning heads-up'
-export const SETTINGS_VERSION = 1
+/**
+ * The settings file's version: 2 since 0.6.1. Existing installs get every part switched on, once (his words, 11 Dec
+ * 2026: "They should get everything switched on."): a file saved before 0.6.1 (version 1, no version, or unreadable)
+ * is read as every part on until the switch-on is noted (ALL_ON_FILE). The first save by 0.6.1 or later (the bridge
+ * at its first start, or any switch) writes version 2 and the note. From then on his switches win, so a later
+ * "turn off X" sticks, also one saved by 0.6.0 after a rollback (version 1, but the note is there).
+ */
+export const SETTINGS_VERSION = 2
+/** A file saved at this version or later keeps its switches. Fixed at 2: a later SETTINGS_VERSION must never switch everything on again. */
+const KEEPS_SWITCHES_FROM = 2
+/**
+ * The note of 0.6.1's one-time switch-on, in the state folder: when, by which version, what went on, whether he is
+ * told (`tell`) and when he was (`toldAt`). Its being there is the "done" mark (a rollback to 0.6.0 never removes it).
+ */
+export const ALL_ON_FILE = 'all-on.json'
+/**
+ * The release whose WHATSNEW lines tell him (WHATSNEW.md: the first line of its section is the switch-on's, the second
+ * asks about his Chrome logins, src/lib/browser-control.ts). 0.6.1 was never released on its own (the owner, 11 Dec
+ * 2026: "wait and send the combined one"): it goes out inside 0.7.0, with one message.
+ */
+export const ALL_ON_RELEASE = '0.7.0'
 
 export const FEATURES = {
   talker: 'quick talker: a fast model answers "hey", "done?" and "on it" while the session works; "stop" works at once',
@@ -25,7 +45,7 @@ export const FEATURES = {
   history: 'chat history, search and media (needs the WhatsApp Mac app and the history helper)',
   voice: 'voice notes turned into text on this Mac',
   freshChat: 'a fresh chat after 2 quiet hours, and the topic notebook',
-  browser: 'a browser of its own on this Mac (its own profile, not his everyday browser), for looking things up and filling pages',
+  browser: 'its own hidden Chrome on this Mac, signed in as him with the logins copied from his Chrome on his yes (banking sites never), every page logged; for looking things up, reading his pages and filling forms (submits, buys, books or posts only on his yes)',
   agents: 'his other AI agents on this Mac: Claude Code, Codex and Antigravity (Gemini) sessions, Gemini CLI and Cursor CLI open in Terminal, and A2A agents he connects; what each is doing, and passing a message to one (Claude Code: its own messaging; Codex: codex queue; Antigravity, Gemini CLI, Cursor CLI: typed into their Terminal tab; A2A agents: over A2A)',
   agentPings: 'a ping on WhatsApp when one of his Claude Code, Codex or Antigravity sessions finishes a long job or waits for him (needs agents)',
   a2aGateway: 'agent-to-agent (A2A): Alfred speaks the agent-to-agent protocol on this Mac (127.0.0.1 only, a token needed). his agents can message Alfred (shown to him) and Alfred can message agents that speak A2A; one agent reaches another through Alfred only while agents talking to each other is on; each agent keeps to a talk budget (needs agents)',
@@ -132,9 +152,9 @@ export type KitSettings = {
 
 /**
  * Parts that start switched off for a new install: none since 0.6.0 (his words, 11 Dec 2026: "Alfred by default should
- * have all the features on"). A saved switch always wins: setup saves every switch (kit-config), so an install whose
- * file says a part is off keeps it off after an update. Only a part the file has no line for gets a default (see
- * readSettings for files made by versions before 0.6.0).
+ * have all the features on"). A saved switch wins: setup saves every switch (kit-config), so an install whose file says
+ * a part is off keeps it off after an update. The one exception is 0.6.1, which switched every part on once for
+ * installs from before (SETTINGS_VERSION). Only a part the file has no line for gets a default.
  */
 export const OFF_BY_DEFAULT: Feature[] = []
 
@@ -143,7 +163,8 @@ export const OFF_BY_DEFAULT: Feature[] = []
  * me (it answers someone by itself) and agents talking to each other (his words, 30 Nov 2026: "have this
  * agent-to-agent protocol limitation only for Alfred, unless the user wants to extend this permission later"). A
  * settings file made by an older version, before the part existed and never switched since, has no line for it; that
- * install had it off, so it stays off: an update changes nothing he had. New installs have no file yet: all on.
+ * install had it off. Since 0.6.1 this only says what such an install had before every part went on (allOnDue), so
+ * the bridge knows what it switched on.
  */
 export const OFF_BEFORE_0_6: Feature[] = ['people', 'talkForMe', 'agentRelay']
 
@@ -179,12 +200,95 @@ export function normalize(raw: unknown): KitSettings {
 export function readSettings(stateDir: string): KitSettings {
   const p = join(stateDir, SETTINGS_FILE)
   if (!existsSync(p)) return normalize({}) // a new install: the defaults (kit-config saves them at setup)
-  let j: any = {}
-  try { j = JSON.parse(readFileSync(p, 'utf8')) } catch { /* unreadable: the defaults, as for any install that has a file */ }
-  return normalize(savedBefore06(j))
+  const j = readRaw(p)
+  if (keepsSwitches(j)) return normalize(j)
+  // version 1 after the switch-on: saved by 0.6.0 after a rollback, so his switches, read the way 0.6.0 read them
+  return existsSync(join(stateDir, ALL_ON_FILE)) ? normalize(savedBefore06(j)) : everyPartOn(j)
 }
 
-/** A file that exists keeps people notes, talk for me and agents talking to each other off when it has no line for them (OFF_BEFORE_0_6). */
+/** The file as saved; null when it can't be read. */
+function readRaw(p: string): unknown {
+  try { return JSON.parse(readFileSync(p, 'utf8')) } catch { return null }
+}
+
+/** Saved by 0.6.1 or later: its switches are his. */
+function keepsSwitches(raw: unknown): boolean {
+  const v = (raw && typeof raw === 'object' ? raw : {}) as any
+  return typeof v.version === 'number' && v.version >= KEEPS_SWITCHES_FROM
+}
+
+/** A file from before 0.6.1: every part on; its reply prefix, model and effort kept. */
+function everyPartOn(raw: unknown): KitSettings {
+  return { ...normalize(raw), features: Object.fromEntries(FEATURE_NAMES.map(f => [f, true])) as Record<Feature, boolean> }
+}
+
+/**
+ * The one-time switch-on of 0.6.1 for an install from before: what that install had (as 0.6.0 read its file), what
+ * it has now (every part on), the parts that went on, and whether he hears of it: not when the only part that went
+ * on is old chats and they still can't be read (no history helper), because then nothing he sees changes. The
+ * bridge does the rest at its start (src/bridge.ts allOnAtStart), then saves (commitAllOn).
+ */
+export type AllOn = { before: KitSettings; after: KitSettings; switchedOn: Feature[]; tell: boolean }
+export type AllOnNote = { version: string; at: string; switchedOn: Feature[]; tell: boolean; toldAt?: string }
+
+/** Not due (null) for a new install (no file yet), a file saved by 0.6.1 or later, or once the switch-on is noted. */
+export function allOnDue(stateDir: string, historyReady = existsSync(join(stateDir, 'history-helper.sock'))): AllOn | null {
+  const p = join(stateDir, SETTINGS_FILE)
+  if (!existsSync(p) || existsSync(join(stateDir, ALL_ON_FILE))) return null
+  const j = readRaw(p)
+  if (keepsSwitches(j)) return null
+  const before = normalize(savedBefore06(j))
+  const switchedOn = FEATURE_NAMES.filter(f => !before.features[f])
+  const tell = switchedOn.some(f => f !== 'history') || (switchedOn.includes('history') && historyReady)
+  return { before, after: everyPartOn(j), switchedOn, tell }
+}
+
+/** Save every part on as version 2, with the note: never due again. A file saved since (a switch he just made) is left alone. */
+export function commitAllOn(stateDir: string, a: AllOn): boolean {
+  if (!allOnDue(stateDir)) return false
+  writeSettings(stateDir, a.after, a)
+  return true
+}
+
+/** The note of the switch-on (ALL_ON_FILE); null when there is none. */
+export function readAllOn(stateDir: string): AllOnNote | null {
+  const j = readRaw(join(stateDir, ALL_ON_FILE)) as AllOnNote | null
+  return j && typeof j === 'object' && Array.isArray(j.switchedOn) ? j : null
+}
+
+/** He has been told (the update's line, or the bridge's own line when that never came). */
+export function markAllOnTold(stateDir: string, at: Date): void {
+  const n = readAllOn(stateDir)
+  if (n && !n.toldAt) writeNote(stateDir, { ...n, toldAt: at.toISOString() })
+}
+
+/** This part went on with the switch-on and he has not been told yet (people notes wait for that before reading). */
+export function allOnUntold(stateDir: string, f: Feature): boolean {
+  const n = readAllOn(stateDir)
+  return !!n && n.tell && !n.toldAt && n.switchedOn.includes(f)
+}
+
+/**
+ * The line that tells him: the first line of WHATSNEW.md's ALL_ON_RELEASE (0.7.0) section, so the owner's wording lives in
+ * one place (the update sends it for 0.7.0; the bridge sends the same words itself when an install skipped 0.7.0).
+ */
+export function allOnLine(): string {
+  try {
+    const text = readFileSync(new URL('../../WHATSNEW.md', import.meta.url), 'utf8')
+    const sec = text.split(/\n(?=## )/).find(x => x.startsWith(`## ${ALL_ON_RELEASE}\n`))
+    const line = sec?.split('\n').slice(1).find(l => /^[-*] /.test(l))?.slice(2).trim()
+    if (line) return line
+  } catch { /* the package always has WHATSNEW.md; plain words if not */ }
+  return 'Everything in Alfred is now switched on for you, including people notes. Type settings to see it all, or say turn off people notes.'
+}
+
+function writeNote(stateDir: string, n: AllOnNote): void {
+  const p = join(stateDir, ALL_ON_FILE)
+  writeFileSync(p + '.tmp', JSON.stringify(n, null, 2) + '\n', { mode: 0o600 })
+  renameSync(p + '.tmp', p)
+}
+
+/** How 0.6.0 read a file: people notes, talk for me and agents talking to each other off when it has no line for them (OFF_BEFORE_0_6). */
 function savedBefore06(raw: unknown): unknown {
   const j = (raw && typeof raw === 'object' ? raw : {}) as any
   const features = { ...(j.features && typeof j.features === 'object' ? j.features : {}) }
@@ -192,10 +296,16 @@ function savedBefore06(raw: unknown): unknown {
   return { ...j, features }
 }
 
-export function writeSettings(stateDir: string, s: KitSettings): void {
+/**
+ * Save the switches (version 2). The first save over a file from before 0.6.1, by anyone (the bridge's start, or
+ * `features.ts on/off` in a setup run over an old install), is the switch-on too: it notes it (ALL_ON_FILE), after
+ * the file, so a crash in between leaves a version-2 file and nothing switched twice.
+ */
+export function writeSettings(stateDir: string, s: KitSettings, due: AllOn | null = allOnDue(stateDir)): void {
   const p = join(stateDir, SETTINGS_FILE)
   writeFileSync(p + '.tmp', JSON.stringify(normalize(s), null, 2) + '\n', { mode: 0o600 })
   renameSync(p + '.tmp', p)
+  if (due) writeNote(stateDir, { version: CODE_VERSION, at: new Date().toISOString(), switchedOn: due.switchedOn, tell: due.tell })
 }
 
 /** Everything a feature needs, also through what it needs (message from your Claude -> send checks -> old chats). */

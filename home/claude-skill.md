@@ -72,6 +72,9 @@ These wait for the person (a code to scan, a switch to flip), longer than one co
 - Repair: `nohup {{CLI}} repair > "${TMPDIR:-/tmp}/{{NAME}}-fix.log" 2>&1 &`
 - Link WhatsApp again: `nohup {{CLI}} link > "${TMPDIR:-/tmp}/{{NAME}}-fix.log" 2>&1 &`. A page with the code opens in their browser. Say: "On your phone, open WhatsApp. Tap Settings, then Linked devices, then Link a device. Point the phone at the code."
 - Let it read old chats: `nohup {{CLI}} history > "${TMPDIR:-/tmp}/{{NAME}}-fix.log" 2>&1 &`. System Settings and a Finder window open. Say: "Drag the file wa-history-copy into the list. Make sure its switch is on."
+<!-- feature: browser -->
+- Its browser signed in as them (their Chrome logins): first tell them what happens: their logins are copied once from Chrome (its first profile) into {{TITLE}}'s own hidden browser, banking and payment sites are left out, and the logins stay on this Mac; their Mac asks once to let {{TITLE}} read Chrome's key. Only after their yes: `nohup {{CLI}} browser import > "${TMPDIR:-/tmp}/{{NAME}}-fix.log" 2>&1 &`, and say: "Your Mac is asking to let {{TITLE}} read Chrome's key. Click Allow." The log ends with `"ok":true` and the number of sites. A no: `{{CLI}} browser no`. Forget every login there: `{{CLI}} browser wipe`. In WhatsApp they can say "copy my logins again", "forget my logins" or "sign me in to <site>".
+<!-- /feature -->
 - Remove it all and unlink WhatsApp: `{{CLI}} uninstall --yes`. Only after their clear yes: it deletes its notes too, and this skill.
 
 It updates itself. `{{CLI}} update` gets the newest now.

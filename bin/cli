@@ -59,6 +59,8 @@ BROWSER_VAR=${UPNAME}_BROWSER                               # headless (default)
 SELFTEST_VAR=${UPNAME}_SELFTEST_CMD                         # tests only: a quick stand-in for the full self-test
 PREPARE_VAR=${UPNAME}_PREPARE_CMD                           # tests only: instead of npm ci (no download in a test)
 ACCEPT_VAR=${UPNAME}_ACCEPT_PROMPTS_OFF                      # no terminal: 1 = the person said yes to permission prompts off
+TOOLDIRS_VAR=${UPNAME}_TOOL_DIRS                            # tests only: where Homebrew and an administrator's tools are looked for
+TOOL_DIRS=(${=${(P)TOOLDIRS_VAR:-/opt/homebrew/bin /usr/local/bin}})
 
 [[ -n ${(P)STANDIN_VAR} ]] && export CLAUDE_WA_STANDIN=1   # a stand-in WhatsApp for every process this starts
 [[ -L $APP/current ]] && mkdir -p $APP/logs 2>/dev/null       # an install of ours: its log folder (never made before the name check)
@@ -260,13 +262,48 @@ step() {  # step "Label" command args...  -> runs it, output to the log
 # ------------------------------------------------------------------------------------------ helpers
 find_node() {
   local n
-  for n in ${NODE_BIN:-} /opt/homebrew/opt/node@24/bin/node /usr/local/opt/node@24/bin/node /opt/homebrew/opt/node/bin/node /usr/local/opt/node/bin/node $(command -v node 2>/dev/null); do
+  for n in ${NODE_BIN:-} /opt/homebrew/opt/node@24/bin/node /usr/local/opt/node@24/bin/node $APP/node/current/bin/node /opt/homebrew/opt/node/bin/node /usr/local/opt/node/bin/node $(command -v node 2>/dev/null); do
     [[ -n $n && -x $n ]] && (( $($n -p 'Number(process.versions.node.split(".")[0])' 2>/dev/null || echo 0) >= 24 )) && { print -r -- $n; return 0 }
   done
   return 1
 }
-find_brew() { local b; for b in /opt/homebrew/bin/brew /usr/local/bin/brew; do [[ -x $b ]] && { print -r -- $b; return 0 }; done; return 1 }
+find_brew() { local b; for b in ${^TOOL_DIRS}/brew; do [[ -x $b ]] && { print -r -- $b; return 0 }; done; return 1 }
 find_claude() { local p; for p in $HOME/.local/bin/claude /opt/homebrew/bin/claude /usr/local/bin/claude $(command -v claude 2>/dev/null); do [[ -x $p ]] && { print -r -- $p; return 0 }; done; return 1 }
+# The oldest macOS it runs on: Node 24's own builds need 13.5 (nodejs.org BUILDING.md), Claude Code 13.
+MIN_MACOS=13.5
+MACOS_VAR=${UPNAME}_MACOS                                   # tests only: pretend to be this macOS version
+mac_ok() { ! vcmp $MIN_MACOS ${(P)MACOS_VAR:-$(sw_vers -productVersion 2>/dev/null)} }
+ADMIN_VAR=${UPNAME}_ADMIN                                   # tests only: 1 / 0 = pretend to be (or not be) an administrator
+is_admin() { [[ -n ${(P)ADMIN_VAR} ]] && { [[ ${(P)ADMIN_VAR} == 1 ]]; return }; [[ " $(id -Gn 2>/dev/null) " == *" admin "* ]] }
+have_tmux() {
+  [[ -z ${(P)TOOLDIRS_VAR} ]] && command -v tmux >/dev/null && return 0
+  local d; for d in $TOOL_DIRS; do [[ -x $d/tmux ]] && return 0; done; return 1
+}
+# Homebrew this account can install into (an administrator's Homebrew on a shared Mac belongs to them)
+brew_writable() { local p=${1:h:h}; [[ -w $p/Cellar || ( ! -e $p/Cellar && -w $p ) ]] }
+# Homebrew has ready-made packages (bottles) only for Apple silicon on macOS 15 and newer (its Tier 1, Dec 2026);
+# elsewhere `brew install node@24` builds Node from source for about an hour
+brew_has_bottles() { [[ $(uname -m) == arm64 ]] && ! vcmp 15.0 ${(P)MACOS_VAR:-$(sw_vers -productVersion 2>/dev/null)} }
+NODEDIST_VAR=${UPNAME}_NODE_DIST                            # tests only: where Node's builds are fetched from (a file:// folder)
+# Node 24 from nodejs.org into $APP/node (no password, no Homebrew; Intel too): the newest 24.x, its SHA-256 checked
+# against nodejs.org's own list before it is unpacked. $APP/node/current -> the one in use.
+get_node() {
+  local base=${(P)NODEDIST_VAR:-https://nodejs.org/dist/latest-v24.x} arch=${$(uname -m):s/x86_64/x64} sums f want got tmpd dir
+  sums=$(/usr/bin/curl -fsSL --retry 2 -m 60 $base/SHASUMS256.txt) || return 1
+  f=$(print -r -- $sums | /usr/bin/awk -v a="-darwin-$arch.tar.gz" 'substr($2, length($2) - length(a) + 1) == a { print $2; exit }')
+  [[ $f == node-v24.[0-9]##.[0-9]##-darwin-$arch.tar.gz ]] || return 1
+  want=$(print -r -- $sums | /usr/bin/awk -v f=$f '$2 == f { print $1; exit }')
+  [[ $want == [0-9a-f](#c64) ]] || return 1
+  mkdir -p $APP/node && tmpd=$(mktemp -d $APP/node/.get-XXXXXX) || return 1
+  /usr/bin/curl -fsSL --retry 2 -m 900 -o $tmpd/$f $base/$f || { rm -rf $tmpd; return 1 }
+  got=$(/usr/bin/shasum -a 256 $tmpd/$f | cut -d' ' -f1)
+  [[ $got == $want ]] || { log "Node's download does not match nodejs.org's checksum; not used"; rm -rf $tmpd; return 1 }
+  /usr/bin/tar -xzf $tmpd/$f -C $tmpd || { rm -rf $tmpd; return 1 }
+  dir=${f%.tar.gz}
+  [[ -x $tmpd/$dir/bin/node ]] || { rm -rf $tmpd; return 1 }
+  rm -rf $APP/node/$dir && mv $tmpd/$dir $APP/node/$dir && rm -rf $tmpd || return 1
+  ln -sfn $dir $APP/node/current && print -r -- "Node from nodejs.org, put here by $TITLE's setup" > $APP/node/.$NAME-node
+}
 load_conf() {
   [[ -r $CONF ]] && source $CONF
   NODE=${NODE_BIN:-$(find_node)}
@@ -454,6 +491,8 @@ stop_services() {
 cmd_install() {
   local t0=$EPOCHSECONDS
   [[ $(uname) == Darwin ]] || fail "$TITLE runs on a Mac only."
+  # SB-4: too old a Mac is said first, before the welcome, and nothing is installed (Node 24 needs 13.5, Claude Code 13)
+  mac_ok || fail "This Mac has macOS ${(P)MACOS_VAR:-$(sw_vers -productVersion)}. $TITLE needs macOS $MIN_MACOS or newer." "Update macOS (System Settings > General > Software Update), then run $RUN again. Nothing was installed."
   name_check || exit 1                    # before anything is written: the name and the folder must be ours to use
   mkdir -p $APP/versions $APP/logs $STATE && chmod 700 $APP $STATE
   # 1. Welcome
@@ -486,30 +525,49 @@ cmd_install() {
   # 2. The Mac
   clear_screen; header
   (( FANCY )) && say "  ${B}Checking your Mac${R}" && say ""
-  ok "macOS $(sw_vers -productVersion)"
+  ok "macOS $(sw_vers -productVersion)" "$( [[ $(uname -m) == arm64 ]] && print 'Apple silicon' || print 'Intel' )"
+  path+=($TOOL_DIRS)   # tools an administrator may have put there, Homebrew or not
   local brew; brew=$(find_brew)
-  if [[ -z $brew ]]; then
-    warn "Homebrew is missing" "it installs the tools below"
-    say "     macOS asks for your Mac password once, for Homebrew only. ${D}(Nothing else needs it.)${R}"
-    if (( FANCY )); then
-      /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" </dev/tty || fail "Homebrew did not install" "See https://brew.sh, then run $RUN again."
-    else
-      fail "Homebrew is missing" "Install it from https://brew.sh (it asks for the Mac password), then run this again."
+  [[ -n $brew ]] && eval "$($brew shellenv)" 2>/dev/null
+  local need_tmux=0; have_tmux || need_tmux=1
+  # Homebrew is needed for tmux (and for Node only where Homebrew has it ready-made: Apple silicon, macOS 15+)
+  if (( need_tmux )) && { [[ -z $brew ]] || ! brew_writable $brew }; then
+    if ! is_admin; then
+      fail "This Mac account isn't an administrator, and $TITLE needs one tool (tmux) that only an administrator can add." \
+        "Ask whoever manages this Mac to install Homebrew (brew.sh) and then run: brew install tmux. After that, run $RUN again: nothing else needs a password. Nothing was installed."
     fi
-    brew=$(find_brew) || fail "Homebrew did not install"
+    if [[ -z $brew ]]; then
+      warn "Homebrew is missing" "it installs tmux, which $TITLE runs in"
+      say "     macOS asks for your Mac password once, for Homebrew only. ${D}(Nothing else needs it.)${R}"
+      if (( FANCY )); then
+        /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" </dev/tty || fail "Homebrew did not install" "See https://brew.sh, then run $RUN again."
+      else
+        fail "Homebrew is missing" "Install it from https://brew.sh (it asks for the Mac password), then run this again."
+      fi
+      brew=$(find_brew) || fail "Homebrew did not install"
+      eval "$($brew shellenv)" 2>/dev/null
+    fi
   fi
-  eval "$($brew shellenv)" 2>/dev/null
-  ok "Homebrew"
+  [[ -n $brew ]] && ok "Homebrew"
   NODE=$(find_node)
   if [[ -z $NODE ]]; then
-    step "Installing Node 24" $brew install node@24 || fail "Node 24 did not install" "Try: brew install node@24, then run $RUN again."
+    if [[ -n $brew ]] && brew_has_bottles && brew_writable $brew; then
+      step "Installing Node 24" $brew install node@24 || fail "Node 24 did not install" "Try: brew install node@24, then run $RUN again."
+    else
+      # Intel Macs and macOS 13.5-14 get no ready-made Node from Homebrew (it would build for an hour), and a Mac
+      # without Homebrew needs none: Node's own build from nodejs.org, into this folder, no password
+      step "Getting Node 24 from nodejs.org" get_node || fail "Node 24 did not download" "Check the internet connection, then run $RUN again. Nothing else changed."
+    fi
     NODE=$(find_node) || fail "Node 24 did not install"
   fi
   ok "Node $($NODE -p process.versions.node)"
-  if ! command -v tmux >/dev/null && [[ ! -x /opt/homebrew/bin/tmux && ! -x /usr/local/bin/tmux ]]; then
-    step "Installing tmux" $brew install tmux || fail "tmux did not install"
+  if (( need_tmux )); then
+    step "Installing tmux" $brew install tmux || fail "tmux did not install" "Try: brew install tmux, then run $RUN again."
   fi
   ok "tmux"
+  # Apple's command line tools are not offered here (12 Dec 2026): old chats' helper comes prebuilt and the session's git
+  # and python3 have stand-ins; Apple's installer wants ~19 GB free (fresh-Mac run B, S-1). Homebrew's install.sh above
+  # still installs them itself where it runs.
   local claude; claude=$(find_claude) || fail "Claude Code is not on this Mac" "$TITLE runs on Claude Code. Install it and sign in once (https://claude.com/claude-code), then run $RUN again."
   ok "Claude Code $($claude --version 2>/dev/null | head -1 | cut -d' ' -f1)" "uses the login you already have"
   # this version, its packages, this Mac's settings
@@ -537,9 +595,17 @@ cmd_install() {
     skip "Voice notes" "getting ready in the background (a 550 MB download)"
   fi
   # the Claude login, tried the way the background will use it
-  if ! env -i HOME=$HOME USER=${USER:-$(id -un)} LOGNAME=${USER:-$(id -un)} PATH=/usr/bin:/bin:/usr/sbin:/sbin \
-      CLAUDE_WA_STATE=$STATE CLAUDE_WA_PORT=$PORT CLAUDE_WA_CLAUDE_BIN=$claude CLAUDE_WA_CONFIG=$CONF $NODE $APP/current/scripts/try-talker.ts >>$LOG 2>&1; then
-    claude_fallback || fail "Claude could not be reached from the background" "See $LOG, then run: $RUN"
+  if ! try_background_claude $claude; then
+    # SB-6: a sign-in finished seconds ago may not be readable yet: once more, then the token step (in a terminal)
+    sleep 5
+    if ! try_background_claude $claude; then
+      if (( FANCY )); then claude_fallback || fail "Claude could not be reached from the background" "See $LOG, then run: $RUN"
+      else
+        local said=$(grep -h 'Claude Code says:' $LOG 2>/dev/null | tail -1 | sed 's/^ *Claude Code says: //')
+        fail "Claude could not be reached from the background${said:+ (Claude Code says: $said)}" \
+          "Next: open a Terminal window that runs \"$APP/current/bin/cli claude-token\" (SETUP.md: Claude can't be reached from the background). The person approves in the browser and pastes one token there; it never goes through this chat. Then run the setup again."
+      fi
+    fi
   fi
   ok "Claude answers from the background"
   done_add "$(okline 'Your Mac is ready' "Node, tmux, Claude Code")"
@@ -557,11 +623,15 @@ cmd_install() {
 
   # 5. Start it
   clear_screen; header
+  # FR-6: macOS shows its own notice when the background jobs go in; said first, so it reads as expected
+  [[ -e $HOME/Library/LaunchAgents/$LABEL_PREFIX.bridge.plist ]] || say "  ${D}Your Mac now shows \"Background Items Added\" for $TITLE (it may say zsh or node). That's expected.${R}"
   start_services; local started=$?
   if (( started == 0 )); then done_add "$(okline "$TITLE is running" 'in the background, and after a restart')"
   elif (( started == 2 )); then done_add "$(warn "$TITLE is set up but not started" "tell the person: Claude Code will run with permission prompts off, so it can work while they're away; WhatsApp links like WhatsApp Web (unofficial); it works while the laptop is awake. After their yes: $ACCEPT_VAR=1 $RUN start")"
-  else done_add "$(warn "$TITLE did not start" "see $STATE/bridge.log")"; fi
+  else done_add "$(warn "$TITLE did not start" "if its items are switched off in System Settings > General > Login Items & Extensions, switch them on, then $RUN repair (log: $STATE/bridge.log)")"; fi
   load_service $(update_plist >/dev/null; print $LABEL_PREFIX.update) && done_add "$(okline 'Updates' 'it checks at login and twice a day')"
+  apps_screen
+  (( started == 0 )) && files_screen
   (( started == 0 )) && browser_screen
   local was=$(istate_get installed)
   istate_set installed $VERSION; istate_set installed_at "$(date -u +%FT%TZ)"
@@ -573,6 +643,39 @@ cmd_install() {
 
   # 7. What to do now
   finish_screen
+}
+
+# Her Desktop, Documents and Downloads: macOS's three windows naming "tmux", asked for now while she is here (cmd_files).
+# No terminal: the chat asks (SETUP.md step 8).
+files_screen() {
+  (( FANCY )) || return 0
+  files_ok && return 0
+  clear_screen; header
+  ASK_DEFAULT=2 ask "Let $TITLE open your Desktop, Documents and Downloads?" "To find files you ask for. Your Mac asks 3 times, naming \"tmux\": that's $TITLE, click Allow." \
+    "Yes, ask me now|three windows from macOS" "Not now|it asks when you first need a file"
+  if (( REPLY == 1 )); then cmd_files && done_add "$(okline 'Desktop, Documents, Downloads' "$TITLE may open them")" || done_add "$(skipline 'Some folders not allowed' "later: $RUN files")"
+  else done_add "$(skipline 'Folders: not now' 'your Mac asks when you first need a file')"; fi
+}
+
+# Apps from her Claude account (claude.ai connectors): which ones the session will use. The personal ones (Gmail,
+# Calendar, Drive) are on, every other one off until she says so (src/lib/apps.ts); her session loads only those.
+# Shown here once; no terminal: the chat shows and asks (SETUP.md step 8). WhatsApp: "let Alfred use Slack".
+apps_screen() {
+  kit $APP/current/scripts/apps.ts scan >>$LOG 2>&1
+  local list; list=$(kit $APP/current/scripts/apps.ts list --told 2>/dev/null)
+  [[ $list == *'•'* ]] || return 0
+  if (( ! FANCY )); then say "$list"; say "(Apps from the person's Claude account: ask which to keep, SETUP.md step 8; then: $APP/current/bin/cli apps on NAME)"; return 0; fi
+  clear_screen; header
+  say "  ${B}Apps from your Claude account${R}"
+  say "  ${D}$TITLE uses only the ticked ones. Work apps stay off until you say so.${R}"
+  say ""
+  print -r -- "$list" | grep '•' | sed 's/^/  /'
+  say ""
+  say "  ${D}To change one, on WhatsApp: let $TITLE use Slack, or stop using Gmail.${R}"
+  say ""
+  print -rn -- "  ${D}Press any key to go on${R}"
+  local key; read -t 60 -rsk1 key </dev/tty 2>/dev/null; say ""   # a minute of silence goes on too (an agent may drive this terminal)
+  done_add "$(okline 'Apps from your Claude account' 'only the ticked ones; on WhatsApp: which apps can you use?')"
 }
 
 # Alfred's own browser is in use here: switched on, not "off" in config.env, its launchd file made (kit-config files).
@@ -596,23 +699,108 @@ browser_screen() {
     done_add "$(skipline 'Chrome logins not copied' 'on WhatsApp, say copy my logins any time')"; return 0
   fi
   kit $APP/current/scripts/browser.ts asked yes >/dev/null 2>&1
-  say "  ${D}Your Mac asks to let $TITLE read Chrome's key (Chrome Safe Storage): click Allow.${R}"
-  local out; out=$(kit $APP/current/scripts/browser.ts import 2>>$LOG); log "browser import: $out"
+  # FB-22: more than one Chrome profile: which one, by the names Chrome shows (the one used last first)
+  local -a pargs=() names=("${(@f)$(kit $APP/current/scripts/browser.ts profiles 2>/dev/null | $NODE -e 'try{for(const p of JSON.parse(require("fs").readFileSync(0,"utf8")))console.log(p.name)}catch{}')}")
+  if (( ${#names} > 1 )); then
+    ASK_DEFAULT=1 ask "Which Chrome profile?" "The one you use for your own sites. You can add another later: on WhatsApp, say copy my logins from <name>." "${names[@]}"
+    (( REPLY >= 1 )) && pargs=(--profile "${names[REPLY]}")
+  fi
+  # FR-11: the exact window and button
+  # FR-11 / NB-6 (fresh-Mac run, 12 Dec 2026): the window names "security", not Alfred, and asks for the Mac password
+  say "  ${D}A window from \"security\" asks for your Mac password, to unlock Chrome's key: type it and click Allow.${R}"
+  say "  ${D}(Not Always Allow: that would let any program on this Mac read Chrome's key without asking.)${R}"
+  local out; out=$(kit $APP/current/scripts/browser.ts import $pargs 2>>$LOG); log "browser import: $out"
   if [[ $out == *'"ok":true'* ]]; then
     local n=${${out#*\"sites\":}%%[,\}]*}
     done_add "$(okline 'Chrome logins copied' "$n sites; banking sites left out")"
   else done_add "$(skipline 'Chrome logins not copied' 'on WhatsApp, say copy my logins to try again')"; fi
 }
 
+# One real call of the quick talker the way launchd will make it (a clean environment), with the login or the token.
+try_background_claude() {
+  env -i HOME=$HOME USER=${USER:-$(id -un)} LOGNAME=${USER:-$(id -un)} PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+    CLAUDE_WA_STATE=$STATE CLAUDE_WA_PORT=$PORT CLAUDE_WA_CLAUDE_BIN=$1 CLAUDE_WA_CONFIG=$CONF $NODE $APP/current/scripts/try-talker.ts >>$LOG 2>&1
+}
+
+# `<name> files`: macOS asks once per folder before Alfred's session may open her Desktop, Documents and Downloads, and
+# its window names "tmux" (the program the session runs in), three times. Unasked, that first comes when she asks for a
+# file from her phone, on a screen she may not be at, and the session waits ~3 minutes (fresh-Mac run, 12 Dec 2026). So
+# setup asks for them now, while she is at the Mac: a read by the session's own tmux brings each window up.
+# Result: <state>/files.json ({"Desktop":"ok"|"denied"|"no answer",...}); the session reads it at its next start.
+FOLDERS=(Desktop Documents Downloads)
+files_ok() { local f; for f in $FOLDERS; do [[ $(<$STATE/files.json 2>/dev/null) == *"\"$f\":\"ok\""* ]] || return 1; done }
+cmd_files() {
+  load_conf
+  local T=${TMUX_BIN:-tmux} i
+  for i in {1..60}; do $T has-session -t "=$TMUXNAME" 2>/dev/null && break; sleep 1; done
+  $T has-session -t "=$TMUXNAME" 2>/dev/null || { warn "$TITLE's session isn't running yet" "try again in a minute: $RUN files"; return 1 }
+  say "Your Mac now asks up to 3 times whether \"tmux\" may open your Desktop, Documents and Downloads folders. That's $TITLE: click Allow each time."
+  local -a parts=() f r
+  for f in $FOLDERS; do
+    rm -f $STATE/files-$f
+    $T run-shell -b -t "=$TMUXNAME" "/bin/ls \"\$HOME/$f\" >/dev/null 2>&1; echo \$? > '$STATE/files-$f'" 2>/dev/null
+    r='no answer'
+    for i in {1..90}; do [[ -s $STATE/files-$f ]] && { [[ $(<$STATE/files-$f) == 0 ]] && r=ok || r=denied; break }; sleep 1; done
+    rm -f $STATE/files-$f
+    parts+=("\"$f\":\"$r\"")
+    [[ $r == ok ]] && ok "$f" "$TITLE may open it" || warn "$f: $r" "$( [[ $r == denied ]] && print "System Settings > Privacy & Security > Files and Folders > tmux" || print "nobody clicked Allow" )"
+  done
+  print -r -- "{${(j:,:)parts},\"at\":\"$(date -u +%FT%TZ)\"}" > $STATE/files.json
+  files_ok
+}
+
+# `<name> claude-check`: does Claude answer from the background now (after "fix Alfred's sign-in")? Yes = the watchdog
+# hands what waited to a fresh session at its next tick (claude-retry-now; src/lib/claude-blocked.ts). Never a prompt.
+cmd_claude_check() {
+  load_conf
+  local claude; claude=$(find_claude) || { warn "Claude Code is not on this Mac"; return 1 }
+  if try_background_claude $claude; then
+    : > $STATE/claude-retry-now
+    ok "Claude answers from the background" "what waited is answered within a minute"
+    return 0
+  fi
+  local said=$(grep -h 'Claude Code says:' $LOG 2>/dev/null | tail -1 | sed 's/^ *Claude Code says: //')
+  warn "Claude does not answer from the background${said:+ (Claude Code says: $said)}" \
+    "$( [[ -s $STATE/claude-token ]] && print "it runs on a saved token: make a new one ($APP/current/bin/cli claude-token, in Terminal)" || print "sign in again: claude auth login; then this again" )"
+  return 1
+}
+
+# `<name> claude-token`: the token step on its own, in a Terminal window (the Claude app's setup opens one for it):
+# claude setup-token runs right here (a browser page: Authorize), then the token is pasted once. It never passes
+# through a chat. Email and calendar connectors don't load on such a token (Claude Code's docs): said first.
+cmd_claude_token() {
+  load_conf
+  (( FANCY )) || { say "This needs a Terminal window: run $APP/current/bin/cli claude-token in Terminal."; return 1 }
+  local claude; claude=$(find_claude) || { warn "Claude Code is not on this Mac"; return 1 }
+  if try_background_claude $claude; then ok "Claude already answers from the background" "nothing to do"; return 0; fi
+  header
+  say "  ${B}$TITLE can't use your Claude sign-in from the background on this Mac.${R}"
+  say "  ${D}One fix, once: a long-lived sign-in just for $TITLE.${R}"
+  say "  ${D}(With it, email and calendar from Claude's connectors don't work in $TITLE.)${R}"
+  say ""
+  say "  1. A browser page opens: click Authorize."
+  say "  2. This window then shows a long code starting with sk-ant-. Select it and copy it (Cmd-C)."
+  say ""
+  press_enter "Press Enter to start · Esc to leave"
+  $claude setup-token </dev/tty >/dev/tty 2>&1
+  say ""
+  claude_fallback paste || { warn "That didn't work" "run this again: $APP/current/bin/cli claude-token"; return 1 }
+  ok "Claude answers from the background now"
+  loaded $LABEL_PREFIX.bridge && { stop_services; start_services >/dev/null && ok "$TITLE restarted"; }
+  return 0
+}
+
 claude_fallback() {
   # The login works in Terminal but not from the background (rare): a long-lived token from Claude Code itself.
   (( FANCY )) || return 1
-  clear_screen; header
-  warn "Claude Code's login can't be used from the background on this Mac"
-  say ""
-  say "  One more step, once: in a new Terminal tab run ${SKY}claude setup-token${R}"
-  say "  ${D}A browser opens: approve it. It prints a long token starting with sk-ant-.${R}"
-  say ""
+  if [[ $1 != paste ]]; then
+    clear_screen; header
+    warn "Claude Code's login can't be used from the background on this Mac"
+    say ""
+    say "  One more step, once: in a new Terminal tab run ${SKY}claude setup-token${R}"
+    say "  ${D}A browser opens: approve it. It prints a long token starting with sk-ant-.${R}"
+    say ""
+  fi
   print -n "  Paste the token here (nothing shows), then press Enter: "
   local t; read -rs t </dev/tty; say ""
   t=${t//[[:space:]]/}
@@ -642,8 +830,11 @@ link_whatsapp() {
   local pid=$! i
   for i in {1..30}; do [[ -s $STATE/pair.html ]] && break; sleep 0.5; done
   [[ -z ${(P)STANDIN_VAR} ]] && open $STATE/pair.html 2>/dev/null
-  say "  Link WhatsApp: on your phone, WhatsApp > Settings > Linked devices > Link a device,"
-  say "  then point it at the code on the page that just opened ($STATE/pair.html)."
+  # the same words as the page and SETUP.md: iPhone and Android, and the four-device limit before it bites (FR-4, SB-7)
+  say "  Link WhatsApp: on your phone, open WhatsApp > Linked devices > Link a device."
+  say "  (iPhone: Linked devices is in Settings. Android: in the ⋮ menu.)"
+  say "  Point the phone at the code on the page that just opened ($STATE/pair.html)."
+  say "  If WhatsApp says it can't link more devices, log out an old one there, then scan."
   local wait=300; (( FANCY )) || wait=600   # no terminal (Claude runs it from a chat): ten minutes for the scan
   for (( i = 1; i <= wait; i++ )); do
     grep -q '^LINKED' $STATE/pair.log && break
@@ -659,7 +850,9 @@ history_screen() {
   clear_screen; header
   if [[ ! -d /Applications/WhatsApp.app ]]; then
     kit $APP/current/scripts/features.ts off history >/dev/null 2>&1
-    done_add "$(skipline 'Old chats' "needs WhatsApp for Mac; then: $RUN history")"
+    # FB-1: what is off without it, said once, with how to get it (no Apple ID needed)
+    done_add "$(skipline 'Old chats' "need WhatsApp for Mac (free: whatsapp.com/download); then: $RUN history")"
+    (( FANCY )) || say "Without WhatsApp for Mac, these wait: messaging people, the morning brief, people notes, talk for me, group intro. Get it free from https://www.whatsapp.com/download (no Apple ID), link it with the phone, then: $RUN history"
     return 0
   fi
   if zsh $APP/current/scripts/history-helper.sh status 2>/dev/null | grep -q 'Full Disk Access: ON'; then done_add "$(okline 'Old chats' 'readable')"; return 0; fi
@@ -671,14 +864,37 @@ history_screen() {
     return 0
   fi
   history_setup && done_add "$(okline 'Old chats' 'readable')" || done_add "$(skipline 'Old chats' 'waiting for the switch; it starts by itself once it is on')"
+  whatsapp_login_screen
 }
+
+# FR-17: old chats are only as new as the last time WhatsApp for Mac was open. On her yes, the bridge opens it hidden
+# once after each Mac start (src/lib/mac.ts openWhatsAppOnce). No terminal: the chat asks (SETUP.md, old chats).
+whatsapp_login_screen() {
+  (( FANCY )) || return 0
+  [[ -d /Applications/WhatsApp.app ]] || return 0
+  [[ $(kit $APP/current/scripts/features.ts list 2>/dev/null) == *'on   history'* ]] || return 0
+  ASK_DEFAULT=2 ask "Open WhatsApp for Mac when this Mac starts?" "Hidden, in the background, so your old chats stay fresh." "Yes|hidden; quit it any time" "Not now"
+  if (( REPLY == 1 )); then open_whatsapp_switch on; done_add "$(okline 'WhatsApp for Mac' 'opens hidden when this Mac starts')"; fi
+}
+open_whatsapp_switch() {  # on | off
+  $NODE -e 'const fs=require("fs");const p=process.argv[1]+"/open-whatsapp.json";fs.writeFileSync(p+".tmp",JSON.stringify({on:process.argv[2]==="on",at:new Date().toISOString()}));fs.renameSync(p+".tmp",p)' $STATE $1
+  [[ $1 == on && -d /Applications/WhatsApp.app && -z ${(P)STANDIN_VAR} ]] && ! pgrep -x WhatsApp >/dev/null && /usr/bin/open -g -j -a /Applications/WhatsApp.app 2>/dev/null
+  return 0
+}
+awake_switch() {  # on | off: keep this Mac awake while it is plugged in (the bridge holds it; no password)
+  $NODE -e 'const fs=require("fs");const p=process.argv[1]+"/keep-awake.json";fs.writeFileSync(p+".tmp",JSON.stringify({on:process.argv[2]==="on",at:new Date().toISOString()}));fs.renameSync(p+".tmp",p)' $STATE $1
+}
+awake_on() { [[ $(<$STATE/keep-awake.json 2>/dev/null) == *'"on":true'* ]] }
 
 history_setup() {
   if [[ -n ${(P)SANDBOX_VAR} ]]; then warn "sandbox: System Settings is not opened and no helper is installed"; return 1; fi
   zsh $APP/current/scripts/history-helper.sh install >>$LOG 2>&1
   local bin=${HELPER_BIN:-$APP/bin/wa-history-copy}
   if [[ ! -x $bin ]]; then
-    warn "the small helper could not be built" "it needs Apple's command line tools: xcode-select --install, then $RUN history"
+    # the ready-made helper was refused (see the log) and there is nothing to build it with: say so, never open Apple's
+    # ~19 GB installer from here (the person can still ask for "install Apple's command line tools")
+    if /usr/bin/xcode-select -p >/dev/null 2>&1; then warn "the small helper could not be built" "see $LOG"
+    else warn "the small helper could not be put in place" "see $LOG; or install Apple's command line tools (about 19 GB free needed), then $RUN history"; fi
     return 1
   fi
   kit $APP/current/scripts/features.ts on history >/dev/null 2>&1
@@ -702,18 +918,30 @@ history_setup() {
   return 1
 }
 
+# FB-3: it only works while the Mac is awake. Two ways to keep it so: while plugged in (the bridge holds it, no
+# password, the lid open) and, for the lid shut, lfg (a small tool that asks the Mac password when it runs).
+# No terminal: the chat offers both (SETUP.md step 8).
 lfg_screen() {
   clear_screen; header
-  if command -v lfg >/dev/null; then done_add "$(okline 'lfg is installed' 'type lfg to keep the laptop awake')"; return 0; fi
-  say "  ${D}It works while this laptop is awake. Asleep or lid shut: no replies.${R}"
+  if awake_on; then done_add "$(okline 'Stays awake while plugged in' 'on WhatsApp: let my Mac sleep')"; fi
+  local have_lfg=0; command -v lfg >/dev/null && have_lfg=1
+  if awake_on && (( have_lfg )); then return 0; fi
+  say "  ${D}It works while this laptop is awake. Asleep or lid shut: no replies until it wakes.${R}"
   say ""
-  ASK_DEFAULT=2 ask "Keep it awake with the lid shut?" "lfg is a small free tool: type lfg and the laptop stays awake for hours." \
-    "Install lfg|asks for your Mac password only when you run it" "Not now"
-  if (( REPLY == 1 )); then
-    if /bin/bash -c "$LFG_CMD" >>$LOG 2>&1 </dev/null; then done_add "$(okline 'lfg installed' 'type lfg when you leave the laptop')"; else done_add "$(skipline 'lfg did not install' 'later: see github.com/udayanwalvekar/lfg')"; fi
-  else
-    done_add "$(skipline 'lfg not installed' 'later: github.com/udayanwalvekar/lfg')"
-  fi
+  local -a opts=()
+  awake_on || opts+=("Keep it awake while plugged in|no password; the screen can still turn off")
+  (( have_lfg )) || opts+=("$( awake_on && print 'Get lfg, for the lid shut' || print 'That, and lfg for the lid shut' )|type lfg when you leave; it asks your Mac password then")
+  opts+=("Not now|on WhatsApp, say keep my Mac awake any time")
+  ASK_DEFAULT=${#opts} ask "Keep this laptop awake for $TITLE?" "Asleep, it can't answer you, run reminders or the morning brief." "${opts[@]}"
+  local pick=${opts[REPLY]:-Not now}
+  case $pick in
+    "Keep it awake"*) awake_switch on; done_add "$(okline 'Stays awake while plugged in' 'on WhatsApp: let my Mac sleep')" ;;
+    "That, and lfg"*|"Get lfg"*)
+      awake_on || { awake_switch on; done_add "$(okline 'Stays awake while plugged in' 'on WhatsApp: let my Mac sleep')" }
+      if /bin/bash -c "$LFG_CMD" >>$LOG 2>&1 </dev/null; then done_add "$(okline 'lfg installed' 'type lfg when you leave the laptop with the lid shut')"
+      else done_add "$(skipline 'lfg did not install' 'later: see github.com/udayanwalvekar/lfg')"; fi ;;
+    *) done_add "$(skipline 'Keep awake: not now' 'on WhatsApp, say keep my Mac awake')" ;;
+  esac
 }
 
 hooked() { CLAUDE_WA_CONFIG=$CONF $NODE $APP/current/scripts/kit-config.ts hooked >/dev/null 2>&1 }   # the two Claude Code hooks are in
@@ -752,7 +980,11 @@ finish_screen() {
 # Voice notes: tools and the model, in the background (never part of the two minutes).
 cmd_voice_setup() {
   load_conf
-  local brew; brew=$(find_brew) || return 1
+  # what happened, for the bridge's line when a voice note comes before they work (src/lib/transcribe.ts voiceReady)
+  voice_note() { $NODE -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({ ok: process.argv[2] === "ok", why: process.argv[2], at: new Date().toISOString() }))' $STATE/voice-setup.json $1 2>/dev/null }
+  voice_note running
+  local brew; brew=$(find_brew) || { voice_note no-homebrew; return 1 }
+  brew_writable $brew || { voice_note no-homebrew; return 1 }
   local -a want
   [[ -x ${WHISPER_BIN:-/nonexistent} ]] || command -v whisper-cli >/dev/null || want+=whisper-cpp
   [[ -x ${FFMPEG_BIN:-/nonexistent} ]] || command -v ffmpeg >/dev/null || want+=ffmpeg
@@ -762,6 +994,7 @@ cmd_voice_setup() {
     mkdir -p ${model:h}
     curl -fL --retry 3 -o $model.part https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin && mv $model.part $model
   fi
+  if [[ -s $model ]] && { [[ -x ${WHISPER_BIN:-/nonexistent} ]] || command -v whisper-cli >/dev/null } && { [[ -x ${FFMPEG_BIN:-/nonexistent} ]] || command -v ffmpeg >/dev/null }; then voice_note ok; else voice_note download; fi
   # Alfred's own browser, when the setup could not get it (no network then): then start it
   if browser_in_use && kit $APP/current/scripts/browser.ts install; then loaded $LABEL_PREFIX.browser && launchctl kickstart $DOMAIN/$LABEL_PREFIX.browser 2>/dev/null; fi
   write_config && loaded $LABEL_PREFIX.bridge && launchctl kickstart -k $DOMAIN/$LABEL_PREFIX.bridge
@@ -777,15 +1010,33 @@ cmd_status() {
   if [[ -n $h ]]; then
     local st=$(print -r -- $h | /usr/bin/plutil -extract status raw -o - - 2>/dev/null)
     local linked=$(print -r -- $h | /usr/bin/plutil -extract linked raw -o - - 2>/dev/null)
-    [[ $st == connected ]] && ok "WhatsApp connected" || warn "WhatsApp: $st" "$( [[ $linked == true ]] || print "not linked: $RUN link" )"
+    if [[ $st == connected ]]; then ok "WhatsApp connected"
+    elif [[ $st == logged_out && $linked == true ]]; then warn "WhatsApp logged this Mac out" "the phone was unused for 14 days, or this Mac was removed under Linked devices: link again ($RUN link)"
+    else warn "WhatsApp: $st" "$( [[ $linked == true ]] || print "not linked: $RUN link" )"; fi
   else
     warn "not running" "$RUN start"
   fi
   if ${TMUX_BIN:-tmux} has-session -t "=$TMUXNAME" 2>/dev/null; then ok "Claude Code session running" "peek: tmux attach -t $TMUXNAME"
   else warn "no Claude Code session yet" "it starts within 20 s of $RUN start"; fi
   grep -h PROBLEM $STATE/session.log 2>/dev/null | tail -1 | sed 's/^/  ✗ /'
+  # Claude refusing to answer right now (her plan's limit, a lapsed sign-in), as the watchdog last saw it
+  local spell=$(<$STATE/claude-blocked.json 2>/dev/null)
+  case $spell in
+    *'"kind":"limit"'*) warn "Claude can't answer: the Claude plan's usage limit" "it answers again when the limit resets" ;;
+    *'"kind":"login"'*|*'"kind":"account"'*) warn "Claude can't answer: it needs you to sign in again" "claude auth login, then: $APP/current/bin/cli claude-check" ;;
+  esac
   local fda; fda=$(zsh $APP/current/scripts/history-helper.sh status 2>/dev/null | head -1)
-  [[ $fda == *"Full Disk Access: ON"* ]] && ok "Old chats" "readable" || skip "Old chats" "$RUN history"
+  if [[ $fda == *"Full Disk Access: ON"* ]]; then ok "Old chats" "readable"
+  elif [[ ! -d /Applications/WhatsApp.app ]]; then skip "Old chats" "need WhatsApp for Mac first (free: whatsapp.com/download), then $RUN history"
+  else skip "Old chats" "$RUN history"; fi
+  awake_on && ok "Stays awake while plugged in" "on WhatsApp: let my Mac sleep" || skip "Sleeps as usual" "on WhatsApp: keep my Mac awake"
+  # apps from her Claude account, as the last session start found them (scripts/apps.ts; never a name here)
+  local al=$(<$STATE/apps-last.json 2>/dev/null)
+  if [[ $al == *'"source":"login"'* ]]; then
+    if [[ $al == *'"ok":true'* ]]; then ok "Apps from your Claude account" "only the ones kept: $APP/current/bin/cli apps"
+    elif [[ $al == *'no claude.ai connector listed'* ]]; then skip "Apps from your Claude account" "none connected (claude.ai/customize/connectors)"
+    else warn "Apps from your Claude account: none loaded this time" "the check at the last start failed; the next start tries again"; fi
+  fi
   if browser_in_use; then
     local bs; bs=$(kit $APP/current/scripts/browser.ts status 2>/dev/null)
     if [[ $bs == *'"signingIn":true'* ]]; then ok "$TITLE's browser" "a sign-in window is open on this Mac"
@@ -860,8 +1111,11 @@ selftest_version() {
   local dir=$1
   if [[ -n ${(P)SELFTEST_VAR} ]]; then (cd $dir && eval ${(P)SELFTEST_VAR}) >$APP/logs/selftest-${dir:t}.log 2>&1; return; fi
   # at most 15 minutes; never the "install developer tools" pop-up (the helper's build tests need a compiler)
-  local nocc=; xcode-select -p >/dev/null 2>&1 || nocc=1
-  (cd $dir && CLAUDE_WA_NO_CONFIG=1 CLAUDE_WA_NO_CC=$nocc PATH=${NODE:h}:/usr/bin:/bin:/usr/sbin:/sbin \
+  # Without Apple's tools, an invalid DEVELOPER_DIR makes git, cc and python3 fail at once instead of opening Apple's window
+  local nocc= devdir=; xcode-select -p >/dev/null 2>&1 || { nocc=1; devdir=/nonexistent }
+  (cd $dir || exit 1
+    [[ -n $devdir ]] && export DEVELOPER_DIR=$devdir
+    CLAUDE_WA_NO_CONFIG=1 CLAUDE_WA_NO_CC=$nocc PATH=${NODE:h}:/usr/bin:/bin:/usr/sbin:/sbin \
     $NODE --test --test-concurrency=1 --test-timeout=600000 'test/**/*.test.ts') >$APP/logs/selftest-${dir:t}.log 2>&1 &
   local pid=$! i
   for (( i = 0; i < 900; i++ )); do kill -0 $pid 2>/dev/null || break; sleep 1; done
@@ -1047,7 +1301,8 @@ cmd_help() {
   say "  ${c}$RUN link${r}        ${d}link WhatsApp again (a code to scan)${r}"
   say "  ${c}$RUN update${r}      ${d}the newest version now (it updates itself)${r}"
   say ""
-  say "  ${d}Also: status, repair, settings, restart, rollback, start, stop, logs, version.${r}"
+  say "  ${d}Also: status, repair, settings, awake on|off, restart, rollback, start, stop,${r}"
+  say "  ${d}logs, version.${r}"
 }
 
 # `npx <package>` on a Mac where it is set up: how it is, then what to do (repair, link WhatsApp again, remove).
@@ -1094,22 +1349,44 @@ case $cmd in
   again) cmd_again ;;
   repair) cmd_install "$@" ;;
   history) load_conf; history_setup ;;
+  awake) load_conf; case $1 in on|off) awake_switch $1; [[ $1 == on ]] && ok "it stays awake while plugged in" "within a minute; the lid shut still sleeps" || ok "it sleeps as usual again" ;; *) awake_on && say "on" || say "off" ;; esac ;;
+  open-whatsapp) load_conf; case $1 in on|off) open_whatsapp_switch $1; ok "WhatsApp for Mac $( [[ $1 == on ]] && print 'opens hidden when this Mac starts' || print 'is left alone' )" ;; *) say "usage: $RUN open-whatsapp on | off"; exit 2 ;; esac ;;
+  claude-token) cmd_claude_token ;;
+  claude-check) cmd_claude_check ;;
+  files) cmd_files ;;
+  session-question) load_conf; kit $APP/current/scripts/dialogs.ts show ;;       # a question of Claude Code's own on its screen
+  session-answer) load_conf; kit $APP/current/scripts/dialogs.ts pick "$1" ;;
+  apps) load_conf
+        case $1 in
+          ''|list) kit $APP/current/scripts/apps.ts list --told ;;
+          scan) kit $APP/current/scripts/apps.ts scan >/dev/null; kit $APP/current/scripts/apps.ts list --told ;;
+          on|off) kit $APP/current/scripts/apps.ts "$@" ;;
+          *) say "usage: $RUN apps [list | scan | on NAME | off NAME]"; exit 2 ;;
+        esac ;;
   settings) load_conf; kit $APP/current/scripts/features.ts chat; say "  ${D:-}Change one: type it in WhatsApp (turn off morning brief), or: $RUN off <part>${R:-}" ;;
   on|off) load_conf; kit $APP/current/scripts/features.ts $cmd "$@" ;;
   message) load_conf; kit $ROOT/scripts/message.ts message "$@" ;;
   browser) load_conf
            case $1 in
-             import) kit $APP/current/scripts/browser.ts asked yes >/dev/null 2>&1; kit $APP/current/scripts/browser.ts import ;;
+             import) kit $APP/current/scripts/browser.ts asked yes >/dev/null 2>&1; kit $APP/current/scripts/browser.ts import "${@:2}" ;;
+             profiles) kit $APP/current/scripts/browser.ts profiles ;;
              no) kit $APP/current/scripts/browser.ts asked no && say "noted: the Chrome logins are not copied (on WhatsApp: copy my logins)" ;;
              wipe|done|log|status|remove-banking) kit $APP/current/scripts/browser.ts "$@" ;;
-             *) say "usage: $RUN browser import | no | wipe | done | log [days] | status"; exit 2 ;;
+             *) say "usage: $RUN browser import [--profile NAME] | profiles | no | wipe | done | log [days] | status"; exit 2 ;;
            esac ;;
+  vault) load_conf   # Vault is offered on WhatsApp when a sign-in needs it; this is for a Claude chat he asks to set it up
+         case $1 in
+           install) kit $APP/current/scripts/vault.ts install ;;
+           status) kit $APP/current/scripts/vault.ts status ;;
+           *) say "usage: $RUN vault install | status"; exit 2 ;;
+         esac ;;
   chats) load_conf; kit $ROOT/scripts/message.ts chats "$@" ;;
   start) load_conf; start_services; case $? in 0) ok "started" ;; 2) warn "not started" "run it in Terminal, or after the person's yes: $ACCEPT_VAR=1 $RUN start"; exit 1 ;; *) warn "did not start" "see $STATE/bridge.log"; exit 1 ;; esac ;;
   stop) load_conf; stop_services; ok "stopped" ;;
   restart) load_conf; stop_services; start_services && ok "restarted" ;;
   logs) cmd_logs ;;
   voice-setup) cmd_voice_setup ;;
+  get-node) get_node && print -r -- "$APP/node/current/bin/node" ;;   # Node 24 from nodejs.org into this folder (setup does this itself)
   check-name) name_check || exit 1
               [[ -z $FOREIGN ]] && say "the name $NAME is free on this Mac" || { say "another program is called $NAME ($FOREIGN): $TITLE leaves it alone and works without a command of its own"; exit 1 } ;;
   version|--version|-v) say "$TITLE $VERSION" ;;

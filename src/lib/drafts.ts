@@ -20,8 +20,8 @@
 
 import { type Pick, type Strength, type Verdict, type When, classify, leadingYes, nearYes, newCode, normalize, openingYes } from './approval.ts'
 import { sayWhen } from './reminders.ts'
-import type { ResolvedChat } from './history.ts'
-import type { Draft, DraftItem, FileInfo, Store } from './store.ts'
+import { type ResolvedChat, SELF_ALIASES } from './history.ts'
+import type { Draft, DraftItem, FileInfo, ManageAction, Store } from './store.ts'
 
 /** A send check nobody answered is let go after this long (measured from when it was last shown). */
 export const WAIT_MS = 6 * 3600_000
@@ -46,6 +46,10 @@ const MAX_OPTIONS = 5
 /** WhatsApp's own limit on a group's name */
 export const MAX_GROUP_NAME = 100
 const MAX_GROUP_MEMBERS = 20
+/** people in one change to a group that exists (WhatsApp's own groups take up to 1024) */
+const MAX_MANAGE_PEOPLE = 50
+/** WhatsApp's own limit on a group's description */
+export const MAX_GROUP_DESCRIPTION = 2048
 
 export type DraftRequestItem = {
   to: string // exact chat name or c-ref
@@ -61,7 +65,21 @@ export type DraftRequestItem = {
   forward?: string
   /** group intro: make a new group with these people (exact chat names or c-refs of one-to-one chats); `messages` (optional) go into it */
   group?: { name: string; members: string[]; /** he said a new group, though one with them exists */ new_anyway?: boolean }
+  /**
+   * Group admin: changes to a group that exists (`to` = the group's exact chat name or ref). Names are the people's
+   * exact chat names (or, for people already in the group, their exact name as this Mac shows them there). Several
+   * may go in one item; they are done in this order: members.add, admins.add, admins.remove, members.remove, rename,
+   * description, leave.
+   */
+  admins?: { add?: string[]; remove?: string[] }
+  members?: { add?: string[]; remove?: string[] }
+  rename?: string
+  description?: string
+  leave?: boolean
 }
+
+/** What a change to a group did, person by person (read from WhatsApp's own answer). `already`: it was so already (not a failure). */
+export type ManageOutcome = { done: string[]; skipped: { name: string; why: string }[]; unsure: string[]; already?: { name: string; why: string }[] }
 
 /** What the bridge looked up before building (files and media are read off the main thread, with a deadline). */
 export type Prepared = {
@@ -74,6 +92,8 @@ export type Prepared = {
   groups?: boolean
   /** chat ref -> that person's other WhatsApp ids (their private id, from the linked phone): how groups list them */
   groupIds?: Map<string, string[]>
+  /** changes to a group that exists (group admin): only from his own WhatsApp, where he reads the check and says yes */
+  manage?: boolean
 }
 
 export type Resolver = {
@@ -84,6 +104,12 @@ export type Resolver = {
   groupsWith?(chatRefs: string[], extraIds?: Map<string, string[]>): string[]
   messageKey(ref: string): { chat: ResolvedChat; key: { remoteJid: string; id: string; fromMe: boolean; participant?: string }; text: string; type?: number; media?: string }
   unreadKeys(nameOrRef: string): { chat: ResolvedChat; unread: number; keys: { remoteJid: string; id: string; fromMe: boolean; participant?: string }[]; lastTs: number }
+  /** someone in this group by the exact name this Mac shows for them there (for people he has no chat with) */
+  groupMember?(groupRef: string, name: string): { name: string; jid: string } | null
+  /** one-to-one chats a name can mean: the exact name (several), else names that start with those words */
+  findPeople?(query: string): ResolvedChat[]
+  /** people in this group whose name there starts with these words */
+  groupMembersLike?(groupRef: string, query: string): { name: string; jid: string }[]
 }
 
 export type Sender = {
@@ -101,6 +127,11 @@ export type Sender = {
    * left out (usually their privacy settings), `checked` = false when it was made but who got in could not be read back.
    */
   createGroup?(name: string, jids: string[]): Promise<{ jid: string; missing: string[]; checked: boolean }>
+  /**
+   * Group admin: one change to a group that exists. Throws when nothing was done (a clear no from WhatsApp, or the
+   * group could not even be read); a thrown error with `maybeDone`, or a SendTimeout, means it may have been done.
+   */
+  manageGroup?(item: ManageItem): Promise<ManageOutcome>
 }
 
 export class DraftError extends Error {}
@@ -111,6 +142,7 @@ type ReadItem = Extract<DraftItem, { kind: 'read' }>
 type FileItem = Extract<DraftItem, { kind: 'file' }>
 type ForwardItem = Extract<DraftItem, { kind: 'forward' }>
 type GroupItem = Extract<DraftItem, { kind: 'group' }>
+export type ManageItem = Extract<DraftItem, { kind: 'manage' }>
 const MAX_CAPTION_CHARS = 1000
 
 /** A new group has no chat yet: its place in the checks is its name, so a corrected check replaces the waiting one. */
@@ -137,7 +169,16 @@ export function buildItems(req: DraftRequestItem[], r: Resolver, pre: Prepared =
         if (it.react || it.read === true || it.file || it.forward || it.reply_to || it.caption != null) {
           throw new DraftError('a new group takes only messages (its first messages): no react, read, file, forward or reply_to')
         }
+        if (isManage(it)) throw new DraftError('a new group takes only its name, its members and its first messages: admins, members, rename, description and leave are for a group that already exists (put them up once it is made)')
         items.push(buildGroup(it, hasMsgs, r, pre.groupIds))
+        return
+      }
+      if (isManage(it)) {
+        if (!pre.manage) throw new DraftError('a change to a group (admins, members, rename, description, leave) is put up only from his WhatsApp: tell him in one line to ask for it in Message yourself')
+        if (hasMsgs || it.react || it.read === true || it.file || it.forward || it.reply_to || it.caption != null) {
+          throw new DraftError('a group change goes in an item of its own: put messages, files, forwards, reactions and mark-reads in another check')
+        }
+        items.push(...buildManage(it, r))
         return
       }
       if ([hasMsgs, !!it.react, it.read === true, !!it.file, !!it.forward].filter(Boolean).length !== 1) {
@@ -198,7 +239,123 @@ export function buildItems(req: DraftRequestItem[], r: Resolver, pre: Prepared =
   })
   if (errors.length) throw new DraftError(errors.join('\n'))
   if (items.length > 1 && items.some(i => i.kind === 'group')) throw new DraftError('a new group goes in a send check of its own')
+  // Mixed with messages, what he reads first would not be what happens first (a "bye" after leaving): its own check.
+  const manages = items.filter(i => i.kind === 'manage').length
+  if (manages && manages !== items.length) throw new DraftError('group changes go in a send check of their own: put messages, files, forwards, reactions and mark-reads in another check')
+  if (manages > MAX_MANAGE_ITEMS) throw new DraftError(`at most ${MAX_MANAGE_ITEMS} group changes in one send check`)
+  // leaving is always the last thing done (after it, nothing else in that group can be): across items too
+  if (manages) return [...items.filter(i => !(i.kind === 'manage' && i.action === 'leave')), ...items.filter(i => i.kind === 'manage' && i.action === 'leave')]
   return items
+}
+
+// ---------------------------------------------------------------------------------------------
+// Group admin (12 Dec 2026): the owner's own assistant can change a group he is in ("make them all admin", 2 Dec
+// 2026), and from his list of what Alfred lacked he said yes to it. Each change is an item of a send check: he reads
+// exactly what changes in which group, and his one yes does exactly that, nothing else.
+
+const MAX_MANAGE_ITEMS = 20
+const isManage = (it: DraftRequestItem) => it.admins != null || it.members != null || it.rename != null || it.description != null || it.leave != null
+
+const names = (v: unknown, what: string): string[] => {
+  if (v == null) return []
+  if (!Array.isArray(v)) throw new DraftError(`${what} must be a list of exact names`)
+  return v.map(m => String(m).trim()).filter(Boolean)
+}
+
+/** Changes to a group that exists, in the order they are done. */
+function buildManage(it: DraftRequestItem, r: Resolver): ManageItem[] {
+  const c = r.resolveChat(String(it.to ?? ''))
+  if (!c.isGroup) throw new DraftError(`"${it.to}" is not a group: admins, members, rename, description and leave are for groups`)
+  const base = { to: it.to, chatRef: c.ref, jid: c.jid, name: c.name, isGroup: true as const }
+  for (const k of ['admins', 'members'] as const) {
+    const v = it[k]
+    if (v != null && (typeof v !== 'object' || Array.isArray(v) || Object.keys(v).some(x => x !== 'add' && x !== 'remove'))) throw new DraftError(`${k} must look like {add: [...]} or {remove: [...]}`)
+  }
+  const adminsAdd = names(it.admins?.add, 'admins.add')
+  const adminsRemove = names(it.admins?.remove, 'admins.remove')
+  const membersAdd = names(it.members?.add, 'members.add')
+  const membersRemove = names(it.members?.remove, 'members.remove')
+  const lower = (xs: string[]) => xs.map(x => x.toLowerCase())
+  const both = adminsAdd.filter(n => lower(adminsRemove).includes(n.toLowerCase())).concat(membersAdd.filter(n => lower(membersRemove).includes(n.toLowerCase())))
+  if (both.length) throw new DraftError(`asked to add and remove the same person: ${both.join(', ')}`)
+  const out: ManageItem[] = []
+  const people = (list: string[], action: ManageAction, what: string) => {
+    if (!list.length) return
+    if (list.length > MAX_MANAGE_PEOPLE) throw new DraftError(`${what}: at most ${MAX_MANAGE_PEOPLE} people at a time`)
+    const got: { name: string; chatRef: string; jid: string }[] = []
+    const bad: string[] = []
+    for (const m of list) {
+      try {
+        const p = resolvePerson(m, c.ref, c.name, action !== 'add', r)
+        if (got.some(x => x.jid === p.jid)) { bad.push(`"${m}" is listed twice`); continue }
+        got.push(p)
+      } catch (e) { bad.push((e as Error).message) }
+    }
+    if (bad.length) throw new DraftError(`${what}: ${bad.join('; ')}`)
+    out.push({ kind: 'manage', ...base, action, people: got })
+  }
+  people(membersAdd, 'add', 'members.add')
+  people(adminsAdd, 'promote', 'admins.add')
+  people(adminsRemove, 'demote', 'admins.remove')
+  people(membersRemove, 'remove', 'members.remove')
+  if (it.rename != null) {
+    const name = String(it.rename).replace(/\s+/g, ' ').trim()
+    if (!name) throw new DraftError('rename is empty')
+    if ([...name].length > MAX_GROUP_NAME) throw new DraftError(`rename is over ${MAX_GROUP_NAME} characters (WhatsApp's limit)`)
+    if (name === c.name) throw new DraftError(`the group is already called "${c.name}"`)
+    out.push({ kind: 'manage', ...base, action: 'subject', text: name })
+  }
+  if (it.description != null) {
+    const text = String(it.description).trim()
+    if ([...text].length > MAX_GROUP_DESCRIPTION) throw new DraftError(`description is over ${MAX_GROUP_DESCRIPTION} characters (WhatsApp's limit)`)
+    out.push({ kind: 'manage', ...base, action: 'description', text })
+  }
+  if (it.leave != null) {
+    if (it.leave !== true) throw new DraftError('leave must be true (or left out)')
+    out.push({ kind: 'manage', ...base, action: 'leave' })
+  }
+  if (!out.length) throw new DraftError('nothing to change: give admins.add/remove, members.add/remove, rename, description or leave: true')
+  return out
+}
+
+/**
+ * A person by their exact chat name (or c-ref); for someone already in the group, also by the exact name this Mac
+ * shows for them in it (people he has no chat with). Never a looser match.
+ */
+function resolvePerson(m: string, groupRef: string, groupName: string, inGroup: boolean, r: Resolver): { name: string; chatRef: string; jid: string } {
+  let err: Error
+  if (SELF_ALIASES.has(m.trim().toLowerCase())) throw new DraftError(`"${m}" is his own chat: to leave the group, use leave: true`)
+  try {
+    const c = r.resolveChat(m)
+    if (c.isGroup) throw new DraftError(`"${m}" is a group, not a person`)
+    let self: string | null = null
+    try { self = r.selfChat?.().ref ?? null } catch { /* his own chat is not known yet: the bridge still knows him */ }
+    if (c.ref === self) throw new DraftError(`"${m}" is his own chat: to leave the group, use leave: true`)
+    return { name: c.name, chatRef: c.ref, jid: c.jid }
+  } catch (e) {
+    if (e instanceof DraftError) throw e
+    err = e as Error
+  }
+  if (inGroup && r.groupMember && !/^c\d+$/.test(m.trim())) {
+    const g = r.groupMember(groupRef, m)
+    if (g) return { name: g.name, chatRef: `member:${g.jid}`, jid: g.jid }
+  }
+  throw new DraftError(whoIsMeant(m, groupRef, groupName, inGroup, r, err))
+}
+
+/**
+ * A name that is nobody exactly, or two people: the closest names, numbered, so the session asks him once which one
+ * (the new-user stories, 12 Dec 2026: two contacts called Sam). Never a pick: the bridge only ever takes an exact name.
+ */
+function whoIsMeant(m: string, groupRef: string, groupName: string, inGroup: boolean, r: Resolver, err: Error): string {
+  const near: string[] = []
+  try { for (const c of r.findPeople?.(m) ?? []) near.push(`${plain(c.name, 60)} (${c.ref})`) } catch { /* no list: the plain refusal */ }
+  try { if (inGroup) for (const g of r.groupMembersLike?.(groupRef, m) ?? []) near.push(plain(g.name, 60)) } catch { /* the same */ }
+  const several = /matches \d+ chats/.test(err.message)
+  const where = inGroup ? `, and nobody in ${plain(groupName, 60)} is shown as "${m}"` : ''
+  if (!near.length) return `${err.message.replace(/\. Use list_chats.*$|\. Use the ref.*$/, '')}${where} (list_chats, or read_chat on the group, shows the names)`
+  const list = [...new Set(near)].slice(0, 3).map((n, i) => `${i + 1}. ${n}`).join(', ')
+  return `${several ? `"${m}" is more than one person` : `nobody is called exactly "${m}"${where}`}: the closest are ${list}. Ask him which one in one line, numbered (read their chats first if the names alone don't tell them apart), then put it up again with that exact name or ref`
 }
 
 /**
@@ -315,6 +472,32 @@ function forwardSection(f: ForwardItem): string {
   return `*Forward to ${who(f)}* · from ${f.fromName === f.name ? 'that chat' : plain(f.fromName, 40)}\n${f.file ? fileLine(f.file) : bubbles([f.text ?? ''])}`
 }
 
+/** a person's name as he reads it; "~Ines" (the name she set herself, as WhatsApp shows it) keeps its "~" */
+const personName = (n: string) => (n.startsWith('~') ? `~${plain(n.slice(1), 59)}` : plain(n, 60))
+const peopleOf = (m: { people?: { name: string }[] }) => (m.people ?? []).map(p => personName(p.name)).join(', ')
+/** One change to a group in plain words: `head` is what is done and where, `rest` is to whom or what. */
+function manageWords(m: ManageItem): { head: string; rest: string; quoteText?: string } {
+  const g = plain(m.name, MAX_GROUP_NAME)
+  switch (m.action) {
+    case 'promote': return { head: `Make admin in ${g}:`, rest: peopleOf(m) }
+    case 'demote': return { head: `Remove admin in ${g}:`, rest: `${peopleOf(m)} (${(m.people ?? []).length === 1 ? 'stays' : 'they stay'} in the group)` }
+    case 'add': return { head: `Add to ${g}:`, rest: peopleOf(m) }
+    case 'remove': return { head: `Remove from ${g}:`, rest: peopleOf(m) }
+    // the new name exactly as it will be set (a quote line: plain() would drop * _ ~ and cut it)
+    case 'subject': return { head: `Rename ${g} to:`, rest: '', quoteText: m.text ?? '' }
+    case 'description': return m.text ? { head: `New description for ${g}:`, rest: '', quoteText: m.text } : { head: `Clear the description of ${g}`, rest: '' }
+    case 'leave': return { head: `Leave the group ${g}`, rest: '' }
+  }
+}
+const LEAVE_NOTE = '_You stop getting its messages. To come back, someone in it has to add you again._'
+function manageLine(m: ManageItem, bold: boolean): string {
+  const w = manageWords(m)
+  const line = `${bold ? `*${w.head}*` : w.head}${w.rest ? ` ${w.rest}` : ''}`
+  return w.quoteText ? `${line}\n${quote(w.quoteText)}` : line
+}
+/** Every item of this check changes a group (group admin): nothing is "sent" to anyone. */
+export const isGroupChange = (d: Draft) => d.items.length > 0 && d.items.every(i => i.kind === 'manage')
+
 /**
  * What he reads and says yes to. Plain words, no codes. `now`: for saying the send time.
  * `alsoGoing`: approved messages still waiting for their time, so a corrected one can't quietly go out
@@ -327,6 +510,7 @@ export function renderPreview(d: Draft, now = Date.now(), alsoGoing: Draft[] = [
   const files = d.items.filter(i => i.kind === 'file') as FileItem[]
   const fwds = d.items.filter(i => i.kind === 'forward') as ForwardItem[]
   const groups = d.items.filter(i => i.kind === 'group') as GroupItem[]
+  const manages = d.items.filter(i => i.kind === 'manage') as ManageItem[]
   const when = d.sendAt ? sayWhen(d.sendAt, now) : ''
   const goes = when ? ` · goes ${when}` : ''
   const parts: string[] = []
@@ -340,6 +524,16 @@ export function renderPreview(d: Draft, now = Date.now(), alsoGoing: Draft[] = [
     if (d.note) parts.push(`_${plain(d.note, 240)}_`)
     if (g.messages.length) parts.push(`\n${g.messages.length > 1 ? `First ${g.messages.length} messages in it` : 'First message in it'}:\n${bubbles(g.messages)}`)
     ask = g.messages.length ? 'Say *yes* to make it and send.' : 'Say *yes* to make it.'
+  } else if (manages.length && manages.length === d.items.length) {
+    // group admin: alone in its check, never at a set time (buildItems and createDraft refuse both)
+    if (manages.length === 1) parts.push(`${SEND_MARK} ${manageLine(manages[0]!, true)}`)
+    else {
+      parts.push(`${SEND_MARK} *Group changes*`)
+      for (const m of manages) parts.push(`• ${manageLine(m, false)}`)
+    }
+    if (d.note) parts.push(`_${plain(d.note, 240)}_`)
+    if (manages.some(m => m.action === 'leave')) parts.push(LEAVE_NOTE)
+    ask = manages.length === 1 && manages[0]!.action === 'leave' ? 'Say *yes* to leave it.' : manages.length === 1 ? 'Say *yes* to do it.' : 'Say *yes* to do all of it.'
   } else if (d.options?.length) {
     const n = d.options.length
     const first = d.options[0]![0] as TextItem
@@ -382,6 +576,7 @@ export function renderPreview(d: Draft, now = Date.now(), alsoGoing: Draft[] = [
     if (fwds.length) head.push(count(fwds.length, 'forward'))
     if (reacts.length) head.push(count(reacts.length, 'reaction'))
     if (reads.length) head.push(`${count(reads.length, 'chat')} to mark read`)
+    if (manages.length) head.push(count(manages.length, 'group change'))
     parts.push(`${SEND_MARK} *${head.join(' + ')}*${goes}`)
     if (d.note) parts.push(`_${plain(d.note, 240)}_`)
     // in the order they go out (a file meant to follow a message comes after it)
@@ -398,7 +593,12 @@ export function renderPreview(d: Draft, now = Date.now(), alsoGoing: Draft[] = [
       parts.push('\n*Mark read* (they see blue ticks if your read receipts are on)')
       for (const r of reads) parts.push(`• ${who(r)} · ${r.keys.length} unread`)
     }
-    ask = when ? `Say *yes* and all of it goes ${when} by itself.` : `Say *yes* to ${reads.length ? 'do' : 'send'} all of it.`
+    if (manages.length) {
+      parts.push('\n*Group changes*')
+      for (const m of manages) parts.push(`• ${manageLine(m, false)}`)
+      if (manages.some(m => m.action === 'leave')) parts.push(LEAVE_NOTE)
+    }
+    ask = when ? `Say *yes* and all of it goes ${when} by itself.` : `Say *yes* to ${reads.length || manages.length ? 'do' : 'send'} all of it.`
   }
   const mine = new Set(d.items.map(i => i.chatRef))
   const others = alsoGoing.filter(w => w.code !== d.code && w.sendAt && w.items.some(i => mine.has(i.chatRef)))
@@ -414,6 +614,14 @@ export function summaryOf(d: Draft): string {
   const g = d.items.find(i => i.kind === 'group') as GroupItem | undefined
   if (g) return `New group "${plain(g.name, 60)}" with ${list(g.members.map(m => plain(m.name, 40)))}${g.messages.length ? `, first message "${plain(g.messages[0]!, 60)}"` : ''}`
   const t = d.items.find(i => i.kind === 'text') as TextItem | undefined
+  const m = d.items.find(i => i.kind === 'manage') as ManageItem | undefined
+  if (m && !t) {
+    const w = manageWords(m)
+    const n = d.items.length - 1
+    // rest is already plain (names keep their "~"); a new name or description is someone's text: made plain here
+    const tail = w.rest ? (w.rest.length > 80 ? `${w.rest.slice(0, 79)}…` : w.rest) : plain(w.quoteText ?? '', 80)
+    return `${w.head}${tail ? ` ${tail}` : ''}${n ? ` (and ${count(n, 'more change')})` : ''}`
+  }
   const names = list(namesOf(d))
   if (t) return `To ${names}: "${plain(t.messages[0] ?? '', 60)}"${t.quote ? ` (as a reply to "${plain(t.quote.text, 40) || '…'}")` : ''}${d.options?.length ? ` (the first of ${d.options.length} options)` : ''}`
   const f = d.items.find(i => i.kind === 'file') as FileItem | undefined
@@ -427,7 +635,7 @@ export function summaryOf(d: Draft): string {
 export function renderWhich(verb: 'send' | 'drop', drafts: Draft[]): string {
   const nums = drafts.length === 2 ? '*1*, *2* or *both*' : `${drafts.map((_, i) => `*${i + 1}*`).join(', ')} or *all*`
   return [
-    `${SEND_MARK} ${verb === 'send' ? 'Which one do I send?' : 'Which one do I drop?'}`,
+    `${SEND_MARK} ${verb === 'send' ? (drafts.every(isGroupChange) ? 'Which one do I do?' : 'Which one do I send?') : 'Which one do I drop?'}`,
     ...drafts.map((d, i) => `*${i + 1}* ${summaryOf(d)}`),
     `Say ${nums}.`,
   ].join('\n')
@@ -591,6 +799,8 @@ export function wordsOf(items: DraftItem[]): string {
     if (i.kind === 'forward') return [i.chatRef, 'forward', i.fromRef]
     if (i.kind === 'react') return [i.chatRef, 'react', i.messageRef, i.emoji]
     if (i.kind === 'group') return [i.chatRef, 'group', i.members.map(m => m.chatRef), i.messages]
+    // a change to a group: which change, to whom, to what (a yes to one change is never taken for another)
+    if (i.kind === 'manage') return [i.chatRef, 'manage', i.action, (i.people ?? []).map(p => p.jid), i.text ?? null]
     return [i.chatRef, i.kind]
   }))
 }
@@ -608,6 +818,7 @@ export function createDraft(
   more: { options?: DraftItem[][] | null; note?: string | null; origin?: string | null } = {},
 ): Draft {
   if (sendAt != null && items.some(i => i.kind === 'group')) throw new DraftError('a new group is made on his yes, not at a set time: leave send_at out')
+  if (sendAt != null && items.some(i => i.kind === 'manage')) throw new DraftError('a group change is done on his yes, not at a set time: leave send_at out')
   if (sendAt != null) {
     if (!Number.isFinite(sendAt)) throw new DraftError('send_at is not a time I can read')
     if (sendAt < now + MIN_SCHEDULE_AHEAD_MS) throw new DraftError(`send_at (${sayWhen(sendAt, now)}) is not at least 2 minutes from now (it is ${sayWhen(now, now)}); leave it out to send on his yes`)
@@ -617,7 +828,12 @@ export function createDraft(
   for (let i = 0; store.codeExists(code) && i < 50; i++) code = newCode(rand)
   // A new check for the same person replaces the one still waiting for them (it is the corrected version).
   // Checks for other people keep waiting: asking about Leni must not silently drop the line for Maya.
-  const mine = new Set(items.map(i => i.chatRef))
+  // A group change and a message to that group are not corrected versions of each other: neither replaces the other.
+  // Group changes add up rather than correct each other: one replaces a waiting change only when every change in that
+  // check is of the same group and kind as one of these ("make Jonas admin", then "make Ines admin instead").
+  const fam = (i: DraftItem) => (i.kind === 'manage' ? `change:${i.chatRef}:${i.action}` : i.chatRef)
+  const mine = new Set(items.map(fam))
+  const sameFamily = (p: Draft) => (isGroupChange(p) ? p.items.every(i => mine.has(fam(i))) : p.items.some(i => mine.has(fam(i))))
   const origin = more.origin ?? null
   const here = (p: Draft) => (p.origin ?? null) === origin
   // Waiting checks are counted per place: his WhatsApp, or each Claude Code chat (dead ones there never block his phone).
@@ -628,7 +844,7 @@ export function createDraft(
   // words put up in a Claude Code chat, or the other way round.
   // A new group replaces a waiting check for a group of the same name in ANY place: two armed checks would be two groups.
   const replaced = store.pendingDrafts().filter(p =>
-    (here(p) && p.items.some(i => mine.has(i.chatRef))) || wordsOf(p.items) === wordsOf(items) || (!!origin && p.origin === origin)
+    (here(p) && sameFamily(p)) || wordsOf(p.items) === wordsOf(items) || (!!origin && p.origin === origin)
     || p.items.some(i => i.kind === 'group' && mine.has(i.chatRef)))
   const left = waiting.filter(p => !replaced.some(r => r.code === p.code))
   if (left.length >= MAX_WAITING) {
@@ -841,7 +1057,7 @@ export function readAnswer(store: Store, msg: OwnerMessage, ctx: Ctx): Outcome {
       }
       if (v.kind === 'deny') {
         const all = listed.length === 2 ? 'both' : 'all'
-        return { kind: 'told', text: ctx.which.verb === 'send' ? `Ok, nothing sent. They are still waiting; say *drop ${all}* to let them go.` : 'Ok, nothing dropped.' }
+        return { kind: 'told', text: ctx.which.verb === 'send' ? `Ok, nothing ${listed.every(isGroupChange) ? 'done' : 'sent'}. They are still waiting; say *drop ${all}* to let them go.` : 'Ok, nothing dropped.' }
       }
     }
   }
@@ -927,13 +1143,15 @@ export function readAnswer(store: Store, msg: OwnerMessage, ctx: Ctx): Outcome {
   }
   if (v.pick === 'all') {
     const early = waiting.find(d => !msg.ts || msg.ts <= Math.floor((d.firstPreviewAt ?? d.previewAt!) / 1000))
-    if (early) return { kind: 'told', text: crossed(list(namesOf(early))) }
+    if (early) return { kind: 'told', text: crossed(early) }
     return go(waiting.map(d => approve(store, d, null, msg.id, now)))
   }
   return { kind: 'which', verb: 'send', drafts: waiting }
 }
 
-const crossed = (to: string) => `Your yes and the message to ${to} crossed on the way. Say *yes* once more to send it.`
+const crossed = (d: Draft) => isGroupChange(d)
+  ? `Your yes and the change to ${list(namesOf(d))} crossed on the way. Say *yes* once more to do it.`
+  : `Your yes and the message to ${list(namesOf(d))} crossed on the way. Say *yes* once more to send it.`
 
 function drop(store: Store, drafts: Draft[]): Outcome {
   const out: Draft[] = []
@@ -1052,11 +1270,12 @@ function decideOne(store: Store, d: Draft, v: Verdict, msg: OwnerMessage, ctx: C
     return { kind: 'told', text: `Already approved: it goes to ${to} ${sayWhen(d.sendAt ?? now, now)}, by itself.` }
   }
   if (d.status !== 'pending') {
+    const change = isGroupChange(d)
     const why: Record<string, string> = {
-      superseded: `That one was replaced by a newer version; nothing was sent from it.`,
-      sent: `That one was already sent to ${to}.`,
-      partial: `That one already went out (part of it failed). I won't send it again.`,
-      sending: `That one is going out right now.`,
+      superseded: `That one was replaced by a newer version; nothing was ${change ? 'changed' : 'sent'} from it.`,
+      sent: change ? `That one was already done in ${to}.` : `That one was already sent to ${to}.`,
+      partial: change ? `That one was already done (part of it did not work). I won't do it again.` : `That one already went out (part of it failed). I won't send it again.`,
+      sending: change ? `That one is being done right now.` : `That one is going out right now.`,
       cancelled: `That one was dropped. Ask me to put it up again if you want it.`,
       expired: `That one to ${to} was let go without a yes. Ask me to put it up again if you still want it.`,
     }
@@ -1083,7 +1302,7 @@ function decideOne(store: Store, d: Draft, v: Verdict, msg: OwnerMessage, ctx: C
   }
   // He must have been able to see it: his reply's own timestamp (whole seconds) has to be later than the
   // second it first went out. No timestamp, no approval.
-  if (!msg.ts || msg.ts <= Math.floor((d.firstPreviewAt ?? d.previewAt) / 1000)) return { kind: 'told', text: crossed(to) }
+  if (!msg.ts || msg.ts <= Math.floor((d.firstPreviewAt ?? d.previewAt) / 1000)) return { kind: 'told', text: crossed(d) }
   let items: DraftItem[] | null = null
   if (nOpts) {
     if (v.pick === 'all') return { kind: 'told', text: `Those are ${nOpts} wordings of one message to ${to}. Say which one: a number from 1 to ${nOpts}.` }
@@ -1121,6 +1340,9 @@ export function claimWaiting(store: Store, d: Draft, u: Unclaimed | null | undef
   if (u.retime) return null // he changed the time: the same words go up again with that time (claimNew)
   if (u.code && u.code !== d.code) return null // kept for another check
   if (d.status !== 'pending' || d.previewAt == null) return null
+  // leaving a group or removing people is not undone by a yes again: a yes that may have been about something else
+  // never does it (he is shown it again and says yes to it)
+  if (u.weak && d.items.some(i => i.kind === 'manage' && (i.action === 'leave' || i.action === 'remove'))) return null
   if (d.sendAt && now - d.sendAt > LATE_MS) return null
   if (u.ts <= Math.floor((d.firstPreviewAt ?? d.previewAt) / 1000)) return null
   const nOpts = d.options?.length ?? 0
@@ -1277,12 +1499,16 @@ export function renderScheduled(drafts: Draft[], now: number): string {
 }
 
 export type SendResult = {
-  name: string; isGroup: boolean; kind: 'text' | 'react' | 'read' | 'file' | 'forward' | 'group'; state: 'ok' | 'failed' | 'unknown'; emoji?: string; warning?: boolean; file?: string; why?: string
+  name: string; isGroup: boolean; kind: 'text' | 'react' | 'read' | 'file' | 'forward' | 'group' | 'manage'; state: 'ok' | 'failed' | 'unknown'; emoji?: string; warning?: boolean; file?: string; why?: string
   /**
    * group only: the people WhatsApp left out, who was asked for, how its first messages went (`went` of `total`; the
    * one after the last that went is the one that failed or may not have arrived), and why making it failed
    */
   missing?: string[]; members?: string[]; messages?: 'ok' | 'failed' | 'unknown' | 'none'; went?: number; total?: number; checked?: boolean; error?: string
+  /** a group change only: which change, and per person what was done, not done (and why) or not answered */
+  action?: ManageAction; text?: string; people?: string[]; done?: string[]; skipped?: { name: string; why: string }[]; unsure?: string[]
+  /** people for whom it was so already (already an admin, already in it): not a failure */
+  already?: { name: string; why: string }[]
 }
 export type SendReport = { code: string; ok: number; failed: number; results: SendResult[] }
 
@@ -1303,6 +1529,12 @@ export async function executeDraft(store: Store, d: Draft, sender: Sender, gapMs
     if (item.kind === 'group') {
       const r = await makeGroup(store, d.code, idx, item, sender, gapMs, d.createdAt - 24 * 3600_000)
       r.state === 'ok' && !r.missing?.length && (r.messages === 'ok' || r.messages === 'none') ? ok++ : failed++
+      results.push(r)
+      continue
+    }
+    if (item.kind === 'manage') {
+      const r = await changeGroup(store, d.code, idx, item, sender)
+      r.state === 'ok' && !r.skipped?.length && !r.unsure?.length ? ok++ : failed++
       results.push(r)
       continue
     }
@@ -1371,6 +1603,55 @@ export async function executeDraft(store: Store, d: Draft, sender: Sender, gapMs
   }
   store.transition(d.code, 'sending', failed ? 'partial' : 'sent')
   return { code: d.code, ok, failed, results }
+}
+
+/**
+ * One change to a group, exactly the one he was shown, never retried. A clear no = 'failed'; no clear answer =
+ * 'unknown' (it may have been done). Per person: done, not done (WhatsApp's reason), or not answered.
+ */
+async function changeGroup(store: Store, code: string, idx: number, m: ManageItem, sender: Sender): Promise<SendResult> {
+  const base = { name: m.name, isGroup: true, kind: 'manage' as const, action: m.action, ...(m.text != null ? { text: m.text } : {}), people: (m.people ?? []).map(p => p.name) }
+  try {
+    if (!sender.manageGroup) throw new Error('changing groups is not supported by this WhatsApp connection')
+    const o = await sender.manageGroup(m)
+    const not = [...o.skipped.map(x => `${x.name}: ${x.why}`), ...o.unsure.map(n => `${n}: no answer`)]
+    store.addReceipt(code, idx, 0, 'sent', null, not.length ? `not done: ${not.join('; ')}`.slice(0, 200) : null)
+    return { ...base, state: 'ok', done: o.done, skipped: o.skipped, unsure: o.unsure, already: o.already ?? [] }
+  } catch (e) {
+    const unknown = (e as Error)?.name === 'SendTimeout' || (e as any)?.maybeDone === true
+    const error = String((e as Error)?.message ?? e).slice(0, 200)
+    store.addReceipt(code, idx, 0, unknown ? 'unknown' : 'failed', null, error)
+    return { ...base, state: unknown ? 'unknown' : 'failed', ...(unknown ? {} : { error }) }
+  }
+}
+
+/** What he reads after a change to a group: what was done, then anyone it was not done for and why. */
+function manageReport(x: SendResult): string[] {
+  const g = plain(x.name, MAX_GROUP_NAME)
+  const n = (xs: string[]) => xs.map(personName).join(', ')
+  const asked: ManageItem = { kind: 'manage', to: '', chatRef: '', jid: '', name: x.name, isGroup: true, action: x.action!, people: (x.people ?? []).map(name => ({ name, chatRef: '', jid: '' })), ...(x.text != null ? { text: x.text } : {}) }
+  const w = manageWords(asked)
+  const what = `${w.head.replace(/:$/, '')}${w.rest ? `: ${w.rest}` : x.action === 'subject' ? `: ${plain(x.text ?? '', MAX_GROUP_NAME)}` : ''}`
+  if (x.state === 'failed') return [`✗ NOT done: ${what}${x.error ? ` (${plain(x.error.replace(/[<>]/g, ''), 120)})` : ''}. I won't retry on my own.`]
+  if (x.state === 'unknown') return [`? Not sure this went through: ${what}. WhatsApp did not answer clearly; look in the group before asking again.`]
+  const done = x.done ?? []
+  const lines: string[] = []
+  const one = done.length === 1
+  switch (x.action) {
+    case 'promote': if (done.length) lines.push(`Made ${n(done)} ${one ? 'an admin' : 'admins'} in ${g} ✓`); break
+    case 'demote': if (done.length) lines.push(`${n(done)} ${one ? 'is no longer an admin' : 'are no longer admins'} in ${g} ✓`); break
+    case 'add': if (done.length) lines.push(`Added ${n(done)} to ${g} ✓`); break
+    case 'remove': if (done.length) lines.push(`Removed ${n(done)} from ${g} ✓`); break
+    case 'subject': lines.push(`Renamed ${g} ✓ New name:\n${quote(x.text ?? '')}`); break
+    case 'description': lines.push(x.text ? `Changed the description of ${g} ✓` : `Cleared the description of ${g} ✓`); break
+    case 'leave': lines.push(`Left the group ${g} ✓`); break
+  }
+  const notDone: Record<string, string> = { promote: 'Not made admin', demote: 'Admin not removed', add: 'Not added', remove: 'Not removed' }
+  if (!lines.length && !x.unsure?.length) lines.push(`Nothing changed in ${g}.`)
+  for (const a of x.already ?? []) lines.push(`• ${personName(a.name)}: ${plain(a.why, 140)}`)
+  for (const s of x.skipped ?? []) lines.push(`✗ ${notDone[x.action!] ?? 'Not done'}: ${personName(s.name)} (${plain(s.why, 160)})`)
+  if (x.unsure?.length) lines.push(`? Not sure about ${n(x.unsure)}: WhatsApp did not answer for ${x.unsure.length === 1 ? 'them' : 'them all'}. Look in the group's info.`)
+  return lines
 }
 
 /**
@@ -1447,6 +1728,13 @@ function groupReport(x: SendResult): string {
 export function renderReport(r: SendReport, setFor?: string, words?: string[]): string {
   const g = r.results.find(x => x.kind === 'group')
   if (g) return groupReport(g)
+  const manages = r.results.filter(x => x.kind === 'manage')
+  if (manages.length) {
+    const lines = manages.flatMap(manageReport)
+    const others = r.results.filter(x => x.kind !== 'manage')
+    if (!others.length) return `${SEND_MARK} ${lines.join('\n')}`
+    return `${renderReport({ ...r, results: others, failed: others.filter(x => x.state !== 'ok').length }, setFor, words)}\n${lines.join('\n')}`
+  }
   if (words?.length && !r.failed) return `${SEND_MARK} Sent to ${list(r.results.map(who))} ✓\n${bubbles(words)}`
   const what = (x: SendResult) => (x.kind === 'text' ? `sent to ${who(x)}` : x.kind === 'react' ? `${x.emoji ?? 'reaction'} for ${who(x)}`
     : x.kind === 'file' ? `📎 ${plain(x.file ?? 'file', 60)} sent to ${who(x)}` : x.kind === 'forward' ? `forwarded to ${who(x)}` : `marked read: ${who(x)}`)

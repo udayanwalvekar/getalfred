@@ -51,6 +51,10 @@ export const SKILL_LINES: Record<Feature, string> = {
   people: 'a private page about each person they talk to, read from their chats and kept up to date every night',
   talkForMe: '"talk for me with Sam for 10 min": it answers Sam by itself, in their voice, and shows them every line',
   addons: '"build me a feature that …": Claude builds it as an add-on, tests it, and switches it on only after their yes ("my features" lists them)',
+  eaMode: '"EA mode for 3 hours": while they are busy, an hourly sweep of their WhatsApp moves what people asked of them to one step short of done and puts replies up for their yes; it never pays, and it ends by itself with a short digest',
+  email: '"email Sam that I\'ll be late": it reads their Gmail through Claude\'s own Gmail connector and sends an email only after their yes to exactly the email shown (who it goes to, the subject, any files, the words)',
+  vault: 'when a site stops it at a sign-in, it offers Vault, a free password vault on this Mac (installed only on their yes); then it signs in with their saved passwords and authenticator codes and never sees one; never banking or payment sites, every sign-in logged, "lock vault" stops it',
+  memory: 'it learns from their feedback: corrections and what they like are kept on this Mac, dated, in their words, and used in every chat after (see "What they like" below)',
   reminders: '"remind me at 6 to call Sam", and tasks at a time',
   voice: 'they can talk instead of typing; it hears the voice note',
   browser: 'its own hidden Chrome on this Mac, signed in as them with the logins copied once from their Chrome on their yes (banking sites never; they stay on this Mac), to look things up and fill in pages; on WhatsApp "sign me in to <site>", "copy my logins again", "forget my logins"',
@@ -64,7 +68,7 @@ export const SKILL_LINES: Record<Feature, string> = {
 }
 
 /** home/claude-skill.md with this Mac's values and what is on. */
-export function renderSkill(template: string, s: KitSettings, o: { cli: string; version: string; appDir: string; name?: string; a2a?: { url: string; tokenFile: string } }, p: Product = PRODUCT): string {
+export function renderSkill(template: string, s: KitSettings, o: { cli: string; version: string; appDir: string; name?: string; a2a?: { url: string; tokenFile: string }; home?: string }, p: Product = PRODUCT): string {
   const on = CHAT_LABELS.filter(([f]) => isOn(s, f))
   const off = CHAT_LABELS.filter(([f]) => !isOn(s, f))
   const line = ([f, label]: [Feature, string]) => `- **${label}**: ${SKILL_LINES[f]}.`
@@ -78,6 +82,10 @@ export function renderSkill(template: string, s: KitSettings, o: { cli: string; 
     .replaceAll('{{SETUP}}', p.setup ?? `https://unpkg.com/${p.npm}/SETUP.md`)
     .replaceAll('{{CLI}}', o.cli)
     .replaceAll('{{APP}}', o.appDir)
+    // the session's own folder (preferences.md and guides/ live there: "What they like")
+    .replaceAll('{{HOME}}', o.home ?? `${o.appDir}/home`)
+    // only while learning from feedback is on: the skill then also comes up for personal jobs and what they like
+    .replaceAll('{{MEMORY_WHEN}}', isOn(s, 'memory') ? ` Also before a personal job ${p.title} does for them (a trip, shopping, a message or email) and when they say how they like such jobs done: ${p.title} keeps their preferences and job guides on this Mac, for every chat.` : '')
     .replaceAll('{{VERSION}}', o.version)
     .replaceAll('{{A2A_URL}}', o.a2a?.url ?? `http://127.0.0.1:${p.port + 2}`)
     .replaceAll('{{A2A_TOKEN}}', o.a2a?.tokenFile ?? `~/.${p.name}/state/a2a-token`)

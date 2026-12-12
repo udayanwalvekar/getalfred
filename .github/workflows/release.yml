@@ -52,8 +52,21 @@ jobs:
       - name: Packages
         run: npm ci --ignore-scripts --no-audit --no-fund
 
+      # in UTC on purpose (GitHub's runners already are; this keeps it so), as scripts/release.sh runs the GitHub
+      # tarball's; it runs the npm package's in the release Mac's own zone
       - name: The release's own tests
+        env:
+          TZ: UTC
         run: npm test
+
+      # the old-chats helper, prebuilt for both chips and signed ad hoc, so nothing compiles on a person's Mac (Apple's
+      # command line tools need ~19 GB free: fresh-Mac run, 12 Dec 2026); its checksum goes beside it
+      - name: The old-chats helper
+        run: |
+          zsh scripts/history-helper.sh prebuild prebuilt
+          lipo -archs prebuilt/wa-history-copy | grep -q 'x86_64 arm64\|arm64 x86_64'
+          (cd prebuilt && shasum -a 256 -c wa-history-copy.sha256)
+          test -s prebuilt/wa-history-copy.source-sha256
 
       - name: The npm package (exactly as scripts/pack.ts makes it) and the release notes
         env:
@@ -61,6 +74,8 @@ jobs:
         run: |
           node scripts/pack.ts release
           test -f "release/getalfred-$V.tgz"
+          # the old-chats helper made it into the package (without it, fresh Macs would have to compile it)
+          tar -tzf "release/getalfred-$V.tgz" | grep -qx 'package/prebuilt/wa-history-copy'
           # the version's own WHATSNEW section (its heading exactly "## <version>"); empty notes stop the release
           awk -v v="## $V" '$0 ~ "^## " {p = ($0 == v)} p' WHATSNEW.md | tail -n +2 > release/notes.md
           [ -s release/notes.md ] || { echo "WHATSNEW.md has no section headed exactly \"## $V\""; exit 1; }

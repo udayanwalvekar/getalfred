@@ -5,6 +5,7 @@
 
 import { CHAT_LABELS, type Feature, type KitSettings, NEEDS, isOn, needsAll } from './features.ts'
 import { TALK } from './talk-budget.ts'
+import { PRODUCT } from './product.ts'
 
 /** "Sam Rivera" -> "Sam"; anything that is not a plain name -> null (then: "Hi!"). */
 /** "A and B", "A, B and C": parts named in one sentence */
@@ -52,7 +53,7 @@ export const PEOPLE_WELCOME = (tonight: boolean) =>
  * "settings": every part with ✅ (working) or ⬜, then, in one line, what switched-on parts still wait for, then how
  * to change one (the example is a part that is on, so the words always fit what he sees).
  */
-export function settingsText(s: KitSettings, briefAt?: string, o: { historyReady?: boolean; product?: string } = {}): string {
+export function settingsText(s: KitSettings, briefAt?: string, o: { historyReady?: boolean; product?: string; whatsappApp?: boolean; awake?: boolean } = {}): string {
   const historyWaits = s.features.history && o.historyReady === false
   const working = (f: Feature) => isOn(s, f) && !(historyWaits && (f === 'history' || needsAll(f).includes('history')))
   const rows = CHAT_LABELS.map(([f, label]) => {
@@ -61,15 +62,29 @@ export function settingsText(s: KitSettings, briefAt?: string, o: { historyReady
   })
   const waiting = working('history') ? [] : CHAT_LABELS.map(([f]) => f).filter(f => f !== 'history' && s.features[f] && !working(f) && needsAll(f).includes('history') && needsAll(f).every(n => n === 'history' || s.features[n]))
   const notes: string[] = []
-  if (historyWaits) notes.push(`Read your old chats needs one switch on your laptop: open Terminal and type ${o.product ?? 'npx getalfred'} history.`)
+  if (historyWaits) notes.push(OLD_CHATS_STEP(o.whatsappApp, labelOf('history')))
   else if (waiting.length) notes.push(`${waiting.map(labelOf).reduce(andList, '')} ${waiting.length > 1 ? 'need' : 'needs'} old chats: say 'turn on old chats'.`)
   // never "turn off build your own feature": it is the part to try (the first user, 30 Nov 2026: "highlight ... proactively")
   // agent-to-agent, in his words for it (30 Nov 2026): only Alfred by default, how to extend it, and the talk budget
   if (working('a2aGateway')) notes.push(A2A_WORDS(working('agentRelay')))
+  // keep-awake while plugged in (FB-3): where she can see it and switch it
+  if (o.awake != null) notes.push(o.awake ? AWAKE_NOTE_ON : AWAKE_NOTE_OFF)
   const example = CHAT_LABELS.find(([f]) => working(f) && f !== 'addons')
   const how = !example ? `Say 'turn on reminders' to change one.` : example[0] === 'headsUp' ? `Say 'turn off morning brief' to change one.` : `Say 'turn off ${example[1].toLowerCase()}' to change one.`
   return [`Here's what's on:`, '', ...rows, '', ...notes, ...(notes.length ? [''] : []), how].join('\n')
 }
+
+/**
+ * The one step old chats wait for, said for someone at their phone who may never open Terminal (FR-9 and FB-1 in the
+ * fresh-user stories, 12 Dec 2026): a Claude chat on the Mac does it (the skill knows how). Without WhatsApp for Mac
+ * (`whatsappApp` false) that comes first; `undefined` = not known.
+ */
+export const OLD_CHATS_STEP = (whatsappApp?: boolean, subject = 'It'): string => whatsappApp === false
+  ? `${subject} needs WhatsApp for Mac on your laptop first (free, from WhatsApp). At your Mac, ask Claude: turn on ${PRODUCT.title}'s old chats.`
+  : `${subject} needs one switch on your laptop first. At your Mac, ask Claude: turn on ${PRODUCT.title}'s old chats.`
+
+export const AWAKE_NOTE_ON = 'Your Mac stays awake while it is plugged in. Say let my Mac sleep to stop that.'
+export const AWAKE_NOTE_OFF = "I answer only while your Mac is awake. Say keep my Mac awake to keep it awake while it's plugged in."
 
 /** What settings (and SETUP.md, the README) say about agent-to-agent. Agents talking to each other is on for a new install since 0.6.0. */
 export const A2A_WORDS = (relay: boolean) => relay
@@ -84,23 +99,28 @@ export function labelOf(f: Feature): string {
 }
 
 /** The line after "turn off the brief": what is now true, in his words, plus what else it needs, if anything. */
-export function switchedText(f: Feature, on: boolean, before: KitSettings, after: KitSettings, o: { product: string; historyReady?: boolean } = { product: 'npx getalfred' }): string {
+/** What "turn on EA mode" leads to: the part is ready; EA mode itself starts on his "EA mode for N hours". */
+export const EA_START = "Say 'EA mode for 3 hours' to start it."
+
+export function switchedText(f: Feature, on: boolean, before: KitSettings, after: KitSettings, o: { product: string; historyReady?: boolean; whatsappApp?: boolean } = { product: 'npx getalfred' }): string {
   const name = labelOf(f)
   // old chats switched on but the laptop switch not done yet: whatever needs them waits for that, and says so
   if (on && o.historyReady === false && after.features.history && (f === 'history' || needsAll(f).includes('history'))
     && needsAll(f).every(n => n === 'history' || isOn(after, n))) {
     const alsoOn = f === 'history' ? CHAT_LABELS.map(([g]) => g).filter(g => g !== f && !isOn(before, g) && isOn(after, g)) : []
     const then = alsoOn.length ? ` Then ${alsoOn.map(labelOf).reduce(andList, '')} ${alsoOn.length > 1 ? 'work' : 'works'} too.` : ''
-    return `${name} is on. It needs one switch on your laptop first: open Terminal and type ${o.product} history.${then}`
+    return `${name} is on. ${OLD_CHATS_STEP(o.whatsappApp)}${then}`
   }
   if (before.features[f] === on && isOn(before, f) === isOn(after, f)) {
     const waitsFor = on ? (NEEDS[f] ?? []).filter(n => !isOn(after, n)) : []
     if (waitsFor.length) return `${name} is on, but it needs ${waitsFor.map(labelOf).reduce(andList, '')} too. Say 'turn on ${sayName(waitsFor[0]!)}'.`
+    // EA mode as a part is ready, not running: "turn on EA mode" must never sound as if it started (review, 12 Dec 2026)
+    if (f === 'eaMode' && on) return `${name} is ready. ${EA_START}`
     return `${name} is already ${on ? 'on' : 'off'}.`
   }
   if (!on) {
     const alsoOff = CHAT_LABELS.map(([g]) => g).filter(g => g !== f && isOn(before, g) && !isOn(after, g))
-    return `${name} is off.${alsoOff.length ? ` So ${alsoOff.length > 1 ? 'are' : 'is'} ${alsoOff.map(labelOf).reduce(andList, '')}, since ${alsoOff.length > 1 ? 'they need' : 'it needs'} it.` : ''}`
+    return `${name} is off.${alsoOff.length ? ` So ${alsoOff.length > 1 ? 'are' : 'is'} ${alsoOff.map(labelOf).reduce(andList, '')}, since ${alsoOff.length > 1 ? 'they need' : 'it needs'} it.` : ''}${f === 'eaMode' ? ` Say 'turn on EA mode' to use it again.` : ''}`
   }
   const missing = (NEEDS[f] ?? []).filter(n => !isOn(after, n))
   const alsoOn = CHAT_LABELS.map(([g]) => g).filter(g => g !== f && !isOn(before, g) && isOn(after, g))
@@ -110,8 +130,9 @@ export function switchedText(f: Feature, on: boolean, before: KitSettings, after
   if (f === 'agentRelay') return `${name} is on: your agents can now reach each other through Alfred. ${RELAY_WARNING}${also}`
   if (f === 'history' && o.historyReady === false) {
     const then = alsoOn.length ? ` Then ${alsoOn.map(labelOf).reduce(andList, '')} ${alsoOn.length > 1 ? 'work' : 'works'} too.` : ''
-    return `${name} is on. It needs one switch on your laptop first: open Terminal and type ${o.product} history.${then}`
+    return `${name} is on. ${OLD_CHATS_STEP(o.whatsappApp)}${then}`
   }
+  if (f === 'eaMode') return `${name} is on. ${EA_START}${also}`
   // the relay came on with another part (agent-to-agent switched on after it): the warning still comes
   return `${name} is on.${also}${alsoOn.includes('agentRelay') ? ` ${RELAY_WARNING}` : ''}`
 }

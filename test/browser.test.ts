@@ -5,7 +5,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { BANKING, chromeArgs, findChrome, isBanking, readChromeCookies, shortUrl, signInUrl, siteCount, summary } from '../src/lib/agent-chrome.ts'
 import { type BrowserControl, ASK_NO, BROWSER_OFF, COPYING, GETTING_READY, browserAskLine, browserWords, forgotText, importedText, readAsk, scriptBrowser } from '../src/lib/browser-control.ts'
@@ -131,10 +131,12 @@ test('its launchd file is made while the browser is on and taken away when it go
   const dir = tmp()
   const kit = join(dir, 'kit')
   mkdirSync(join(kit, 'home', '.claude', 'agents'), { recursive: true })
-  for (const f of ['CLAUDE.template.md', 'roundup-prompt.md', 'claude-skill.md']) writeFileSync(join(kit, 'home', f), readFileSync(new URL(`../home/${f}`, import.meta.url), 'utf8'))
+  // every rules template the product ships (CLAUDE.md's and the side files', scripts/kit-config.ts SIDE_RULES), and the rest
+  const homeFiles = readdirSync(new URL('../home/', import.meta.url)).filter(f => f.endsWith('.template.md')).concat(['roundup-prompt.md', 'claude-skill.md'])
+  for (const f of homeFiles) writeFileSync(join(kit, 'home', f), readFileSync(new URL(`../home/${f}`, import.meta.url), 'utf8'))
   mkdirSync(join(kit, 'home', 'topics'), { recursive: true })
   writeFileSync(join(kit, 'home', 'topics', 'INDEX.md'), '')
-  for (const a of ['builder.md', 'addon-builder.md']) writeFileSync(join(kit, 'home', '.claude', 'agents', a), '')
+  for (const a of ['builder.md', 'addon-builder.md', 'ea-sweep.md']) writeFileSync(join(kit, 'home', '.claude', 'agents', a), '')
   const c = { ...detect({ kit, state: join(dir, 'state'), browserPort: 4527 }), NODE_BIN: '/usr/bin/node' }
   const file = join(kit, 'launchd', 'local.alfred.browser.plist')
   writeFiles(c)

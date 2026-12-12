@@ -36,26 +36,32 @@ NODE=$(command -v node); [[ -x /opt/homebrew/opt/node@24/bin/node ]] && NODE=/op
 STAGE=$(mktemp -d)
 git archive --format=tar --prefix=$NAME-$V/ HEAD | tar -x -C $STAGE
 chmod +x $STAGE/$NAME-$V/bin/cli
+# the old-chats helper, prebuilt (both chips, signed ad hoc): nothing compiles on her Mac (fresh-Mac run, 12 Dec 2026)
+zsh $STAGE/$NAME-$V/scripts/history-helper.sh prebuild $STAGE/$NAME-$V/prebuilt || { print -u2 "the old-chats helper could not be built"; exit 1 }
 # the npm package, from the same files (no git history, an allowlist of what goes in)
 PATH=${NODE:h}:$PATH $NODE scripts/pack.ts $OUT --from $STAGE/$NAME-$V || { print -u2 "the npm package could not be made"; exit 1 }
 TGZ=$OUT/${${NPM#@}//\//-}-$V.tgz
+tar -tzf $TGZ | grep -qx 'package/prebuilt/wa-history-copy' || { print -u2 "the package has no prebuilt old-chats helper"; exit 1 }
 
 # the release's own tests, run the way each updater runs them on a person's Mac (a folder with no .git, packages from
 # npm ci --omit=dev): a release that fails them never goes out (0.1.1 did, and every Mac refused it)
-selftest() {  # selftest DIR LOG
+# The two layouts also run in two time zones: the npm package's in this Mac's own, the GitHub tarball's in UTC (like
+# the public repo's CI). Tests written on a Mac in India once passed here and failed on every Mac elsewhere, and every
+# one of those Macs refuses an update whose tests fail (12 Dec 2026).
+selftest() {  # selftest DIR LOG [TZ]
   (cd $1 && PATH=${NODE:h}:$PATH npm ci --omit=dev --no-audit --no-fund --loglevel=error >/dev/null \
-    && CLAUDE_WA_NO_CONFIG=1 ALFRED_PRIVATE_WORDS=${ALFRED_PRIVATE_WORDS:-} PATH=${NODE:h}:/usr/bin:/bin:/usr/sbin:/sbin $NODE --test --test-concurrency=1 'test/**/*.test.ts' > $2 2>&1)
+    && env ${3:+TZ=$3} CLAUDE_WA_NO_CONFIG=1 ALFRED_PRIVATE_WORDS=${ALFRED_PRIVATE_WORDS:-} PATH=${NODE:h}:/usr/bin:/bin:/usr/sbin:/sbin $NODE --test --test-concurrency=1 'test/**/*.test.ts' > $2 2>&1)
 }
 if [[ -z $SKIP_TESTS ]]; then
   CHECK=$(mktemp -d); tar -xzf $TGZ -C $CHECK
   cp $CHECK/package/runtime/package.json $CHECK/package/package.json; cp $CHECK/package/runtime/package-lock.json $CHECK/package/package-lock.json
   selftest $CHECK/package $OUT/selftest-npm.log || { print -u2 "the release's own tests failed in the npm package (see $OUT/selftest-npm.log): nothing published"; exit 1 }
   rm -rf $CHECK
-  print "the release's own tests pass in the npm package ($(grep -E '^ℹ pass' $OUT/selftest-npm.log))"
+  print "the release's own tests pass in the npm package, in this Mac's time zone, $(date +%Z) ($(grep -E '^ℹ pass' $OUT/selftest-npm.log))"
   CHECK=$(mktemp -d); cp -R $STAGE/$NAME-$V/. $CHECK/
-  selftest $CHECK $OUT/selftest.log || { print -u2 "the release's own tests failed in the GitHub tarball (see $OUT/selftest.log): nothing published"; exit 1 }
+  selftest $CHECK $OUT/selftest.log UTC || { print -u2 "the release's own tests failed in the GitHub tarball, in UTC (see $OUT/selftest.log): nothing published"; exit 1 }
   rm -rf $CHECK
-  print "the release's own tests pass in the GitHub tarball ($(grep -E '^ℹ pass' $OUT/selftest.log))"
+  print "the release's own tests pass in the GitHub tarball, in UTC ($(grep -E '^ℹ pass' $OUT/selftest.log))"
 fi
 COPYFILE_DISABLE=1 tar -czf $OUT/$NAME-$V.tar.gz -C $STAGE $NAME-$V
 (cd $OUT && shasum -a 256 $NAME-$V.tar.gz > $NAME-$V.tar.gz.sha256)

@@ -14,12 +14,13 @@
 // programs from `command -v`; launchd labels are local.<product name>.* unless changed.
 
 import { PRODUCT, RUN } from '../src/lib/product.ts'
+import { denyEntries } from '../src/lib/apps.ts'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, userInfo } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { type KitSettings, isOn, readSettings, renderRules, writeSettings, SETTINGS_FILE } from '../src/lib/features.ts'
+import { type Feature, type KitSettings, isOn, readSettings, renderRules, writeSettings, SETTINGS_FILE } from '../src/lib/features.ts'
 import { CONFIG_FILE_PATH, isMain } from '../src/lib/paths.ts'
 import { peopleLabel, peoplePlist } from '../src/lib/people-job.ts'
 import { addonsDirFor, loadAddons, rulesSection, syncSkills } from '../src/lib/addons.ts'
@@ -28,6 +29,10 @@ import { installSkill, removeSkill, renderSkill, skillNames, skillPath } from '.
 import { cliPath } from '../src/lib/product.ts'
 import { CODE_VERSION } from '../src/lib/features.ts'
 import { BROWSER_FILES, RESERVED_PORTS } from '../src/lib/agent-chrome.ts'
+import { MAIL_MATCHER, hookMatcher } from '../src/lib/email.ts'
+import { TOOLS } from '../src/channel.ts'
+/** Alfred's own channel tools by name (the guard leaves them alone), and old names scheduled tasks may still use. */
+export const OWN_TOOLS = [...TOOLS.map(t => t.name), 'draft_messages', 'show_draft', 'draft_status']
 import { createServer } from 'node:net'
 
 export const KIT = fileURLToPath(new URL('..', import.meta.url)).replace(/\/$/, '')
@@ -119,13 +124,18 @@ export function detect(o: { kit?: string; home?: string; state?: string; port?: 
   }
 }
 
-/** /opt/homebrew/Cellar/node@24/24.15.0/bin/node -> /opt/homebrew/opt/node@24/bin/node (when that exists) */
+/**
+ * /opt/homebrew/Cellar/node@24/24.15.0/bin/node -> /opt/homebrew/opt/node@24/bin/node (when that exists);
+ * <app>/node/node-v24.24.0-darwin-arm64/bin/node (Alfred's own Node from nodejs.org) -> <app>/node/current/bin/node
+ */
 export function stableNode(execPath: string, exists: (p: string) => boolean = existsSync): string {
   const m = execPath.match(/^(.*)\/Cellar\/([^/]+)\/[^/]+\/bin\/node$/)
   if (m) {
     const opt = `${m[1]}/opt/${m[2]}/bin/node`
     if (exists(opt)) return opt
   }
+  const own = execPath.match(/^(.*\/node)\/node-v[0-9.]+-darwin-(arm64|x64)\/bin\/node$/)
+  if (own && exists(`${own[1]}/current/bin/node`)) return `${own[1]}/current/bin/node`
   return execPath
 }
 
@@ -270,6 +280,20 @@ ${log(component === 'bridge' ? 'bridge.log' : 'session.log')}
 }
 
 /**
+ * Rules files the session reads only when needed, each made from home/<name>.template.md while its part is on.
+ * CLAUDE.md names each one at the moment it is needed ("read `groups.md` in this folder first"), with the rules that
+ * must hold before then; the how-to lives here. Why: Claude Code warns about a CLAUDE.md over ~40k characters, and with
+ * every part on it had reached ~52k (the sync release, 12 Dec 2026). test/kit.test.ts holds it under 40k.
+ */
+export const SIDE_RULES: [Feature, string][] = [
+  ['eaMode', 'ea-prompt.md'], ['memory', 'learning.md'],
+  ['sendChecks', 'groups.md'], ['headsUp', 'brief-areas.md'], ['people', 'people-notes.md'], ['talkForMe', 'talk-for-me.md'],
+  ['addons', 'addons.md'], ['freshChat', 'notebook.md'],
+]
+/** The product's words in the rules that differ per Mac: the add-ons folder and the add-on check command. */
+export const fillRules = (text: string, addonsDir: string, addonCheck: string): string => text.replaceAll('{{ADDONS_DIR}}', addonsDir).replaceAll('{{ADDON_CHECK}}', addonCheck)
+
+/**
  * The session's own settings: deny rules that keep the WhatsApp login, the two tokens, the bridge's queue
  * and its port out of the session's reach, even with permission prompts off (deny rules still apply then).
  * Nothing in the state folder may be changed by the session, and no shell command may touch it; only the
@@ -281,22 +305,32 @@ export function sessionSettings(c: KitConfig): string {
   const p = state.startsWith(homedir() + '/') ? '~' + state.slice(homedir().length) : '/' + state // "//abs" = an absolute path in a rule
   const tail = state.split('/').filter(Boolean).slice(-2).join('/') // e.g. .alfred/state
   // The kit's own code and settings: the session must not change what runs it (or its own deny rules).
-  // Its notebook (home/topics) and the heads-up prompt (home/roundup-prompt.md) stay editable.
+  // Its notebook (home/topics), the heads-up prompt (home/roundup-prompt.md), and what he likes (home/preferences.md,
+  // home/guides/) stay editable. EA mode's rules (ea-prompt.md: never pay, send checks only) are the product's.
   const kit = '/' + c.KIT_DIR
   const kitFiles = ['src/**', 'scripts/**', 'test/**', 'launchd/**', 'setup.sh', 'config.env', 'package.json', 'package-lock.json',
-    'home/settings.json', 'home/mcp-whatsapp.json', 'home/session.conf', 'home/CLAUDE.md', 'home/CLAUDE.template.md', 'bin/**', 'product.json']
+    'home/settings.json', 'home/mcp-whatsapp.json', 'home/session.conf', 'home/CLAUDE.md', 'home/CLAUDE.template.md',
+    ...SIDE_RULES.flatMap(([, f]) => [`home/${f}`, `home/${f.replace(/\.md$/, '.template.md')}`]), 'bin/**', 'product.json']
   // The session's own folder outside the kit (the installed product): what is made for it stays out of its reach too.
   const homeDir = c.HOME_DIR && c.HOME_DIR !== join(c.KIT_DIR, 'home') ? '/' + c.HOME_DIR : ''
-  const homeFiles = homeDir ? ['settings.json', 'mcp-whatsapp.json', 'session.conf', 'CLAUDE.md', 'CLAUDE.local.md', '.claude/**'].map(f => `Edit(${homeDir}/${f})`) : []
+  const homeFiles = homeDir ? ['settings.json', 'mcp-whatsapp.json', 'session.conf', 'CLAUDE.md', 'CLAUDE.local.md', ...SIDE_RULES.map(([, f]) => f), 'signin.md', '.claude/**'].map(f => `Edit(${homeDir}/${f})`) : []
   // The installed product: every version, the link to the one in use, the settings, the helper, the launchd files.
   const app = c.APP_DIR ? '/' + c.APP_DIR : ''
-  const appFiles = app ? ['versions/**', 'current/**', 'previous/**', 'config.env', 'bin/**', 'launchd/**', 'install-state.json'].map(f => `Edit(${app}/${f})`) : []
+  const appFiles = app ? ['versions/**', 'current/**', 'previous/**', 'config.env', 'bin/**', 'launchd/**', 'install-state.json', 'no-apple-tools/**', 'node/**'].map(f => `Edit(${app}/${f})`) : []
   return JSON.stringify({
     // The session is driven from WhatsApp, not claude.ai: no Remote Control at its start (his own setting may
     // turn it on for his other sessions; with a token it fails anyway).
     remoteControlAtStartup: false,
-    // the product's skill in his own Claude Code (claude-skill.ts) is for his other chats: this session is the product
-    skillOverrides: Object.fromEntries(skillNames().map(n => [n, 'off'])),
+    // apps from her Claude account she hasn't kept (src/lib/apps.ts): never loaded in this session. run-session.sh
+    // scans the account and rewrites this list before every start, so a connector added since is off too.
+    ...(denyEntries(state).length ? { deniedMcpServers: denyEntries(state) } : {}),
+    // the product's skill in his own Claude Code (claude-skill.ts) is for his other chats: this session is the product.
+    // Vault's own skill (its installer puts one in his Claude Code) is off here too: this session reaches Vault only
+    // through its `vault` tool, which keeps banking sites out and logs every use (src/lib/vault.ts).
+    skillOverrides: Object.fromEntries([...skillNames(), 'vault'].map(n => [n, 'off'])),
+    // Email: every call to a mail tool passes the guard first, also with permission prompts off (measured 12 Dec 2026
+    // on Claude Code 2.1.345). Only Gmail's send_message goes, and only as the email he said yes to (scripts/mail-guard.ts).
+    hooks: mailHooks(c),
     permissions: {
       deny: [
         `Read(${p}/session/**)`,
@@ -323,10 +357,59 @@ export function sessionSettings(c: KitConfig): string {
         'Bash(*CLAUDE_CODE_OAUTH_TOKEN*)',
         'Bash(*whiskeysockets*)',
         'Bash(*useMultiFileAuthState*)',
+        // Vault: through the `vault` tool only (banking sites refused there, every use logged); never its command,
+        // its folders or its socket, and never its owner commands (they ask for his Mac password)
+        ...VAULT_DENY,
+        // the email guard holds the bridge's key: the session never runs it itself
+        'Bash(*mail-guard*)',
+        ...REENTRY_DENY,
       ],
     },
   }, null, 2) + '\n'
 }
+
+/** Vault's command, folders and socket, for the session's shell: it uses the `vault` tool instead. */
+export const VAULT_DENY = [
+  'Bash(vault *)', 'Bash(vault)', 'Bash(*/bin/vault*)', 'Bash(*AgentVault*)', 'Bash(*vault-root*)', 'Bash(*gateway.sock*)',
+  'Bash(*&& vault *)', 'Bash(*; vault *)', 'Bash(*;vault *)', 'Bash(*| vault *)', 'Bash(*|vault *)', 'Bash(*$(vault *)', 'Bash(*`vault *)',
+  'Bash(*sudo *vault*)', 'Bash(*vault-install*)', 'Bash(*vault.ts*)', 'Bash(*cli vault*)', 'Bash(* vault install*)',
+  'Bash(*env vault*)', 'Bash(*command vault*)', 'Bash(*exec vault*)', 'Bash(*/Library/Agent*)', 'Bash(*nc -U*)', 'Bash(*socat*)', 'Bash(*.sock*)',
+]
+
+/**
+ * Another Claude or Codex started from the session's shell would have his connectors without the session's guard (no
+ * hook there): a way around his yes (review, 12 Dec 2026). The session's helpers are Agent-tool helpers, not these.
+ */
+export const REENTRY_DENY = [
+  // `claude mcp list` stays (add-ons check his connections with it): only a Claude that would run a prompt
+  'Bash(*claude -p*)', 'Bash(*claude --print*)', 'Bash(*claude * -p*)', 'Bash(*claude * --print*)', 'Bash(*claude*--dangerously*)', 'Bash(*claude*--permission-mode*)',
+  'Bash(ccd *)', 'Bash(*/ccd *)', 'Bash(*&& ccd *)', 'Bash(*; ccd *)',
+  'Bash(*codex exec*)', 'Bash(*codex e *)', 'Bash(*codex*--full-auto*)', 'Bash(*codex*--dangerously*)',
+]
+
+/** A word for the shell, quoted (paths with spaces). */
+const sh = (s: string) => `'${String(s).replace(/'/g, `'\\''`)}'`
+
+/**
+ * The session's hooks: the guard before and after every connector tool (any MCP tool but Alfred's own channel and its
+ * browser: Claude's Gmail connector is mcp__claude_ai_Gmail__*, Slack mcp__claude_ai_Slack__*). Always there, whatever is
+ * switched on, and whatever apps he lets Alfred use: reads go untouched, every change waits for his yes to the exact
+ * call, an email only through email_check (with email off, every send is refused).
+ */
+export function mailHooks(c: KitConfig): Record<string, unknown> {
+  const run = (mode: string) => ({
+    type: 'command',
+    command: `CLAUDE_WA_STATE=${sh(c.CLAUDE_WA_STATE)} CLAUDE_WA_PORT=${sh(c.CLAUDE_WA_PORT)} ${sh(c.NODE_BIN || 'node')} ${sh(join(c.KIT_DIR, 'scripts', 'mail-guard.ts'))} ${mode}`,
+    timeout: 30,
+  })
+  const matcher = hookMatcher(OWN_TOOLS)
+  return {
+    PreToolUse: [{ matcher, hooks: [run('pre')] }],
+    PostToolUse: [{ matcher, hooks: [run('post')] }],
+    PostToolUseFailure: [{ matcher, hooks: [run('post')] }],
+  }
+}
+export { MAIL_MATCHER }
 
 /**
  * How the session starts the WhatsApp channel (the channel finds the bridge through these two values).
@@ -387,7 +470,8 @@ export function writeFiles(c: KitConfig): string[] {
   // Build your own feature: the add-ons he said yes to add their rules to CLAUDE.md and their skills to the session's
   // skills; one that is broken or changed since his yes is left out (the bridge tells him). Never stops the rest.
   const addonsDir = addonsDirFor(c.CLAUDE_WA_STATE)
-  let rules = renderRules(readFileSync(join(shipped, 'CLAUDE.template.md'), 'utf8'), s).replaceAll('{{ADDONS_DIR}}', addonsDir).replaceAll('{{ADDON_CHECK}}', `${c.NODE_BIN} ${join(c.KIT_DIR, 'scripts', 'addons.ts')} check`)
+  const addonCheck = `${c.NODE_BIN} ${join(c.KIT_DIR, 'scripts', 'addons.ts')} check`
+  let rules = fillRules(renderRules(readFileSync(join(shipped, 'CLAUDE.template.md'), 'utf8'), s), addonsDir, addonCheck)
   let addonsOn: ReturnType<typeof loadAddons>['on'] = []
   if (isOn(s, 'addons')) {
     try { addonsOn = loadAddons(addonsDir, c.CLAUDE_WA_STATE).on } catch { addonsOn = [] }
@@ -400,12 +484,21 @@ export function writeFiles(c: KitConfig): string[] {
     [join(home, 'CLAUDE.md'), rules],
     [join(home, 'session.conf'), sessionConf(s)],
   ]
+  // Long rules a part reads only when needed (CLAUDE.md points at them: SIDE_RULES). Made from the product's templates at
+  // every update and switch, like CLAUDE.md (only what is on is in them); none while their part is off, so nothing can
+  // follow them then.
+  for (const [part, file] of SIDE_RULES) {
+    if (isOn(s, part)) out.push([join(home, file), fillRules(renderRules(readFileSync(join(shipped, file.replace(/\.md$/, '.template.md')), 'utf8'), s), addonsDir, addonCheck)])
+    else rmSync(join(home, file), { force: true })
+  }
   if (home !== shipped) {
     // The session's own folder lives outside the version folders: the helper definitions are ours and follow
-    // every update; the heads-up prompt and the notebook are his, so they are only put there the first time.
-    for (const agent of ['builder.md', 'addon-builder.md']) out.push([join(home, '.claude', 'agents', agent), readFileSync(join(shipped, '.claude', 'agents', agent), 'utf8')])
+    // every update; the heads-up prompt, the notebook and what he likes (preferences, job guides) are his, so they are
+    // only put there the first time.
+    for (const agent of ['builder.md', 'addon-builder.md', 'ea-sweep.md']) out.push([join(home, '.claude', 'agents', agent), readFileSync(join(shipped, '.claude', 'agents', agent), 'utf8')])
     mkdirSync(join(home, '.claude', 'agents'), { recursive: true })
-    for (const f of ['roundup-prompt.md', join('topics', 'INDEX.md')]) {
+    mkdirSync(join(home, 'guides'), { recursive: true })
+    for (const f of ['roundup-prompt.md', join('topics', 'INDEX.md'), 'preferences.md', join('guides', 'INDEX.md')]) {
       if (!existsSync(join(home, f))) writeFileSync(join(home, f), readFileSync(join(shipped, f), 'utf8'))
     }
   }
@@ -434,7 +527,7 @@ export function claudeSkill(c: KitConfig, s: KitSettings): string[] {
     const short = (p: string) => (p.startsWith(home + '/') ? '~' + p.slice(home.length) : p)
     // Alfred's A2A address and its token's file (the bridge's port + 2: src/lib/a2a-gateway.ts)
     const a2a = { url: `http://127.0.0.1:${Number(c.CLAUDE_WA_PORT) + 2}`, tokenFile: short(join(c.CLAUDE_WA_STATE, 'a2a-token')) }
-    const o = { cli: cliPath(c.APP_DIR, home), version: CODE_VERSION, appDir: short(c.APP_DIR), a2a }
+    const o = { cli: cliPath(c.APP_DIR, home), version: CODE_VERSION, appDir: short(c.APP_DIR), a2a, home: short(c.HOME_DIR || join(c.APP_DIR, 'home')) }
     const r = installSkill(c.CLAUDE_CONFIG_DIR, name => renderSkill(template, s, { ...o, name }), c.CLAUDE_WA_STATE)
     if (r.theirs.length) console.error(`kit-config: a skill of theirs is called ${r.theirs.join(' and ')}; it is left as it is${r.path ? '' : ', so the product\'s own skill was not added'}`)
     return r.changed && r.path ? [r.path] : []

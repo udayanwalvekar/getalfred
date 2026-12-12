@@ -14,6 +14,8 @@ import { HEADS_UP_LABEL } from '../scripts/heads-up.ts'
 import { SELF_JID, selfMsg, startBridge, tick, tmp, until } from './helpers.ts'
 
 const TEMPLATE = readFileSync(new URL('../home/CLAUDE.template.md', import.meta.url), 'utf8')
+/** groups.md: group intro and group admin, read when he asks for either (the rules trim, 12 Dec 2026, moved them out of CLAUDE.md) */
+const GROUPS = readFileSync(new URL('../home/groups.template.md', import.meta.url), 'utf8')
 const FAST = { burstMs: 30, slowMs: 120, steerWaitMs: 80, holdMaxMs: 150, pumpMs: 20, progressMs: 60_000, stopAgainMs: 60_000, boardTickMs: 3_600_000, unknownHoldMs: 150, interruptRetryMs: 100, hardStopSettleMs: 20, verdictWaitMs: 200, talkGapMs: 0, maxQuietLines: 2, remindTickMs: 3_600_000, taskSettleMs: 60 }
 const off = (...fs: Feature[]): KitSettings => ({ ...DEFAULTS, features: { ...DEFAULTS.features, ...Object.fromEntries(fs.map(f => [f, false])) } })
 const names = (s: KitSettings) => toolsFor(s).map(t => t.name)
@@ -34,10 +36,15 @@ test('group intro reads before it writes (30 Nov 2026): his chat with each, thei
   for (const [label, s] of [['people notes off', noPeople], ['people notes on', people]] as const) {
     // CLAUDE.md only: the channel instructions stay under what Claude Code keeps of them (test/channel.test.ts)
     assert.doesNotMatch(instructions(true, s), /Group intro/, `${label}: not in the channel instructions`)
-    const g = groupPart(renderRules(TEMPLATE, s), /- \*\*Group intro: a new group/)
-    const at = `CLAUDE.md, ${label}`
+    // CLAUDE.md: the ask names groups.md, read first, and keeps his own intros in front of the session (the import)
+    const rules = renderRules(TEMPLATE, s)
+    const ptr = groupPart(rules, /- \*\*Group intro: a new group/)
+    assert.match(ptr, /read `groups\.md` in this folder first, every time, and follow its steps in order/, `CLAUDE.md, ${label}: points at the steps`)
+    assert.match(rules, /A few of his own recent intros, read from his WhatsApp when this chat started \(`intros\.md` in this folder\), are the model for the message:\n\n@intros\.md\n\n/, `CLAUDE.md, ${label}: the import on a line of its own`)
+    const g = groupPart(renderRules(GROUPS, s), /- \*\*Group intro: a new group/)
+    const at = `groups.md, ${label}`
     // the order: find each chat, read, his intros, ask only what is missing, write like his, then the one check
-    const order = ['list_chats', 'read_chat', 'Gmail', '\n' + '@' + 'intros.md\n', 'do not ask him anything', "What's the context for", 'Work or personal?', 'his intros from step 3', 'Letting you folks take this ahead', '"Lena, please meet Sam." with who Sam is', 'Work:', 'Personal:', 'A group with them that he already has', 'only item is the group']
+    const order = ['list_chats', 'read_chat', 'Gmail', 'are in your CLAUDE.md under "Group intro"', 'do not ask him anything', "What's the context for", 'Work or personal?', 'his intros from step 3', 'Letting you folks take this ahead', '"Lena, please meet Sam." with who Sam is', 'Work:', 'Personal:', 'A group with them that he already has', 'only item is the group']
     let last = -1
     for (const w of order) {
       const k = g.indexOf(w)
@@ -53,7 +60,7 @@ test('group intro reads before it writes (30 Nov 2026): his chat with each, thei
     assert.match(g, /No intro words in that message/, `${at}: the question carries no words meant for them (the first time he sees those is the check)`)
     assert.doesNotMatch(g, /Skip the question only when his ask/, `${at}: the old ask-by-default rule is gone`)
     // his words: "see how I introduce, and then do that": his own intros pulled in from intros.md, the search only without them
-    assert.match(g, /a few of his own recent intros, read from his WhatsApp when this chat started \(`intros\.md` in this folder\):\n\n@intros\.md\n\n/, `${at}: the import on a line of its own`)
+    assert.match(g, /a few of his own recent intros, read from his WhatsApp when this chat started, are in your CLAUDE\.md under "Group intro" \(from `intros\.md` in this folder; read that file if they are not in front of you\)\./, `${at}: his intros, from the import in CLAUDE.md`)
     assert.match(g, /They are the model for the message: write the new one in their shape, words, casing and length, even when the reason to meet is obvious\. Never reuse their names, facts or group names\./, at)
     assert.match(g, /put your draft next to them: the same greeting, the same way of pairing people .*If it does not read like one of his, rewrite it\./, `${at}: the live run wrote its own words with his intros right there`)
     assert.match(g, /If `intros\.md` shows none, `search_messages` with kind "group" for "please meet"/, at)
@@ -90,6 +97,7 @@ test('group intro reads before it writes (30 Nov 2026): his chat with each, thei
   for (const s of [DEFAULTS, people]) {
     assert.doesNotMatch(instructions(true, s), /Intro messages are bare|no roles or pitch recap/)
     assert.doesNotMatch(renderRules(TEMPLATE, s), /Intro messages are bare|no roles or pitch recap/)
+    assert.doesNotMatch(renderRules(GROUPS, s), /Intro messages are bare|no roles or pitch recap/)
   }
   // the tool itself points at the order
   const tool = toolsFor(DEFAULTS).find(t => t.name === 'send_check') as any
@@ -197,7 +205,13 @@ const toSelf = (sock: any) => sock.toSelf().map((m: any) => m.content.text as st
 function updatedTo(dir: string, version = ALL_ON_RELEASE, text = NEWS) { writeFileSync(join(dir, 'whats-new.json'), JSON.stringify({ version, text })) }
 
 test('0.6.1: an install from before gets every part on at its first start, hears it once in the update\'s line, and a later "turn off" sticks', async () => {
-  assert.equal(CODE_VERSION, ALL_ON_RELEASE, 'this is the release that tells him')
+  // the release that tells him is this one or an earlier one (a later version still carries the switch-on, and its line,
+  // for an install that skips it): never one still to come. Pinning it to this version failed every version bump.
+  const parts = (v: string) => v.split(/[.+-]/).slice(0, 3).map(Number)
+  const [code, release] = [parts(CODE_VERSION), parts(ALL_ON_RELEASE)]
+  assert.ok(code.length === 3 && release.length === 3 && [...code, ...release].every(Number.isInteger), `versions ${CODE_VERSION} and ${ALL_ON_RELEASE}`)
+  const cmp = code.map((x, i) => Math.sign(x - release[i]!)).find(s => s !== 0) ?? 0
+  assert.ok(cmp >= 0, `ALL_ON_RELEASE ${ALL_ON_RELEASE} is not out yet: this code is ${CODE_VERSION}`)
   assert.equal(allOnLine(), 'Everything in Alfred is now switched on for you, including people notes and Talk for me. People notes read your chats tonight, which uses part of your Claude plan. Type settings to see it all, or say turn off people notes.', 'the line is WHATSNEW.md\'s')
   assert.equal(NEWS, `${NEWS_ALL_ON}\n• ${browserAskLine()}`)
   const dir = tmp()
@@ -341,6 +355,8 @@ test('group intro: on by default (nothing happens without his yes), needs send c
   assert.ok(tool(s).inputSchema.properties.items.items.properties.messages, 'the rest of send_check is as before')
   assert.doesNotMatch(instructions(true, s), /Group intro/)
   assert.doesNotMatch(renderRules(TEMPLATE, s), /Group intro|new group/i)
+  assert.doesNotMatch(renderRules(GROUPS, s), /Group intro|new group|introduce/i, 'groups.md too (still written for group admin)')
+  assert.match(renderRules(GROUPS, s), /^# Groups: changes to a group he is in$/m)
   assert.match(TOOLS.find(t => t.name === 'set_feature')!.description, /groupIntro \(group intro/)
   const b = await startBridge({ deps: { features: s } })
   try {

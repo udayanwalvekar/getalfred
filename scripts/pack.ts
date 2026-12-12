@@ -25,6 +25,8 @@ const ROOT = new URL('..', import.meta.url).pathname.replace(/\/$/, '')
 
 export const FILES = [
   'bin/', 'src/', 'scripts/', 'home/', 'assets/', 'test/', 'installer/install.sh.in', 'product.json', 'WHATSNEW.md', 'runtime/',
+  // the old-chats helper, built by the release (scripts/history-helper.sh prebuild): nothing compiles on her Mac
+  'prebuilt/',
   // the page Claude reads when someone pastes the install prompt (product.json "setup" redirects to
   // https://unpkg.com/<package>/SETUP.md, the newest version's)
   'SETUP.md',

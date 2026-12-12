@@ -115,7 +115,12 @@ export class FakeSock implements SockLike {
   readBackFails = false
   /** the group's info lists these members (phone jid -> private id) by private id only, with no phone number */
   listedByLid = new Map<string, string>()
-  signalRepository = { lidMapping: { getPNForLID: async (lid: string) => this.lidToPhone.get(lid) ?? null } }
+  /** phone numbers the link knows the private id of (group admin: groups often list people by private id only) */
+  phoneToLid = new Map<string, string>()
+  signalRepository = { lidMapping: {
+    getPNForLID: async (lid: string) => this.lidToPhone.get(lid) ?? null,
+    getLIDForPN: async (pn: string) => this.phoneToLid.get(pn) ?? null,
+  } }
   async groupCreate(subject: string, participants: string[]) {
     if (this.groupHangs) await new Promise(() => {})
     if (this.groupRefused) throw Object.assign(new Error('not-authorized'), { isBoom: true, data: this.groupRefused })
@@ -126,10 +131,76 @@ export class FakeSock implements SockLike {
     return { id, participants: [{ id: SELF_JID }, ...participants.map(p => ({ id: p }))] }
   }
   async groupMetadata(id: string) {
+    const known = this.groupInfo.get(id)
+    if (known) {
+      if (this.infoFails) throw new Error('item-not-found')
+      return { id, subject: known.subject, desc: known.desc, restrict: known.restrict, memberAddMode: known.memberAddMode, joinApprovalMode: known.joinApprovalMode, participants: known.participants.map(p => ({ ...p })) }
+    }
     if (this.readBackFails) throw new Error('item-not-found')
     const g = this.groups.find(x => x.id === id)!
-    return { id, participants: [{ id: SELF_JID }, ...g.participants.filter(p => !this.cannotAdd.has(p)).map(p => ({ id: this.listedByLid.get(p) ?? p }))] }
+    return { id, participants: [{ id: SELF_JID, admin: 'superadmin' }, ...g.participants.filter(p => !this.cannotAdd.has(p)).map(p => ({ id: this.listedByLid.get(p) ?? p, admin: null }))] }
   }
+  // ---- group admin: groups that already exist, the way WhatsApp answers changes to them ----
+  /** groups he is in, as WhatsApp lists them (participants with admin = 'admin' | 'superadmin' | null) */
+  groupInfo = new Map<string, { subject: string; desc?: string; restrict?: boolean; memberAddMode?: boolean; joinApprovalMode?: boolean; participants: { id: string; phoneNumber?: string; lid?: string; admin?: string | null }[] }>()
+  /** the group's info can't be read */
+  infoFails = false
+  /** every add / remove / promote / demote call, as made */
+  participantCalls: { jid: string; participants: string[]; action: string }[] = []
+  /** WhatsApp answers this code for this person (403 on add = their privacy settings) */
+  participantRefused = new Map<string, string>()
+  /** the change is made but the answer is lost (Baileys' query times out quietly) */
+  participantAnswerLost = false
+  /** a clear no for the whole call (an error node's code) */
+  participantCallRefused: number | null = null
+  /** WhatsApp answers for this person under another id (asked jid -> the id in the answer) */
+  answerAs = new Map<string, string>()
+  /** the call takes this long (its answer comes after the bridge stopped waiting; the change is made at the end) */
+  participantDelayMs = 0
+  /** renames, descriptions and leaves, as made */
+  groupChanges: { jid: string; what: string; value?: string }[] = []
+  /** a clear no to a rename, a description or a leave */
+  changeRefused: number | null = null
+  /** a rename, description or leave is made but the answer is lost */
+  changeAnswerLost = false
+  /** called right after a rename, description or leave is made (e.g. the group can't be read any more) */
+  afterChange: (() => void) | null = null
+  async groupParticipantsUpdate(jid: string, participants: string[], action: string) {
+    this.participantCalls.push({ jid, participants, action })
+    if (this.participantDelayMs) await new Promise(r => setTimeout(r, this.participantDelayMs))
+    if (this.participantCallRefused) throw Object.assign(new Error('forbidden'), { isBoom: true, data: this.participantCallRefused })
+    const known = this.groupInfo.get(jid)
+    const meAdmin = !!known?.participants.some(x => x.id === SELF_JID && (x.admin === 'admin' || x.admin === 'superadmin'))
+    const out = participants.map(p => {
+      const st = this.participantRefused.get(p)
+      if (st) return { status: st, jid: this.answerAs.get(p) ?? p }
+      // a group that approves new members: an add by someone who is not an admin is a request ("200", nobody added yet)
+      if (known?.joinApprovalMode && action === 'add' && !meAdmin) return { status: '200', jid: this.answerAs.get(p) ?? p }
+      if (known) {
+        const at = known.participants.findIndex(x => x.id === p)
+        if (action === 'promote' && at >= 0) known.participants[at]!.admin = 'admin'
+        if (action === 'demote' && at >= 0) known.participants[at]!.admin = null
+        if (action === 'remove' && at >= 0) known.participants.splice(at, 1)
+        if (action === 'add' && at < 0) known.participants.push({ id: p, admin: null })
+      }
+      return { status: '200', jid: this.answerAs.get(p) ?? p }
+    })
+    if (this.participantAnswerLost) throw Object.assign(new Error('Timed Out'), { isBoom: true })
+    return out
+  }
+  private groupChange(jid: string, what: string, value: string | undefined, apply: () => void) {
+    if (this.changeRefused) throw Object.assign(new Error('not-authorized'), { isBoom: true, data: this.changeRefused })
+    this.groupChanges.push({ jid, what, ...(value !== undefined ? { value } : {}) })
+    apply()
+    this.afterChange?.()
+    if (this.changeAnswerLost) throw Object.assign(new Error('Timed Out'), { isBoom: true })
+  }
+  async groupUpdateSubject(jid: string, subject: string) { this.groupChange(jid, 'subject', subject, () => { const g = this.groupInfo.get(jid); if (g) g.subject = subject }) }
+  async groupUpdateDescription(jid: string, description?: string) { this.groupChange(jid, 'description', description, () => { const g = this.groupInfo.get(jid); if (g) g.desc = description }) }
+  async groupLeave(jid: string) { this.groupChange(jid, 'leave', undefined, () => { const g = this.groupInfo.get(jid); if (g) g.participants = g.participants.filter(p => p.id !== SELF_JID) }) }
+  /** the group's invite code (null = WhatsApp says he may not have it: not an admin) */
+  inviteCode: string | null = 'AbCdEf123456'
+  async groupInviteCode(jid: string) { if (!this.inviteCode) throw Object.assign(new Error('not-authorized'), { isBoom: true, data: 401 }); return this.groupInfo.has(jid) ? this.inviteCode : undefined }
   async groupFetchAllParticipating() {
     const now = Math.floor(Date.now() / 1000)
     return Object.fromEntries(this.groups.map(g => [g.id, { id: g.id, subject: g.subject, creation: now, owner: SELF_JID }]))

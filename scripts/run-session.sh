@@ -77,8 +77,70 @@ cd $HOMEDIR || exit 1
 # The chat id lets the watchdog read this session's own chat file for a usage limit.
 ccd_line=$(CLAUDE_WA_STATE=$CLAUDE_WA_STATE CLAUDE_WA_CONFIG=$CONF ${NODE_BIN:-node} $ROOT/scripts/ccd.ts session ${CLAUDE_CODE_OAUTH_TOKEN:+--own-token} 2>/dev/null)
 ccd_parts=("${(@ps:\t:)ccd_line}")
+# Every session's chat id is noted (ccd or not), so the watchdog can read this session's own chat file for a usage
+# limit or a lapsed login and tell her (src/lib/claude-blocked.ts) instead of leaving her with silence.
+note_chat() { [[ -n $CLAUDE_WA_STATE ]] && print -r -- "{\"sessionId\":\"$1\",\"at\":$(( $(date +%s) * 1000 ))}" > $CLAUDE_WA_STATE/session-chat.json.tmp && mv -f $CLAUDE_WA_STATE/session-chat.json.tmp $CLAUDE_WA_STATE/session-chat.json }
+# Apps from her Claude account (claude.ai connectors): only the ones she keeps load here (src/lib/apps.ts). The account
+# is scanned now, with the account this session uses, and every other connector, a new one too, goes into this
+# session's deny list before it starts. Anything short of a good scan written into the settings (a failed or empty
+# scan, an unwritable file) = no connector at all in this session (fail closed). A session on ccd's accounts or a
+# saved token gets none anyway (Claude Code loads connectors only on a claude.ai login): nothing to scan, none loaded.
+# The session's name carries the new stamp, so the watchdog's check agrees.
+if [[ ${#ccd_parts} == 3 && ${ccd_parts[1]} == /* ]]; then apps_src=ccd
+elif [[ -n $CLAUDE_CODE_OAUTH_TOKEN ]]; then apps_src=token
+else apps_src=login; fi
+[[ $CLAUDE_WA_APPS_SOURCE == (login|token|ccd) ]] && apps_src=$CLAUDE_WA_APPS_SOURCE   # proofs only: a sandbox on a made-up token playing a claude.ai login
+apps_out=$(CLAUDE_WA_STATE=$CLAUDE_WA_STATE CLAUDE_WA_CLAUDE_BIN=$CLAUDE ${NODE_BIN:-node} $ROOT/scripts/apps.ts refresh $HOMEDIR/settings.json --source $apps_src --session-env 2>/dev/null)
+[[ $apps_src == login && $apps_out == *'"ok":true'* && $apps_out == *'"applied":true'* ]] || export ENABLE_CLAUDEAI_MCP_SERVERS=false
+# NB-5 (fresh-Mac run): on a saved sign-in the session offered "connect Gmail to your Claude Code", which can never work
+# there. It reads how it is signed in now (CLAUDE.md pulls in signin.md), and says the one fix that does.
+NAME_TITLE=$(/usr/bin/plutil -extract title raw -o - $ROOT/product.json 2>/dev/null)
+if [[ $apps_src == token && -s $TOKEN_FILE ]]; then
+  print -r -- "You run on a saved Claude sign-in (a token), not his own Claude login. Apps from his Claude account (Gmail, Calendar, Drive …) can never load on it: never offer to connect one to Claude or Claude Code, it can't work here. When he asks for email, calendar or Drive, say in one line: \"Email and calendar need Claude signed in the normal way on your Mac. At your Mac, open the Claude app and say: switch ${NAME_TITLE:-Alfred} to my Claude login.\" Never his mail in a browser: Google's own pages never go in one." > $HOMEDIR/signin.md
+elif [[ $apps_src != login ]]; then
+  print -r -- "You run on a saved Claude account (through ccd or a key kept on this Mac), not his own Claude login. Apps from his Claude account (Gmail, Calendar, Drive …) can never load on it: never offer to connect one to Claude or Claude Code. When he asks for email, calendar or Drive, say in one line that apps from his Claude account don't load with the sign-in you use on this Mac. Never his mail in a browser: Google's own pages never go in one." > $HOMEDIR/signin.md
+elif [[ $apps_src == login ]]; then
+  print -r -- "You run on his own Claude login. Apps from his Claude account (Gmail, Calendar, Drive …) load here only as he chose: he can say \"which apps can you use?\" or \"let ${NAME_TITLE:-Alfred} use Slack\"." > $HOMEDIR/signin.md
+fi
+# NB-8: his Desktop, Documents and Downloads. Asked for at setup (`<name> files`); if not all allowed, the session warns
+# him before its first look there, so three windows naming "tmux" are never a surprise on a Mac nobody is at.
+files=$(<$CLAUDE_WA_STATE/files.json 2>/dev/null)
+if [[ $files == *'"Desktop":"ok"'* && $files == *'"Documents":"ok"'* && $files == *'"Downloads":"ok"'* ]]; then
+  print -r -- "His Desktop, Documents and Downloads folders are open to you (he allowed them at setup)." >> $HOMEDIR/signin.md
+else
+  print -r -- "His Desktop, Documents and Downloads may not be open to you yet (unless he allowed them after setup): his Mac asks him once per folder, in a window naming \"tmux\" (that's you). Before your first look into one of them in this chat, send him one line first: \"Your Mac will ask whether 'tmux' may open your Desktop, Documents and Downloads. That's me: click Allow.\" If he says he isn't at his Mac, don't look: ask him to say it again when he is, or to send the file from WhatsApp for Mac. Never wait minutes on a folder that doesn't answer: stop, and tell him in one line." >> $HOMEDIR/signin.md
+fi
+TAG=$(${NODE_BIN:-node} $ROOT/scripts/features.ts tag 2>/dev/null)
+[[ $TAG =~ '^[0-9a-f]{6}$' ]] || TAG=000000
+args[$(( ${args[(i)-n]} + 1 ))]=WhatsApp-$TAG   # the value after -n, wherever it is in the list
+# No Apple command line tools on this Mac: git, python3 and the rest are stand-ins that open Apple's install window,
+# on a Mac nobody may be at. An invalid DEVELOPER_DIR makes them fail at once with an error the session can read.
+# And a stand-in for each of those tools first on the PATH (the fresh-Mac run saw the session's own `python3` open
+# Apple's window), saying in one line why it can't run. Apple's tools need ~19 GB free, so many Macs never get them.
+# Claude Code's Bash tool builds its PATH from a login shell, where macOS's path_helper puts /usr/bin first again, so
+# the stand-ins also go in through CLAUDE_ENV_FILE, which Claude Code runs before each Bash command (its docs).
+if ! ${CLAUDE_WA_XCODE_SELECT:-/usr/bin/xcode-select} -p >/dev/null 2>&1; then   # (the variable: tests only)
+  export DEVELOPER_DIR=/nonexistent-apple-command-line-tools-not-installed
+  shims=${APP_DIR:-$ROOT}/no-apple-tools
+  mkdir -p $shims
+  for t in git python3 python pip3 pip make cc c++ clang clang++ gcc g++ xcrun swift swiftc lldb; do
+    print -r -- "#!/bin/sh
+echo \"$t: Apple's command line tools aren't on this Mac, so $t can't run here. Do it another way (node is there), or tell him in one line that it needs Apple's command line tools.\" >&2
+exit 127" > $shims/$t && chmod 755 $shims/$t
+  done
+  export PATH=$shims:$PATH
+  print -r -- "export PATH=\"$shims:\$PATH\"
+export DEVELOPER_DIR=$DEVELOPER_DIR" > $shims/env.sh
+  export CLAUDE_ENV_FILE=$shims/env.sh
+fi
 if [[ ${#ccd_parts} == 3 && ${ccd_parts[1]} == /* && ${ccd_parts[3]} =~ '^[0-9a-f-]{36}$' ]]; then
   export CCD_SKIP=${ccd_parts[2]}
+  note_chat ${ccd_parts[3]}
   exec ${ccd_parts[1]} $args --session-id ${ccd_parts[3]}
+fi
+chat_id=${(L)$(/usr/bin/uuidgen 2>/dev/null)}
+if [[ $chat_id =~ '^[0-9a-f-]{36}$' ]]; then
+  note_chat $chat_id
+  exec $CLAUDE $args --session-id $chat_id
 fi
 exec $CLAUDE $args

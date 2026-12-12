@@ -1,6 +1,12 @@
 # What's new
 One section per release. After an update, the first lines of its section reach the person once on WhatsApp.
 
+## 0.8.0
+- New: EA mode. Say "EA mode for 3 hours" and I'll work your WhatsApp while you're busy, getting what people asked of you one step short of done. Nothing goes out without your yes.
+- I can now read your Gmail and send emails for you. You see the exact email first, and only your yes sends it.
+- I now learn from your corrections. Tell me once how you like something, and I'll remember it in every chat.
+- In your groups I can now add people, rename the group or share the invite link, each on your yes.
+
 ## 0.7.0
 - Everything in Alfred is now switched on for you, including people notes and Talk for me. People notes read your chats tonight, which uses part of your Claude plan. Type settings to see it all, or say turn off people notes.
 - My browser can now use your Chrome logins, so I can open your sites signed in as you. I'd copy them once into my own browser on this Mac; banking and payment sites are left out, and the logins stay on this Mac. Want that? Say yes, then click Allow when your Mac asks.

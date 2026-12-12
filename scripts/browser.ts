@@ -26,7 +26,7 @@ import { existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync, c
 import { homedir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
-import { BROWSER_FILES, LOGIN_MINUTES, type AskNote, type LoginsNote, answering, browsersPath, chromeArgs, chromeCookiesPath, chromeMajor, connect,
+import { BROWSER_FILES, LOGIN_MINUTES, type AskNote, type LoginsNote, answering, browsersPath, chromeArgs, chromeCookiesPath, chromeMajor, chromeProfiles, connect, pickProfile,
   findChrome, imported, logAction, readChromeCookies, readNote, removeBanking, setCookies, siteCount, summary, watch, writeNote } from '../src/lib/agent-chrome.ts'
 import { CONFIG_FILE_PATH, KIT_DIR, STANDIN, STATE_DIR, isMain } from '../src/lib/paths.ts'
 import { PRODUCT } from '../src/lib/product.ts'
@@ -240,9 +240,14 @@ async function ours(s: S, waitMs = 30_000) {
   return connect(s.port)
 }
 
-async function importLogins(s: S): Promise<number> {
+async function importLogins(s: S, wanted?: string): Promise<number> {
   const out = (o: object, code: number) => { console.log(JSON.stringify(o)); return code }
-  const db = chromeCookiesPath()
+  // which Chrome profile: the one she named (its name or folder), else the one she used last
+  const profiles = chromeProfiles()
+  const prof = pickProfile(profiles, wanted)
+  if (!prof) return out({ ok: false, error: wanted && profiles.length ? 'no-profile' : 'no-chrome', profiles: profiles.map(p => p.name) }, 4)
+  const others = profiles.filter(p => p.dir !== prof.dir).map(p => p.name)
+  const db = chromeCookiesPath(undefined, prof.dir)
   if (!existsSync(db)) return out({ ok: false, error: 'no-chrome' }, 4)
   if (chromePids(s.profile, 'login').length) return out({ ok: false, error: 'signing-in' }, 6)
   // Alfred's own browser first: the keychain prompt only once there is somewhere for the logins to go
@@ -263,7 +268,7 @@ async function importLogins(s: S): Promise<number> {
   const sites = siteCount(read.cookies.map(c => c.domain))
   writeNote(s.state, BROWSER_FILES.logins, { importedAt: new Date().toISOString(), sites, cookies: res.ok, bankingSkipped: read.banking } satisfies LoginsNote)
   logAction(s.actions, { event: 'import', copied: res.ok, failed: res.failed, sites, bankingSkipped: read.banking })
-  return out({ ok: true, copied: res.ok, failed: res.failed, sites, bankingSkipped: read.banking, bankingSites: read.bankingSites.length, otherSkipped: read.skipped }, 0)
+  return out({ ok: true, copied: res.ok, failed: res.failed, sites, bankingSkipped: read.banking, bankingSites: read.bankingSites.length, otherSkipped: read.skipped, profile: prof.name, others }, 0)
 }
 
 /** The kill switch: the whole profile goes (cookies, saved data, history), and the browser starts again empty. */
@@ -300,7 +305,7 @@ async function status(s: S): Promise<number> {
   const note = readNote<LoginsNote>(s.state, BROWSER_FILES.logins)
   console.log(JSON.stringify({
     chrome: chromePath(), port: s.port, running: s.port ? await answering(s.port) : false, signingIn: chromePids(s.profile, 'login').length > 0,
-    imported: imported(s.state), sites: note.importedAt ? note.sites ?? null : null, importedAt: note.importedAt ?? null, chromeLogins: existsSync(chromeCookiesPath()),
+    imported: imported(s.state), sites: note.importedAt ? note.sites ?? null : null, importedAt: note.importedAt ?? null, chromeLogins: chromeProfiles().length > 0, profiles: chromeProfiles().map(p => p.name),
     asked: readNote<AskNote>(s.state, BROWSER_FILES.ask).answer ?? null,
   }))
   return 0
@@ -342,7 +347,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     case 'run': return run(s)
     case 'login': return login(s, rest.length ? rest : ['about:blank'])
     case 'done': return closeLogin(s)
-    case 'import': return importLogins(s)
+    case 'import': return importLogins(s, rest[0] === '--profile' ? rest.slice(1).join(' ') : undefined)
+    case 'profiles': console.log(JSON.stringify(chromeProfiles().map(p => ({ name: p.name, folder: p.dir, lastUsed: p.lastUsed })))); return 0
     case 'wipe': return wipe(s)
     case 'remove-banking': return banking(s)
     case 'log': console.log(summary(s.actions, Number(rest[0]) || 1)); return 0

@@ -6,11 +6,12 @@
 import { spawn } from 'node:child_process'
 import { existsSync, openSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { BROWSER_FILES, type AskNote, answering, chromeCookiesPath, imported, readNote, writeNote } from './agent-chrome.ts'
+import { BROWSER_FILES, type AskNote, answering, chromeProfiles, imported, readNote, writeNote } from './agent-chrome.ts'
 import { ALL_ON_RELEASE } from './features.ts'
 
-export type ImportError = 'no-chrome' | 'no-key' | 'denied' | 'timeout' | 'not-running' | 'not-ours' | 'signing-in' | 'cancelled' | 'failed'
-export type ImportResult = { ok: true; sites: number; copied: number; bankingSkipped: number } | { ok: false; error: ImportError }
+export type ImportError = 'no-chrome' | 'no-profile' | 'no-key' | 'denied' | 'timeout' | 'not-running' | 'not-ours' | 'signing-in' | 'cancelled' | 'failed'
+/** `profile`: the Chrome profile copied (its name); `others`: her other Chrome profiles with logins (FB-22) */
+export type ImportResult = { ok: true; sites: number; copied: number; bankingSkipped: number; profile?: string; others?: string[] } | { ok: false; error: ImportError; profiles?: string[] }
 
 /** The bridge's handle on the browser (tests pass a stand-in). */
 export type BrowserControl = {
@@ -20,12 +21,14 @@ export type BrowserControl = {
   running(): Promise<boolean>
   /** make it run (Chrome for Testing got if missing, a one-time download; the launchd job started); true = it answers */
   ready(): Promise<boolean>
-  /** this Mac has an everyday Chrome with logins to copy (its Default profile's cookies) */
+  /** this Mac has an everyday Chrome with logins to copy (any profile's cookies) */
   hasChromeLogins(): boolean
+  /** the names of her Chrome profiles with logins, the one used last first (FB-22); left out = not known */
+  profiles?(): string[]
   /** logins were copied in and not wiped since */
   imported(): boolean
-  /** copy them (one keychain prompt on the Mac; up to ~10 minutes while it waits for his click) */
-  importLogins(): Promise<ImportResult>
+  /** copy them (one keychain prompt on the Mac; up to ~10 minutes while it waits for his click); `profile` = a Chrome profile's name, else the one used last */
+  importLogins(profile?: string): Promise<ImportResult>
   /** the kill switch: every login in Alfred's browser goes (a copy still running is stopped first, nothing copied) */
   forget(): Promise<{ ok: boolean; sites: number | null }>
   /** a sign-in window on the Mac for this page; returns once it is opening */
@@ -62,13 +65,19 @@ export function scriptBrowser(o: { stateDir: string; kitDir: string; configFile:
     available: () => { const c = conf(); return c.BROWSER !== 'off' && !!Number(c.BROWSER_PORT) },
     running: async () => !!port() && answering(port()),
     ready: async () => (await run(['prepare'], 20 * 60_000)).out.ok === true,
-    hasChromeLogins: () => existsSync(chromeCookiesPath(o.home)),
+    hasChromeLogins: () => chromeProfiles(o.home).length > 0,
+    profiles: () => chromeProfiles(o.home).map(p => p.name),
     imported: () => imported(o.stateDir),
-    async importLogins() {
-      const { out } = await run(['import'], 12 * 60_000, true)
-      if (out.ok) return { ok: true, sites: Number(out.sites) || 0, copied: Number(out.copied) || 0, bankingSkipped: Number(out.bankingSkipped) || 0 }
-      const known: ImportError[] = ['no-chrome', 'no-key', 'denied', 'timeout', 'not-running', 'not-ours', 'signing-in', 'cancelled']
-      return { ok: false, error: known.includes(out.error) ? out.error : 'failed' }
+    async importLogins(profile?: string) {
+      const { out } = await run(['import', ...(profile ? ['--profile', profile] : [])], 12 * 60_000, true)
+      const names = (v: unknown) => (Array.isArray(v) ? v.map(String).slice(0, 10) : undefined)
+      if (out.ok) {
+        const others = names(out.others)
+        return { ok: true, sites: Number(out.sites) || 0, copied: Number(out.copied) || 0, bankingSkipped: Number(out.bankingSkipped) || 0, ...(typeof out.profile === 'string' ? { profile: out.profile } : {}), ...(others ? { others } : {}) }
+      }
+      const known: ImportError[] = ['no-chrome', 'no-profile', 'no-key', 'denied', 'timeout', 'not-running', 'not-ours', 'signing-in', 'cancelled']
+      const profiles = names(out.profiles)
+      return { ok: false, error: known.includes(out.error) ? out.error : 'failed', ...(profiles ? { profiles } : {}) }
     },
     async forget() {
       const c = copying
@@ -95,9 +104,16 @@ const norm = (t: string) => t.toLowerCase().replace(/[’']/g, "'").replace(/[.!
 /** "copy my logins again" -> 'import'; "forget my logins" -> 'forget'; anything else -> null (it goes on as usual). */
 export function browserWords(text: string): 'import' | 'forget' | null {
   const t = norm(text)
-  if (/^(?:copy|import|bring over|use) (?:my |all my )?(?:chrome |browser )?(?:logins?|log-?ins|sign-?ins)(?: from (?:my )?chrome)?(?: again| over)?(?: into (?:your|the|alfred's) browser)?$/.test(t)) return 'import'
+  if (/^(?:copy|import|bring over|use) (?:my |all my )?(?:chrome |browser )?(?:logins?|log-?ins|sign-?ins)(?: from (?:my )?(?:chrome|[\p{L}\p{N} .'-]{1,30}?)(?: profile)?)?(?: again| over)?(?: into (?:your|the|alfred's) browser)?$/u.test(t)) return 'import'
   if (/^(?:forget|wipe|delete|remove|clear|erase) (?:all )?(?:my |all my |the )?(?:chrome |browser )?(?:logins?|log-?ins|sign-?ins)(?: in (?:your|the|alfred's) browser)?$/.test(t)) return 'forget'
   return null
+}
+
+/** "copy my logins from Work" -> "Work" (a Chrome profile's name, as she says it); null = the one she used last. */
+export function importFrom(text: string): string | null {
+  const m = norm(text).match(/ from (?:my )?([\p{L}\p{N} .'-]{1,30}?)(?: profile)?(?: again| over)?(?: into (?:your|the|alfred's) browser)?$/u)
+  const name = m?.[1]?.trim()
+  return name && !/^(chrome|google chrome)$/.test(name) ? name : null
 }
 
 // ---------------------------------------------------------------------------------------------------- the one-time ask
@@ -130,14 +146,21 @@ export const ASK_ANSWER_MS = 24 * 3600_000
 
 // ---------------------------------------------------------------------------------------------------- the words he reads
 
-export const COPYING = 'Copying your Chrome logins into my browser. Your Mac is asking to let me read Chrome\'s key: click Allow there. Banking and payment sites are left out.'
+// FR-11 (fresh-user stories, 12 Dec 2026): which window and which button, exactly
+// NB-6: the window names "security" (not Alfred) and asks for the Mac password; Allow, not Always Allow (that would let
+// any program on the Mac read Chrome's key without asking)
+export const COPYING = 'Copying your Chrome logins into my browser. A window from "security" asks for your Mac password, to unlock Chrome\'s key: type it and click Allow (not Always Allow). Banking and payment sites are left out.'
 
 export function importedText(r: ImportResult): string {
-  if (r.ok) return `Done. My browser is signed in as you on ${r.sites} site${r.sites === 1 ? '' : 's'} from your Chrome. Banking and payment sites were left out. The logins stay on this Mac. Say forget my logins to delete them.`
+  if (r.ok) {
+    const others = r.others?.length ? ` You have other Chrome profiles too (${r.others.join(', ')}). Say copy my logins from ${r.others[0]} to add that one's.` : ''
+    return `Done. My browser is signed in as you on ${r.sites} site${r.sites === 1 ? '' : 's'} from your Chrome${r.profile && r.others?.length ? ` (${r.profile})` : ''}. Banking and payment sites were left out. The logins stay on this Mac. Say forget my logins to delete them.${others}`
+  }
   switch (r.error) {
     case 'denied': return 'Your Mac\'s prompt was not allowed, so nothing was copied. Say copy my logins to try again.'
     case 'timeout': return 'Nobody clicked Allow on the Mac in 10 minutes, so nothing was copied. Say copy my logins when you\'re at your Mac.'
-    case 'no-chrome': case 'no-key': return 'I can\'t find Chrome\'s logins on this Mac (Google Chrome, its first profile), so there is nothing to copy. To sign in to a site in my browser, say sign me in to the site, like sign me in to linkedin.com.'
+    case 'no-chrome': case 'no-key': return 'I can\'t find Chrome\'s logins on this Mac (Google Chrome; Safari\'s can\'t be copied), so there is nothing to copy. To sign in to a site in my browser, say sign me in to the site, like sign me in to linkedin.com, when you\'re at your Mac.'
+    case 'no-profile': return `I can't find a Chrome profile by that name.${r.profiles?.length ? ` Yours: ${r.profiles.join(', ')}. Say copy my logins from ${r.profiles[0]}, for example.` : ''}`
     case 'signing-in': return 'A sign-in window is open on your Mac. Quit it (Cmd-Q) first, then say copy my logins.'
     case 'cancelled': return ''
     case 'not-running': case 'not-ours': return 'My browser isn\'t running right now, so nothing was copied. Say copy my logins again in a few minutes.'

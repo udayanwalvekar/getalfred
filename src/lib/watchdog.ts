@@ -174,6 +174,11 @@ export type WatchInput = {
    * through ccd: on one account, a restart would land on the same full account.
    */
   limit?: { account: string } | null
+  /**
+   * Claude refused to answer (plan limit, lapsed login) and the time has come to hand what waited to a fresh session
+   * (src/lib/claude-blocked.ts decides when): the reason, or null.
+   */
+  retryBlocked?: string | null
 }
 
 export type WatchAction =
@@ -268,6 +273,8 @@ export function decideWatch(inp: WatchInput, prev: WatchState): { action: WatchA
     // Its account is used up: start again, quietly (no "was stuck" message); ccd starts it on another account and
     // the waiting messages are handed over as after any restart.
     if (inp.limit && !ss.busy) return restart('session', `usage limit on the account ${inp.limit.account}: starting again on another`, false)
+    // Claude itself refused (her plan's limit, a lapsed login): she was told; what waited goes to a fresh session now
+    if (inp.retryBlocked && !ss.busy && !s.owed) return restart('session', inp.retryBlocked, false)
     // While a hand-over is owed, the backlog is expected: pay it first (step 3), don't restart over it.
     if (!s.owed) {
       if (q?.oldestUndeliveredAt != null && now - q.oldestUndeliveredAt > UNDELIVERED_MS) {

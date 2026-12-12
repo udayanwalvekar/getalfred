@@ -13,6 +13,8 @@ import { type Health, parseSessionConf, type QueueState, queueState } from '../s
 import { HOME_DIR, KIT_DIR, PORT, STATE_DIR, TMUX_BIN, TMUX_NAME } from '../src/lib/paths.ts'
 import { isOn, readSettings, sessionTag } from '../src/lib/features.ts'
 import { addonsDirFor, addonsStamp } from '../src/lib/addons.ts'
+import { connectStamp } from '../src/lib/connect.ts'
+import { appsStamp } from '../src/lib/apps.ts'
 
 export { PORT, STATE_DIR }
 export const ROOT = KIT_DIR
@@ -103,7 +105,7 @@ export function readHeartbeat(): { pid: number; at: number } | null {
 export function readIntended(): { model: string; effort: string; tag: string } | null {
   try {
     const m = parseSessionConf(readFileSync(SESSION_CONF, 'utf8'))
-    return m ? { ...m, tag: (s => sessionTag(s, undefined, isOn(s, 'addons') ? addonsStamp(addonsDirFor(STATE_DIR), STATE_DIR) : ''))(readSettings(STATE_DIR)) } : null
+    return m ? { ...m, tag: (s => sessionTag(s, undefined, [(isOn(s, 'addons') ? addonsStamp(addonsDirFor(STATE_DIR), STATE_DIR) : '') + appsStamp(STATE_DIR), connectStamp(STATE_DIR) ? `c:${connectStamp(STATE_DIR)}` : ''].filter(Boolean).join('|')))(readSettings(STATE_DIR)) } : null
   } catch { return null }
 }
 

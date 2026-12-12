@@ -13,8 +13,21 @@ home/.claude/*
 home/topics/*
 !home/topics/INDEX.md
 home/CLAUDE.md
+# rules read when needed, made from their .template.md (like CLAUDE.md)
+home/ea-prompt.md
+home/learning.md
+home/groups.md
+home/brief-areas.md
+home/people-notes.md
+home/talk-for-me.md
+home/addons.md
+home/notebook.md
+# his job guides: everything except the empty INDEX that ships
+home/guides/*
+!home/guides/INDEX.md
 # his own intros, written at each session start (group intro): his words, never shipped
 home/intros.md*
+home/signin.md
 home/session.conf
 dist/
 *.tar.gz

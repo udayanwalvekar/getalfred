@@ -39,6 +39,9 @@ const GROUP_ITEM_SCHEMA = {
   properties: { name: { type: 'string' }, members: { type: 'array', items: { type: 'string' } }, new_anyway: { type: 'boolean', description: 'true only after he said a new group, though one with them exists' } }, required: ['name', 'members'],
 }
 
+/** The part of send_check that changes a group that exists (group admin): its description; the rules are in groups.md, which CLAUDE.md names. */
+const GROUP_ADMIN_TEXT = ' A CHANGE TO A GROUP that exists (he must be its admin, except to leave): {to: "exact group name or ref", admins: {add: [...]} or {remove: [...]}, members: {add: [...]} or {remove: [...]}, rename: "new name", description: "text" ("" clears it), leave: true}; several in one item. Names: exact chat names, or for people already in the group their exact name as shown there. Group changes go in a check of their own, never with send_at. He reads exactly what changes; his one yes does it, and the bridge tells him who it worked for.'
+
 /**
  * What the session is told by the channel itself (its system prompt). split = the bridge runs the quick talker and
  * holds his messages while a turn runs (GET /health "gate"). With the split switched off the session acknowledges long
@@ -94,13 +97,15 @@ export function bridgeClient(base: string, token: string, fetchImpl: typeof fetc
 export const TOOL_FEATURE: Record<string, Feature> = {
   react: 'reactions',
   list_chats: 'history', read_chat: 'history', search_messages: 'history', get_media: 'history', waiting_on_me: 'history',
-  send_check: 'sendChecks', send_check_again: 'sendChecks', send_check_drop: 'sendChecks', send_check_status: 'sendChecks',
+  send_check: 'sendChecks', send_check_again: 'sendChecks', send_check_drop: 'sendChecks', send_check_status: 'sendChecks', group_invite_link: 'sendChecks',
   remind: 'reminders', reminders: 'reminders', cancel_reminder: 'reminders',
   agents: 'agents', tell_agent: 'agents', connect_agent: 'agents', disconnect_agent: 'agents',
   tidy_chats: 'tidy',
   talk_for_me_reply: 'talkForMe', talk_for_me_status: 'talkForMe',
   addon_ready: 'addons', my_features: 'addons',
   browser_sign_in: 'browser',
+  email_check: 'email', email_drop: 'email',
+  vault: 'vault',
 }
 /** Is this tool offered? (reminders / cancel_reminder also serve approved timed messages, so send checks keep them) */
 function offered(name: string, s: KitSettings): boolean {
@@ -188,7 +193,7 @@ export const TOOLS = [
   },
   {
     name: 'send_check',
-    description: `Put words for someone else in front of him to approve: messages, reactions and mark-reads for OTHER people's chats. He sees "To NAME: the words. Say yes to send." and the bridge sends on his yes; nothing goes without it. Use this the FIRST time he sees any words meant for another person (never a plain reply). items: each carries exactly one kind: {to: exact chat name or ref, messages: ["..",".."]} (each string is its own bubble; add reply_to: "m456" to quote-reply that message of the same chat with the first bubble), {to, file: "/full/path/report.pdf", caption?: ".."} (a file on this Mac; he sees its name and size, and it goes only if it is still the same file when he says yes; a photo goes as a photo), {to, forward: "m456"} (forward that message, from any chat, to another chat; it shows as forwarded), {to, react: {message: "m456", emoji: "👍"}}, or {to, read: true} to mark that chat\'s unread messages read (blue ticks are visible to the sender, so it is gated too; only the messages unread now get marked, and a chat with nothing unread is refused).${GROUP_ITEM_TEXT} Several items for the same person go out in the order given (a message, then a file). alternatives (optional, only with ONE messages item): other wordings for the same person; he sees them numbered after yours, "2" sends the second and "yes" sends the first. note (optional): one short line shown above the words, e.g. how you read the moment; it is not sent to anyone. send_at (optional): ISO time with offset; once he says yes it waits and the bridge sends it then by itself (at least 2 minutes ahead). A new check for the same person replaces the one still waiting for them; checks for other people keep waiting (approved messages waiting for their time are never replaced: cancel those with cancel_reminder). If he has ALREADY said yes to exactly these words (a bridge note will have told you), this sends them at once instead of asking him again. Returns a ref for your other tools; never show the ref to him.`,
+    description: `Put words for someone else in front of him to approve: messages, reactions and mark-reads for OTHER people's chats. He sees "To NAME: the words. Say yes to send." and the bridge sends on his yes; nothing goes without it. Use this the FIRST time he sees any words meant for another person (never a plain reply). items: each carries exactly one kind: {to: exact chat name or ref, messages: ["..",".."]} (each string is its own bubble; add reply_to: "m456" to quote-reply that message of the same chat with the first bubble), {to, file: "/full/path/report.pdf", caption?: ".."} (a file on this Mac; he sees its name and size, and it goes only if it is still the same file when he says yes; a photo goes as a photo), {to, forward: "m456"} (forward that message, from any chat, to another chat; it shows as forwarded), {to, react: {message: "m456", emoji: "👍"}}, or {to, read: true} to mark that chat\'s unread messages read (blue ticks are visible to the sender, so it is gated too; only the messages unread now get marked, and a chat with nothing unread is refused).${GROUP_ITEM_TEXT}${GROUP_ADMIN_TEXT} Several items for the same person go out in the order given (a message, then a file). alternatives (optional, only with ONE messages item): other wordings for the same person; he sees them numbered after yours, "2" sends the second and "yes" sends the first. note (optional): one short line shown above the words, e.g. how you read the moment; it is not sent to anyone. send_at (optional): ISO time with offset; once he says yes it waits and the bridge sends it then by itself (at least 2 minutes ahead). A new check for the same person replaces the one still waiting for them; checks for other people keep waiting (approved messages waiting for their time are never replaced: cancel those with cancel_reminder). If he has ALREADY said yes to exactly these words (a bridge note will have told you), this sends them at once instead of asking him again. Returns a ref for your other tools; never show the ref to him.`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -206,6 +211,11 @@ export const TOOLS = [
               caption: { type: 'string', description: 'with file: a line shown under it' },
               forward: { type: 'string', description: 'a message ref (m456) from any chat, forwarded to this chat' },
               group: GROUP_ITEM_SCHEMA,
+              admins: { type: 'object', description: 'a group that exists: make these people admins (add) or take admin away (remove)', properties: { add: { type: 'array', items: { type: 'string' } }, remove: { type: 'array', items: { type: 'string' } } } },
+              members: { type: 'object', description: 'a group that exists: add these people to it, or remove them', properties: { add: { type: 'array', items: { type: 'string' } }, remove: { type: 'array', items: { type: 'string' } } } },
+              rename: { type: 'string', description: 'a group that exists: its new name' },
+              description: { type: 'string', description: 'a group that exists: its new description ("" clears it)' },
+              leave: { type: 'boolean', description: 'true = he leaves this group' },
             },
             required: ['to'],
           },
@@ -244,6 +254,11 @@ export const TOOLS = [
     inputSchema: { type: 'object', properties: { ref: { type: 'string' } }, required: ['ref'] },
   },
   {
+    name: 'group_invite_link',
+    description: 'The invite link (https://chat.whatsapp.com/...) of one of his groups (WhatsApp gives it to its admins). Read only: getting it changes nothing and tells nobody. To give it to someone, put it in a send_check like any other words. group: exact group chat name or ref.',
+    inputSchema: { type: 'object', properties: { group: { type: 'string' } }, required: ['group'] },
+  },
+  {
     name: 'send_check_status',
     description: 'Where a send check stands (waiting, sent, dropped...) and the receipt of each message in it.',
     inputSchema: { type: 'object', properties: { ref: { type: 'string' } }, required: ['ref'] },
@@ -275,12 +290,13 @@ export const TOOLS = [
   },
   {
     name: 'remind',
-    description: 'Set a reminder or a scheduled task for him. kind "remind" (default): at that time the bridge itself sends him the words, prefixed with a clock, even if you are busy or restarted; write text as the line he should read ("Call Theo about the trip plan"). kind "task": at that time YOU are handed text as a task to do then (check something and tell him, prepare a draft to someone and show him the preview, the morning heads-up); write text as full instructions to your future self, with names and context, because you will not remember this chat. at: the absolute time WITH its offset, e.g. 2026-11-13T17:00:00+05:30; run `date +%Y-%m-%dT%H:%M:%S%z` first and work it out from his words ("at 5" = the next 5 o\'clock that makes sense, "tomorrow morning" = 9:00). repeat (optional): hourly, daily, weekdays, weekly, monthly. label (optional, tasks): a few words for lists. A task never sends to anyone by itself: writing to someone else still goes through send_check and his yes. A message to someone at a set time he already asked for is NOT a task: put it up now with send_check and send_at, he approves it once.',
+    description: 'Set a reminder or a scheduled task for him. kind "remind" (default): at that time the bridge itself sends him the words, prefixed with a clock, even if you are busy or restarted; write text as the line he should read ("Call Theo about the trip plan"). kind "task": at that time YOU are handed text as a task to do then (check something and tell him, prepare a draft to someone and show him the preview, the morning heads-up); write text as full instructions to your future self, with names and context, because you will not remember this chat. at: the absolute time WITH its offset, e.g. 2026-11-13T17:00:00+05:30; run `date +%Y-%m-%dT%H:%M:%S%z` first and work it out from his words ("at 5" = the next 5 o\'clock that makes sense, "tomorrow morning" = 9:00). repeat (optional): hourly, daily, weekdays, weekly, monthly. until (optional, with repeat only): the last time it may run, same format as at; the bridge stops it after that by itself and marks its last round as the last (EA mode, "tell me when X replies, until Friday"). label (optional, tasks): a few words for lists. A task never sends to anyone by itself: writing to someone else still goes through send_check and his yes. A message to someone at a set time he already asked for is NOT a task: put it up now with send_check and send_at, he approves it once.',
     inputSchema: {
       type: 'object',
       properties: {
         at: { type: 'string', description: 'ISO time with offset, e.g. 2026-11-13T17:00:00+05:30' }, text: { type: 'string' },
         kind: { type: 'string', enum: ['remind', 'task'] }, repeat: { type: 'string', enum: ['hourly', 'daily', 'weekdays', 'weekly', 'monthly'] }, label: { type: 'string' },
+        until: { type: 'string', description: 'with repeat only: ISO time with offset; the last time it may run' },
       },
       required: ['at', 'text'],
     },
@@ -297,13 +313,54 @@ export const TOOLS = [
   },
   {
     name: 'set_feature',
-    description: 'Switch one part of this assistant OFF when he asks in words the bridge did not catch ("stop sending me the morning brief", "I don\'t want the agent pings"). feature: headsUp (morning brief), sendChecks (message people), history (old chats), reminders, voice (voice notes), browser, agents (his Claude, Codex, Antigravity and A2A agents), agentPings (pings when an agent is done), a2aGateway (agent-to-agent: Alfred\'s A2A address on this Mac), reactions, talker (quick replies), freshChat, people (people notes), tidy (chat tidy-up), talkForMe (talk for me), addons (build your own feature), groupIntro (group intro: new groups to introduce people). The bridge tells him the result itself; do not repeat it. Switching a part ON is his alone: tell him to type "turn on <part>" (the bridge does it at once). This is the ONLY way to change a switch: never edit settings files.',
+    description: 'Switch one part of this assistant OFF when he asks in words the bridge did not catch ("stop sending me the morning brief", "I don\'t want the agent pings"). feature: headsUp (morning brief), sendChecks (message people), history (old chats), reminders, voice (voice notes), browser, agents (his Claude, Codex, Antigravity and A2A agents), agentPings (pings when an agent is done), a2aGateway (agent-to-agent: Alfred\'s A2A address on this Mac), reactions, talker (quick replies), freshChat, people (people notes), tidy (chat tidy-up), talkForMe (talk for me), addons (build your own feature), groupIntro (group intro: new groups to introduce people), eaMode (EA mode: the whole part; to end one EA mode that is running, cancel its task instead), memory (learns from his feedback: preferences and job guides), email (read and send email), vault (saved passwords through Vault). The bridge tells him the result itself; do not repeat it. Switching a part ON is his alone: tell him to type "turn on <part>" (the bridge does it at once). This is the ONLY way to change a switch: never edit settings files.',
     inputSchema: { type: 'object', properties: { feature: { type: 'string' }, on: { type: 'boolean' } }, required: ['feature', 'on'] },
   },
   {
     name: 'browser_sign_in',
     description: 'Only when he asks to be signed in to a site in your browser ("sign me in to LinkedIn"): opens a sign-in window for that site on his Mac, on your browser\'s own profile. url = the site\'s sign-in page, https (for LinkedIn: https://www.linkedin.com/login). Never a bank or payment site (refused). He signs in himself and quits the window; it closes by itself after 10 minutes, and the login stays in your browser. The bridge tells him itself; do not repeat it. Until the window closes your browser tools cannot reach the browser.',
     inputSchema: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] },
+  },
+  {
+    name: 'email_check',
+    description: 'The ONLY way an email goes out (hard rule): put the exact email in front of him. The bridge shows it whole (To, Cc, Bcc, Subject, files with name and size, the words) with "Say yes to send it."; his plain yes right after it approves exactly that email, once. You are then told to call Gmail\'s send_message (Claude\'s Gmail connector) with the arguments given: a guard checks that call against what he saw and refuses anything else. Never call send_message, reply or forward before that, and never for anything he did not see here. to/cc/bcc: plain addresses (sam@example.com), from his mail or what he said; never guessed. subject: one line. body: plain text in HIS voice (read his sent mail to that person first), no Markdown. files: full paths on this Mac, 3 MB in all (bigger: a link in the words). thread_id: the threadId from search_threads/get_thread to answer in that thread (subject "Re: ..."). about: one line for him on what this answers (shown, not sent). After it, say nothing more until he answers.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        to: { type: 'array', items: { type: 'string' } }, cc: { type: 'array', items: { type: 'string' } }, bcc: { type: 'array', items: { type: 'string' } },
+        subject: { type: 'string' }, body: { type: 'string' }, files: { type: 'array', items: { type: 'string' } },
+        thread_id: { type: 'string' }, about: { type: 'string' },
+      },
+      required: ['to', 'subject', 'body'],
+    },
+  },
+  {
+    name: 'email_drop',
+    description: 'He said not to send the email (or do the calendar or Drive act) that is waiting for his yes ("forget it", "don\'t send that"): it is let go. Tell him in a few words.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'connect_service',
+    description: 'He wants something from his Gmail, Google Calendar, Google Drive or Outlook, and you have no tool for it (Claude\'s connectors: tools named like search_threads, list_events, search_files, outlook_email_search). service: gmail | calendar | drive | outlook. The bridge sends him a link to connect it on his phone (or says plainly why it can\'t: this assistant may run on a saved Claude token, which never gets connectors; or, when it is on his Claude account but he hasn\'t let you use it, tells him the one step) and tells him when it is in; you then start again with its tools. Never say you can\'t without calling this first. Do not repeat what the bridge said.',
+    inputSchema: { type: 'object', properties: { service: { type: 'string', enum: ['gmail', 'calendar', 'drive', 'outlook'] } }, required: ['service'] },
+  },
+  {
+    name: 'action_check',
+    description: 'Any connector tool that changes something, other than sending an email (email_check): a calendar event with guests (Google Calendar emails them), any change to, deletion of or answer to an event, a Drive share, and every write of every other connected app (a Slack message, a Notion page, a Linear issue, a company admin tool). A guard holds these back until he says yes to the exact call: put it up here first. tool = the full tool name (e.g. mcp__claude_ai_Google_Calendar__create_event); args = the exact arguments you will pass; what = one line for him on what it is ("Lunch with Lena on Friday at 1, invite to Lena"). He sees every argument in plain words and "Say yes to do it."; his plain yes right after it approves exactly that call, once, and you are told to make it. Reading, searching, a private event with no guests, a file of his own, an email draft: no check, just call the tool (the guard says so if it holds one back). After it, say nothing more until he answers.',
+    inputSchema: { type: 'object', properties: { tool: { type: 'string' }, args: { type: 'object' }, what: { type: 'string' } }, required: ['tool', 'args'] },
+  },
+  {
+    name: 'vault',
+    description: 'Vault: his own password vault on this Mac, with its own locked browser. NOT INSTALLED YET (the answer says so): at a sign-in his copied logins don\'t get past, or a site asking for a one-time code, call cmd offer (url: the site, reason: login or code, job: his ask in a few words); the bridge decides whether to offer it to him (at most once a month) and tells you what to do next. Installed: when a site wants a sign-in, do that task in Vault\'s browser: it types his saved password (and an authenticator code, when he saved its key) itself; you never see one. cmd: open (url: https sign-in page) -> {tab}; login (tab; account: an email, label or email domain when it says which_account); see (tab: the page as roles and names, each with a [ref]); click (tab, ref); type (tab, ref, text); press (tab, key: Enter|Tab|Escape); tick (tab: a "verify you are human" box, once); goto (tab, url); tabs; close (tab: always when done); status; log (lines: Vault\'s own log of sign-ins). Banking and payment sites are refused. Results: signed_in = carry on in that tab; needs_code = a texted or emailed code: an email one you may read from his Gmail (read only) and type into the ref it gives, else ask him for it; bot_check = tick, then login once more; which_account = pick by the job or ask him; no_login = he has none saved: he adds it with vault add in Terminal; not_signed_in, capped, locked = tell him the site and why, retry at most once. Anything that sends, posts, buys or books there still waits for his yes.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cmd: { type: 'string', enum: ['open', 'goto', 'see', 'click', 'type', 'press', 'login', 'tick', 'tabs', 'close', 'status', 'log', 'offer'] },
+        tab: { type: 'number' }, url: { type: 'string' }, ref: { type: 'string' }, text: { type: 'string' }, key: { type: 'string' }, account: { type: 'string' }, lines: { type: 'number' },
+        reason: { type: 'string', enum: ['login', 'code'] }, job: { type: 'string' },
+      },
+      required: ['cmd'],
+    },
   },
   {
     name: 'agents',
@@ -428,6 +485,10 @@ export async function callTool(b: BridgeClient, name: string, a: any, s: KitSett
     }
     case 'send_check_drop':
       return (await b.post('/drafts/drop', { code: a.ref ?? a.code })).text
+    case 'group_invite_link': {
+      const r = await b.get('/groups/invite' + qs({ chat: a.group }))
+      return `Invite link for ${r.group}: ${r.link} (nobody was told; to give it to someone, put it in a send_check)`
+    }
     case 'tidy_chats':
       return (await b.post('/chats/tidy', { chats: a.chats, action: a.action, for: a.for })).text
     case 'talk_for_me_reply':
@@ -458,8 +519,8 @@ export async function callTool(b: BridgeClient, name: string, a: any, s: KitSett
     case 'job_board':
       return (await b.get('/board')).text
     case 'remind': {
-      const r = await b.post('/reminders', { at: a.at, text: a.text, kind: a.kind, repeat: a.repeat, label: a.label })
-      return `#${r.id} set for ${r.when}${r.repeat ? `, repeating ${r.repeat}` : ''} (${r.kind === 'task' ? 'you will be handed the task then' : 'the bridge sends him the words then'}). Tell him the time in one short line.`
+      const r = await b.post('/reminders', { at: a.at, text: a.text, kind: a.kind, repeat: a.repeat, label: a.label, until: a.until })
+      return `#${r.id} set for ${r.when}${r.repeat ? `, repeating ${r.repeat}${r.until ? ` until ${r.until} (then it stops by itself)` : ''}` : ''} (${r.kind === 'task' ? 'you will be handed the task then' : 'the bridge sends him the words then'}). Tell him the time in one short line.`
     }
     case 'reminders':
       return (await b.get('/reminders')).text
@@ -471,6 +532,16 @@ export async function callTool(b: BridgeClient, name: string, a: any, s: KitSett
       return (await b.post('/settings', { feature: a.feature, on: a.on === true })).text
     case 'browser_sign_in':
       return (await b.post('/browser/signin', { url: a.url })).text
+    case 'email_check':
+      return (await b.post('/email/check', { to: a.to, cc: a.cc, bcc: a.bcc, subject: a.subject, body: a.body, files: a.files, thread_id: a.thread_id, about: a.about })).text
+    case 'connect_service':
+      return (await b.post('/connect', { service: a.service })).text
+    case 'action_check':
+      return (await b.post('/action/check', { tool: a.tool, args: a.args, what: a.what })).text
+    case 'email_drop':
+      return (await b.post('/email/drop', {})).text
+    case 'vault':
+      return (await b.post('/vault', { cmd: a.cmd, tab: a.tab, url: a.url, ref: a.ref, text: a.text, key: a.key, account: a.account, lines: a.lines, reason: a.reason, job: a.job })).text
     case 'agents':
       return (await b.get('/agents')).text
     case 'tell_agent':

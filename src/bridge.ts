@@ -9,6 +9,7 @@
 // Run:  node src/bridge.ts            (daemon, normally via launchd)
 //       node src/bridge.ts --pair      (link this Mac as a device: a QR code to scan from the phone)
 
+import { spawn } from 'node:child_process'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { randomBytes } from 'node:crypto'
 import { createInterface } from 'node:readline'
@@ -24,21 +25,20 @@ import { chunk, toWhatsApp } from './lib/format.ts'
 import { type Draft, type DraftItem, type FileInfo, type HeldRow, Store, type SentKind } from './lib/store.ts'
 import { Board, type Snapshot, progressLine, renderBoard } from './lib/board.ts'
 import { type Route, type Talk, type TalkOut, claimsSend, isStop } from './lib/talker.ts'
-import { ReminderError, Reminders, parseAt, renderReminders, sayWhen } from './lib/reminders.ts'
+import { ReminderError, Reminders, lastRound, parseAt, renderReminders, repeatWords, sayWhen } from './lib/reminders.ts'
 import { History, HistoryError, type MediaFetch } from './lib/history.ts'
 import {
   BRIDGE_MARK, CLAIM_MS, DraftError, PASSED_MS, SEEN_MS, SEND_MARK, TERMINAL_SESSION, WAIT_MS, WHICH_MS, approveTerminal, buildItems, buildOptions,
   cancelScheduled, claimNew, claimWaiting, createDraft, executeDraft, lapse, namesOf, plain, readAnswer, readTerminalAnswer, renderPreview, renderReport, terminalClaim,
   renderScheduled, renderTerminal, renderWhich, sameWaiting, exactKey, summaryOf, terminalOrigin, waitingChecks, wordsOf, isPhone, isTerminal, phoneOrigin,
-  type Ctx, type Outcome, type Sender, type Unclaimed, type Which,
+  isGroupChange, type Ctx, type ManageItem, type ManageOutcome, type Outcome, type Sender, type Unclaimed, type Which,
 } from './lib/drafts.ts'
-import { transcribe } from './lib/transcribe.ts'
 import { lastActivity } from './lib/idle.ts'
 import { handedOverSeqs, queueState } from './lib/watchdog.ts'
-import { ClaudeAuth, TOKEN_FILE, makePicker, type Picker } from './lib/reactpick.ts'
+import { CLAUDE_BIN, ClaudeAuth, TOKEN_FILE, makePicker, type Picker } from './lib/reactpick.ts'
 import { ccdState } from './lib/ccd.ts'
 import { CLAUDE_CONFIG_DIR, CONFIG_FILE_PATH, isMain, KIT_DIR, PORT, STANDIN, STATE_DIR, TMUX_NAME } from './lib/paths.ts'
-import { type AllOn, CHAT_LABELS, DEFAULTS, type Feature, FEATURE_NAMES, HEADS_UP_LABEL, type KitSettings, allOnDue, allOnLine, commitAllOn, isOn, isSettingsAsk, markAllOnTold, parseSwitch, readAllOn, readSettings, writeSettings } from './lib/features.ts'
+import { type AllOn, CHAT_LABELS, DEFAULTS, type Feature, FEATURE_NAMES, HEADS_UP_LABEL, type KitSettings, allOnDue, allOnLine, commitAllOn, isEaTask, isOn, isSettingsAsk, markAllOnTold, parseSwitch, readAllOn, readSettings, writeSettings } from './lib/features.ts'
 import { firstName, isGreeting, settingsText, switchedText, welcomeMessages } from './lib/onboarding.ts'
 import { type Agent, type AgentKind, type AgentSources, AgentWatcher, isAgentsAsk, listAgents, oneLine, renderAgents } from './lib/agents.ts'
 import { A2AAgents, A2AError, cleanWords, secretProblem } from './lib/a2a.ts'
@@ -52,8 +52,15 @@ import { type Addon, AddonError, type AddonState, NAME_RE, addonsDirFor, firstDu
 import { classify } from './lib/approval.ts'
 import { keepAskingForWaiting } from './lib/offline-catchup.ts'
 import { pickWaVersion } from './lib/wa-version.ts'
-import { ASK_ANSWER_MS, ASK_NO, BROWSER_OFF, type BrowserControl, COPYING, GETTING_READY, browserAskLine, browserWords, forgotText, importedText, readAsk, saysNo, scriptBrowser, writeAsk } from './lib/browser-control.ts'
+import { ASK_ANSWER_MS, ASK_NO, BROWSER_OFF, type BrowserControl, COPYING, GETTING_READY, browserAskLine, browserWords, forgotText, importFrom, importedText, readAsk, saysNo, scriptBrowser, writeAsk } from './lib/browser-control.ts'
 import { signInUrl } from './lib/agent-chrome.ts'
+import { APPROVED_MS, EMAIL_MARK, EMAIL_NO, EMAIL_TAG, EmailError, REPORT_MS, SHOWN_MS, type ActionCheck, type Check, type EmailCheck, actionMismatch, approvedInput, buildAction, buildCheck, clean, doneText, isAction, isGmailSend, logEmail, mismatch, notDoneText, notSentText, readChecks, renderAction, renderEmail, sendArgs, sentText, summaryOfAction, summaryOfEmail, unknownText, writeChecks } from './lib/email.ts'
+import { type ConnectControl, OTHER_MAIL, OUTLOOK_NOTE, type Service, SERVICES, bumpConnectStamp, connectedText, connectorName, linkText, loginKind, notConnectedText, notKeptText, pageText, realConnect, serviceNamed, tokenText } from './lib/connect.ts'
+import { ALREADY as VAULT_ALREADY, BUSY as VAULT_BUSY, INSTALL_CALLED_OFF as VAULT_INSTALL_CALLED_OFF, LOCK_FAILED as VAULT_LOCK_FAILED, NONE as VAULT_NONE, LOCKED_TEXT as VAULT_LOCKED, NOT_ADMIN as VAULT_NOT_ADMIN, NOT_FINISHED as VAULT_NOT_FINISHED, NOT_INSTALLED as VAULT_NOT_INSTALLED, OFFER_CODE_LINE, OPEN_NOW as VAULT_OPEN_NOW, OPENING as VAULT_OPENING, REMOVED as VAULT_REMOVED, REMOVE_WHEN_BACK as VAULT_REMOVE_WHEN_BACK, REMOVING as VAULT_REMOVING, VAULT_OFF, VAULT_TAG, WHEN_BACK as VAULT_WHEN_BACK, type VaultControl, type VaultOffer, VaultRefused, declinedText, installedText, isMailSite, isMoneySite, logUse, moneyRefusal, notFitText, offerLine, offeredLately, readVaultOffer, realVault, replyText as vaultReplyText, siteOf, useVault, vaultWords, writeVaultOffer } from './lib/vault.ts'
+import { NO_APPS_ON_SIGNIN, appOffText, appOnText, appUnknownText, appsListText, appsWords, choose as chooseApp, findApp, firstAppsText, newAppsText, personal as personalApp, readLast as readAppsLast, readTold, shownRows as appRows, writeTold } from './lib/apps.ts'
+import { AWAKE_OFF, AWAKE_ON, AWAY_FOR_LOGINS, KEEP_AWAKE_FILE, KeepAwake, WHATSAPP_APP, atMac, awakeWords, loggedOutNote, notifyMac, openWhatsAppOnce, readSwitch, writeSwitch } from './lib/mac.ts'
+import { VOICE_NOT_READY, VOICE_READY, transcribe, voiceReady } from './lib/transcribe.ts'
+import { type BlockedKind, type BridgeSpell, blockedLine, readSpell, stillLine, writeSpell } from './lib/claude-blocked.ts'
 import { MAX_MINUTES as TALK_MAX_MINUTES, TalkError, TalkForMe, type TalkCommand, type TalkWindow, parseTalkCommand, renderWindow, replyProblem } from './lib/talkforme.ts'
 
 export { STATE_DIR }
@@ -115,6 +122,12 @@ const TASKS_AFTER_STOP_MS = 5 * 60_000
 const REMINDER_ANSWER_MS = 10 * 60_000
 const MAX_TALKS_IN_FLIGHT = 3
 const TURN_CHECK_MS = 3000
+/** a gap this long between the bridge's 30-second ticks = the Mac slept (or was off) */
+const SLEPT_GAP_MS = 3 * 60_000
+/** "23:10" in this Mac's time */
+const clockOf = (ms: number) => { const d = new Date(ms); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` }
+/** while Claude refuses to answer, a new message of hers gets the "still" line at most this often */
+const STILL_GAP_MS = 10 * 60_000
 
 /** Timings of the talker + thinker split (ms). Tests shrink them. */
 export type TalkTimings = {
@@ -199,17 +212,71 @@ export type SockLike = {
   chatModify?(mod: any, jid: string): Promise<void>
   /** group intro: Baileys' own group calls, and the link's private-id (LID) to phone-number mapping */
   groupCreate?(subject: string, participants: string[]): Promise<{ id: string; participants?: { id: string; phoneNumber?: string; lid?: string }[] }>
-  groupMetadata?(jid: string): Promise<{ id: string; participants?: { id: string; phoneNumber?: string; lid?: string }[] }>
+  groupMetadata?(jid: string): Promise<GroupMeta>
   groupFetchAllParticipating?(): Promise<Record<string, { id: string; subject?: string; creation?: number; owner?: string; ownerPn?: string; participants?: { id: string; phoneNumber?: string; lid?: string }[] }>>
-  signalRepository?: { lidMapping?: { getPNForLID?(lid: string): Promise<string | null> } }
+  /** group admin: add / remove / promote / demote, one answer per person (status '200' = done; Baileys 7) */
+  groupParticipantsUpdate?(jid: string, participants: string[], action: 'add' | 'remove' | 'promote' | 'demote'): Promise<{ status: string; jid?: string }[]>
+  groupUpdateSubject?(jid: string, subject: string): Promise<void>
+  groupUpdateDescription?(jid: string, description?: string): Promise<void>
+  groupLeave?(jid: string): Promise<void>
+  groupInviteCode?(jid: string): Promise<string | undefined>
+  signalRepository?: { lidMapping?: { getPNForLID?(lid: string): Promise<string | null>; getLIDForPN?(pn: string): Promise<string | null> } }
   end?(err?: Error): void
   requestPairingCode?(phone: string): Promise<string>
   authState?: any
 }
 
+/** A group as WhatsApp lists it (Baileys' groupMetadata): `restrict` = only admins edit its info; `memberAddMode` = anyone in it may add people. */
+export type GroupMeta = {
+  id: string; subject?: string; desc?: string; restrict?: boolean; memberAddMode?: boolean
+  /** new members wait for an admin's yes (an add by someone who is not an admin becomes a request) */
+  joinApprovalMode?: boolean
+  participants?: { id: string; phoneNumber?: string; lid?: string; admin?: string | null }[]
+}
+
+/** A clear no from WhatsApp (an error node: Baileys gives its code as a number). Anything else may have been done. */
+const clearNo = (e: unknown) => { const b = e as any; return !!b?.isBoom && (typeof b.data === 'number' || b.data?.tag === 'error') }
+
+/** A clear no from WhatsApp to a whole group change, in his words (nothing was done). */
+function refused(e: unknown): Error {
+  const b = e as any
+  const code = Number(b?.data?.attrs?.code ?? b?.data ?? b?.output?.statusCode)
+  return new Error(code === 401 || code === 403 ? 'WhatsApp said no: you are not allowed to do that in this group'
+    : code === 404 ? 'WhatsApp says this group is gone, or you are not in it'
+      : `WhatsApp said no${Number.isFinite(code) ? ` (code ${code})` : ''}`)
+}
+
+/**
+ * What WhatsApp won't let him do in this group, whatever his yes (null = it can be tried): people and admins are for
+ * admins (anyone may add when the group lets everyone add); the name and description for admins when the group says so.
+ */
+function groupLimit(action: string, meta: GroupMeta, me: { admin?: string | null }): 'admin' | null {
+  const admin = me.admin === 'admin' || me.admin === 'superadmin'
+  if (admin || action === 'leave') return null
+  if (action === 'subject' || action === 'description') return meta.restrict ? 'admin' : null
+  return action === 'add' && meta.memberAddMode ? null : 'admin'
+}
+
+/** What WhatsApp's per-person answer to a group change means, in his words. */
+function whyNot(status: string, action: string): string {
+  switch (status) {
+    case '403': return action === 'add' ? 'WhatsApp did not let me add them, usually their privacy settings; the group\'s invite link would reach them' : 'WhatsApp did not allow it'
+    case '409': return action === 'add' ? 'already in the group' : 'WhatsApp said it conflicts with the group as it is'
+    case '404': return 'not in the group'
+    case '401': return 'not allowed (you may not be an admin there)'
+    case '408': return 'they left recently, and WhatsApp blocks adding them back for a while'
+    default: return `WhatsApp said no (code ${status})`
+  }
+}
+
 export type BridgeStatus = 'starting' | 'connecting' | 'connected' | 'reconnecting' | 'logged_out' | 'stopped'
 
 export type BridgeDeps = {
+  /**
+   * Keep this Mac from going to sleep by itself for `ms` (EA mode's window); returns how to stop early. Production:
+   * caffeinate (keepAwakeMac). None in tests: nothing is kept awake.
+   */
+  eaKeepAwake?: (ms: number) => () => void
   stateDir: string
   port: number
   token: string
@@ -252,6 +319,37 @@ export type BridgeDeps = {
    * one-time ask, the session's browser_sign_in. Left out = none of these (tests that are not about it).
    */
   browser?: BrowserControl | null
+  /**
+   * Saved passwords through Vault (src/lib/vault.ts): the session's `vault` tool, "install vault", his yes to the
+   * one-time ask. Left out = none of these (tests that are not about it).
+   */
+  vault?: VaultControl | null
+  /** how often the bridge looks whether Vault got installed after it opened the installer (ms; default 15 s) */
+  vaultWatchMs?: number
+  /** his own Claude connectors, connected from his phone (src/lib/connect.ts). Left out = none (tests that are not about it). */
+  connect?: ConnectControl | null
+  /** how the session signs in to Claude (connectors load only on a normal claude.ai login); default: from the state folder */
+  loginKind?: () => 'login' | 'token'
+  /**
+   * Is she at the Mac right now (her screen, unlocked, used in the last two minutes; src/lib/mac.ts)? A yes on the
+   * phone that needs a click on the Mac (the keychain prompt for her Chrome logins, a sign-in window) waits for it.
+   * Left out = always (tests that are not about it).
+   */
+  atMac?: () => Promise<{ at: boolean; why: string }>
+  /** how often the bridge looks at its own clock to see that the Mac slept (ms; 0 = never, tests call noteSlept) */
+  sleepTickMs?: number
+  /** tests: the wall clock and the running clock (one that stops while the Mac sleeps) */
+  clocks?: { wall(): number; mono(): number }
+  /** how often apps.json is looked at for apps she hasn't heard about yet (ms; 0 = never, tests call tellApps) */
+  appsTickMs?: number
+  /** a notification on the Mac: WhatsApp logged this Mac out, so the chat can't carry the news. Left out = none. */
+  notifyMac?: (title: string, text: string) => Promise<boolean>
+  /** voice notes ready on this Mac (the model and tools are in)? Left out = ready. */
+  voiceReady?: () => { ready: boolean; why?: string }
+  /** is WhatsApp for Mac installed? (old chats come from it) Left out = not known (settings say less). */
+  hasWhatsAppApp?: () => boolean
+  /** keep-awake while plugged in (src/lib/mac.ts KeepAwake): sync() after her words changed the switch. Left out = the switch is still noted. */
+  keepAwake?: { sync(): boolean } | null
   /** create a connected-or-connecting WhatsApp socket */
   makeSocket: () => Promise<SockLike>
   /** download the media of an inbound message */
@@ -367,6 +465,9 @@ export class Bridge {
   private waited = new Set<number>()
   /** held rows that are his plain greeting with the thinker free: answered by the talker (or the fixed line), never a thinker turn */
   private greetings = new Set<number>()
+  /** Claude refusing to answer right now (her plan's limit, a lapsed login), as the watchdog told the bridge; null = it answers */
+  private spell: BridgeSpell | null = null
+  private notifyingLogout = false
   /** his latest message (wall clock), and when a greeting-shaped line last went to him after it: nothing twice */
   private hisLast: { at: number; greeting: boolean } = { at: 0, greeting: false }
   private greetedAt = 0
@@ -404,6 +505,14 @@ export class Bridge {
   private reconnectTimer: NodeJS.Timeout | null = null
   private startedAt = Date.now()
   private agentTimer: NodeJS.Timeout | null = null
+  private appsTimer: NodeJS.Timeout | null = null
+  /** FB-3: the Mac's sleep, seen from the bridge's own clock (nothing runs while it sleeps) */
+  private sleepTimer: NodeJS.Timeout | null = null
+  private awakeAt = 0
+  /** the same moment on a clock that stops while the Mac sleeps (mach time): a busy bridge is not a sleeping Mac */
+  private awakeMono = 0
+  /** the last sleep (from, to: ms), and whether she was told "this came late" for it */
+  private slept: { from: number; to: number; told: boolean } | null = null
   private agentWatcher = new AgentWatcher()
   /** A2A agents he connected, and the messages Alfred passed them (state/a2a.json) */
   private a2a: A2AAgents
@@ -429,6 +538,7 @@ export class Bridge {
     mkdirSync(join(d.stateDir, 'media'), { recursive: true })
     this.store = new Store(join(d.stateDir, 'bridge.sqlite3'))
     this.board = new Board(this.store.db)
+    this.spell = readSpell(d.stateDir)
     this.reminders = new Reminders(this.store.db)
     this.talk = new TalkForMe(this.store.db)
     this.t = { ...TALK_TIMINGS, ...(d.timings ?? {}) }
@@ -439,6 +549,7 @@ export class Bridge {
     if (this.d.history && this.d.downloadMedia) this.d.history.fetcher = m => this.fetchHistoryMedia(m)
     this.closeStuckDrafts()
     this.dropParkedSends()
+    this.loadEmails()
     this.schedulePump() // messages still held from before a restart
     const every = d.agentTickMs ?? 15_000
     if (every > 0 && this.on('agentPings')) {
@@ -451,6 +562,24 @@ export class Bridge {
     this.exchanges = new Exchanges(() => Number(this.store.getMeta('his_last_at') ?? 0) || 0, clock)
     this.a2aLines = new LineBatcher(clock, join(d.stateDir, 'a2a-lines.json'))
     this.callers = new Callers(clock)
+    // the Mac's sleep: a tick that comes far later than it should means the Mac slept (or was off) in between
+    const sleepEvery = d.sleepTickMs ?? 30_000
+    if (sleepEvery > 0) {
+      this.awakeAt = this.wallNow(); this.awakeMono = this.monoNow()
+      // a sleep that ended just before this bridge started (the watchdog often repairs a link right after a wake)
+      try {
+        const last = JSON.parse(this.store.getMeta('last_sleep') || 'null')
+        if (last && this.awakeAt - last.to < 30 * 60_000 && !last.told) this.slept = { from: last.from, to: last.to, told: false }
+      } catch { /* none */ }
+      this.sleepTimer = setInterval(() => this.wakeCheck(), sleepEvery)
+      this.sleepTimer.unref()
+    }
+    // apps from her Claude account: what Alfred uses and leaves alone, told once at the first start and for new ones
+    const appsEvery = d.appsTickMs ?? 60_000
+    if (appsEvery > 0) {
+      this.appsTimer = setInterval(() => { void this.tellApps().catch(e => log('apps_tell_failed', { error: String((e as Error).message).slice(0, 200) })) }, appsEvery)
+      this.appsTimer.unref()
+    }
     const linesEvery = d.a2aLinesMs ?? 60_000
     if (linesEvery > 0 && this.on('a2aGateway')) {
       this.a2aLinesTimer = setInterval(() => { void this.flushA2ALines() }, linesEvery)
@@ -650,7 +779,14 @@ export class Bridge {
   async switchFeature(f: Feature, on: boolean): Promise<string> {
     const before = this.settings
     const after: KitSettings = { ...before, features: { ...before.features, [f]: on } }
-    const text = switchedText(f, on, before, after, { product: RUN(), historyReady: this.d.historyReady?.() })
+    const text = switchedText(f, on, before, after, { product: RUN(), historyReady: this.d.historyReady?.(), whatsappApp: this.d.hasWhatsAppApp?.() })
+    // "turn off EA mode" while one runs is what he says when he is back: it ends that one and leaves the part on;
+    // only with none running does it switch the part off (review, 12 Dec 2026)
+    if (f === 'eaMode' && !on && isOn(before, 'eaMode') && this.eaTasks().length) {
+      this.cancelEa('EA mode ended on his word ("turn off EA mode"): its hourly sweep is cancelled. Stop a sweep that is running (TaskStop, job_done stopped), then send him with reply, in a few lines, what is still waiting on him (topics/ea-mode.md). He has already been told it ended: do not say that again.')
+      log('ea_mode_ended', { why: 'his_words' })
+      return "EA mode ended now. It stays ready for next time; say 'turn off EA mode' again to switch it off."
+    }
     if (before.features[f] === on) return text
     writeSettings(this.d.stateDir, after)
     this.settings = after
@@ -666,7 +802,10 @@ export class Bridge {
       }
     }
     await this.briefTask(before, after)
+    // EA mode no longer on (switched off, or a part it needs): a running one ends now, and he hears it in the same line
+    const eaEnded = this.endEaMode(after, f)
     log('switched', { feature: f, on })
+    if (eaEnded) return `${text} ${eaEnded}`
     // People notes: what the first read will cover and cost, before it happens tonight (counted in a child process, no model)
     if (f === 'people' && isOn(after, 'people') && !isOn(before, 'people')) {
       const counting = estimateInChild(join(this.d.stateDir, 'history-copy', 'ChatStorage.sqlite'), { timeoutMs: 30_000 }).catch(() => null)
@@ -679,6 +818,45 @@ export class Bridge {
     }
     if (f === 'people' && !on && isOn(before, 'people')) return PEOPLE_OFF_TEXT
     return text
+  }
+
+  /**
+   * EA mode's sweep task goes when the part is no longer on (it, reminders or old chats switched off): a sweep never
+   * runs while the part is off. Returns the line for him when one was running, and tells the session to stop its sweep.
+   */
+  private endEaMode(after: KitSettings, f: Feature): string {
+    if (isOn(after, 'eaMode') || !this.eaTasks().length) return ''
+    this.cancelEa('EA mode ended: the part was switched off and its hourly sweep is cancelled. Stop a sweep that is running (TaskStop, job_done stopped) and send nothing more about it; he has been told.')
+    log('ea_mode_ended', { why: 'switched_off' })
+    return f === 'eaMode' ? 'It was running: that ended now.' : 'EA mode was running: it ended now too.'
+  }
+
+  /** EA mode's sweep tasks that are waiting (one at most; the bridge refuses a second). */
+  private eaTasks(): ReturnType<Reminders['pending']> {
+    return this.reminders.pending().filter(r => r.kind === 'task' && isEaTask(r.label))
+  }
+
+  /** End a running EA mode: its task goes, the Mac may sleep again, and the session is told what to do. */
+  private cancelEa(note: string): void {
+    for (const r of this.eaTasks()) this.reminders.cancel(r.id)
+    this.eaKeepAwake(this.now())
+    this.store.enqueue('bridge_note', { summary: note })
+    this.wake()
+  }
+
+  /**
+   * While EA mode runs, the Mac does not go to sleep by itself (caffeinate until its end), so the hourly sweeps happen
+   * while he is in his meeting (stories FB-3: "EA mode keeps the Mac awake for its window"). Checked at every reminder
+   * tick, so a bridge restart picks it up again; it stops when EA mode ends or is cancelled. A shut lid still sleeps.
+   */
+  private eaAwake: { until: number; stop: () => void } | null = null
+  private eaKeepAwake(now: number): void {
+    const ea = this.on('eaMode') ? this.eaTasks().find(r => r.until != null && r.until > now) : undefined
+    if (!ea) { this.eaAwake?.stop(); this.eaAwake = null; return }
+    if (this.eaAwake?.until === ea.until) return
+    this.eaAwake?.stop()
+    this.eaAwake = { until: ea.until!, stop: (this.d.eaKeepAwake ?? (() => () => {}))(ea.until! - now) }
+    log('ea_keep_awake', { forMin: Math.round((ea.until! - now) / 60_000) })
   }
 
   /** The morning brief is a daily task in the reminder list: off takes it out, on puts one in (once). */
@@ -799,13 +977,20 @@ export class Bridge {
     void (async () => {
       try {
         if (!b.hasChromeLogins()) { await say(importedText({ ok: false, error: 'no-chrome' })); return }
+        // the copy asks for one click on the Mac (the keychain prompt): never put that on a screen nobody is at
+        const here = await this.d.atMac?.().catch(() => ({ at: true, why: 'unknown' })) ?? { at: true, why: 'not checked' }
+        if (!here.at) { log('browser_import', { ok: false, error: 'away', why: here.why }); await say(AWAY_FOR_LOGINS); return }
         // the browser first (right after an update it may still need its one-time download), then the keychain prompt
         if (!(await b.running())) {
           await say(GETTING_READY)
           if (!(await b.ready())) { await say(importedText({ ok: false, error: 'not-running' })); log('browser_import', { ok: false, error: 'not-ready' }); return }
         }
+        // "copy my logins from Work": a name that is none of her Chrome profiles is said before any prompt opens
+        const from = importFrom(ev.text)
+        const names = b.profiles?.() ?? null
+        if (from && names && !names.some(n => n.toLowerCase() === from.toLowerCase())) { await say(importedText({ ok: false, error: 'no-profile', profiles: names })); return }
         await say(COPYING)
-        const r = await b.importLogins()
+        const r = await b.importLogins(from ?? undefined)
         log('browser_import', r.ok ? { ok: true, sites: r.sites } : { ok: false, error: r.error })
         if (r.ok || r.error !== 'cancelled') await say(importedText(r)) // cancelled by "forget my logins": that answer says it
       } catch (e) { log('browser_import', { ok: false, error: String((e as Error).message).slice(0, 200) }) } finally { this.copying = false }
@@ -824,6 +1009,501 @@ export class Bridge {
       } catch (e) { log('browser_forget', { ok: false, error: String((e as Error).message).slice(0, 200) }) }
     })()
     return true
+  }
+
+  // ------------------------------------------------------------------------------------------------ email
+
+  /** The emails (and calendar or Drive acts) put up for his yes (src/lib/email.ts). An approval lives in memory only: never read back from disk. */
+  private emails: Check[] = []
+  private emailReportTimer: ReturnType<typeof setTimeout> | null = null
+  private loadEmails(): void {
+    this.emails = readChecks(this.d.stateDir)
+    let changed = false
+    for (const c of this.emails) {
+      // approved before a restart: that yes is gone (he says it again); a send cut off by a restart: can't tell
+      if (c.state === 'approved' || c.state === 'shown') { c.state = 'lapsed'; changed = true }
+      if (c.state === 'sending') { c.state = 'unknown'; changed = true; this.stuckReports.push(this.unknownOf(c)); logEmail(this.d.stateDir, { event: 'cut_off', id: c.id }) }
+    }
+    if (changed) writeChecks(this.d.stateDir, this.emails)
+  }
+  private saveEmails(): void { writeChecks(this.d.stateDir, this.emails) }
+  private sumOf(c: Check): string { return isAction(c) ? summaryOfAction(c) : `the email ${summaryOfEmail(c)}` }
+  private unknownOf(c: Check): string { return isAction(c) ? `I can't tell whether this went through: ${summaryOfAction(c)}. Look before asking again; I won't retry on my own.` : unknownText(c) }
+  /** The email or act waiting for his yes, if any (one at a time; one nobody answered in 6 hours is let go quietly). */
+  private shownEmail(): Check | null {
+    const c = this.emails.findLast(x => x.state === 'shown') ?? null
+    if (c && this.now() - c.at > SHOWN_MS) { c.state = 'lapsed'; this.saveEmails(); logEmail(this.d.stateDir, { event: 'lapsed', id: c.id }); return null }
+    return c
+  }
+
+  /** One question at a time: no check while another waits for his answer, or while the session's own question is open. */
+  private checkRoom(): void {
+    if (waitingChecks(this.store).length) throw new BridgeError(409, 'a WhatsApp message is waiting for his yes: wait for his answer to it first, so one yes means one thing')
+    if (this.shownEmail()) throw new BridgeError(409, 'another email or act is already waiting for his yes: wait for his answer, or let it go with email_drop first')
+    const askedAt = Number(this.store.getMeta('asked_at') ?? 0) || 0
+    if (askedAt > (Number(this.store.getMeta('his_last_at') ?? 0) || 0)) throw new BridgeError(409, 'you asked him a question since his last message: his yes could be for that. Wait for his answer, then put this up on its own, with no question before it')
+  }
+
+  /** The session's email_check: the email goes up for his yes, whole. */
+  private async emailCheck(body: any): Promise<string> {
+    this.checkRoom()
+    let c: EmailCheck
+    try { c = buildCheck(body ?? {}, { stateDir: this.d.stateDir, appDir: process.env.CLAUDE_WA_APP_DIR, now: this.now() }) } catch (e) {
+      if (e instanceof EmailError) throw new BridgeError(400, e.message)
+      throw e
+    }
+    for (const x of this.emails) if (x.state === 'shown' || x.state === 'approved') x.state = 'dropped' // a new one replaces it
+    this.emails.push(c)
+    this.saveEmails()
+    let ids: string[]
+    try { ids = await this.sendSelf(renderEmail(c), undefined, `${EMAIL_TAG}:${c.id}`, true, 'notice') } catch (e) {
+      c.state = 'dropped'; this.saveEmails(); throw e
+    }
+    c.shownIds = ids; c.shownAt = this.now()
+    this.saveEmails()
+    logEmail(this.d.stateDir, { event: 'shown', id: c.id, to: [...c.to, ...c.cc, ...c.bcc], subject: c.subject, files: c.files.map(f => ({ name: f.name, size: f.size })) })
+    log('email_shown', { id: c.id, people: c.to.length + c.cc.length + c.bcc.length, files: c.files.length })
+    return `Shown to him, whole, with "Say yes to send it." Say nothing more now: no note, no question. His plain yes right after it approves exactly this email, and you will be told to send it; anything else lets it go (put it up again after a change).`
+  }
+
+  /** The session's action_check: a calendar invite, a change to an event, a Drive share: the exact call, shown whole. */
+  private async actionCheck(body: any): Promise<string> {
+    this.checkRoom()
+    let a: ActionCheck
+    try { a = buildAction(body ?? {}, { now: this.now() }) } catch (e) {
+      if (e instanceof EmailError) throw new BridgeError(400, e.message)
+      throw e
+    }
+    for (const x of this.emails) if (x.state === 'shown' || x.state === 'approved') x.state = 'dropped'
+    this.emails.push(a)
+    this.saveEmails()
+    let ids: string[]
+    try { ids = await this.sendSelf(renderAction(a), undefined, `${EMAIL_TAG}:${a.id}`, true, 'notice') } catch (e) { a.state = 'dropped'; this.saveEmails(); throw e }
+    a.shownIds = ids; a.shownAt = this.now()
+    this.saveEmails()
+    logEmail(this.d.stateDir, { event: 'shown', id: a.id, kind: 'action', tool: a.tool })
+    log('action_shown', { id: a.id, tool: a.tool })
+    return 'Shown to him, whole, with "Say yes to do it." Say nothing more now. His plain yes right after it approves exactly this call, and you will be told to make it; anything else lets it go.'
+  }
+
+  /**
+   * His answer to the email waiting for his yes: only his first message after it, while it is the last thing he got (no
+   * question of the session's, no brief or notice since), not a quote-reply to something else, with no WhatsApp message
+   * waiting for his yes. A plain yes approves exactly that email, once; a plain no drops it; anything else lets it go.
+   */
+  private async onEmailAnswer(ev: InboundEvent, text: string, prevAt: number, raw?: any): Promise<boolean> {
+    const c = this.shownEmail()
+    if (!c) return false
+    const quotedOther = !!ev.extracted.quoted && !(c.shownIds ?? []).includes(String(ev.extracted.quoted.id ?? ''))
+    // the last thing he got is THIS check, whole (the tag is set once its last piece went), and his message was written
+    // after it finished showing (WhatsApp's own time, to the second): a yes typed before it appeared is not for it
+    const last = this.store.getMeta('last_self_tag') === `${EMAIL_TAG}:${c.id}` && c.shownAt != null && (ev.ts || 0) >= Math.floor(c.shownAt / 1000)
+    // let go; the session is told, so it never says the email still waits (seen in the live run, 12 Dec 2026: "The
+    // email to Sam is still waiting for your yes")
+    const lapse = (why: string) => {
+      c.state = 'lapsed'; this.saveEmails(); logEmail(this.d.stateDir, { event: 'lapsed', id: c.id, why })
+      this.addNote(`${this.sumOf(c)} is NO LONGER waiting for his yes (${why}), so a yes from him now does nothing. Never say it is still waiting. If he still wants it, put it up again (${isAction(c) ? 'action_check' : 'email_check'}) once this is answered.`, this.now())
+      return false
+    }
+    if (!(prevAt < c.at) || !last || quotedOther || waitingChecks(this.store).length || (!isAction(c) && !this.on('email'))) return lapse('it was not his first answer to it')
+    const v = classify(text)
+    if (v.kind === 'approve' && v.strength !== 'ack' && (v.when == null || v.when === 'now') && v.pick == null && !v.bare) {
+      c.state = 'approved'; c.approvedAt = this.now(); this.saveEmails()
+      logEmail(this.d.stateDir, { event: 'approved', id: c.id })
+      log('email_approved', { id: c.id })
+      this.consume(ev, 'email')
+      if (raw?.key) this.reactSelf(raw.key, '✅').catch(() => {}) // heard: the send itself takes the session a moment
+      this.store.enqueue('bridge_note', { summary: isAction(c)
+        ? `He said yes to ${summaryOfAction(c)}. Do it NOW: call ${c.tool} once, with exactly these arguments: ${JSON.stringify(c.args)}. The guard checks the call; anything else is refused. The bridge tells him when it is done: say nothing about it yourself.`
+        : `He said yes to the email ${summaryOfEmail(c)}. Send it NOW: call Gmail's send_message (Claude's Gmail connector) once, with exactly these arguments: ${JSON.stringify(sendArgs(c))}. The guard fills in the files and checks every field; anything else is refused. The bridge tells him when it went: say nothing about it yourself. If you have no send_message tool, tell him in one line that Gmail is not connected to Claude here, so nothing was sent.` })
+      return true
+    }
+    if (v.kind === 'deny' || saysNo(text)) {
+      c.state = 'dropped'; this.saveEmails(); logEmail(this.d.stateDir, { event: 'dropped', id: c.id, by: 'him' })
+      await this.sendSelf(EMAIL_NO, undefined, 'msg', true, 'notice')
+      this.consume(ev, 'email')
+      this.store.enqueue('bridge_note', { summary: `He said no to ${this.sumOf(c)}: it was let go and he was told. Nothing to do unless he asks for a change.` })
+      return true
+    }
+    return lapse('he wrote something else instead of answering it')
+  }
+
+  /** The guard's question before send_message: is this exactly the email he said yes to? Then the call to make. */
+  private emailUse(body: any): { allow: boolean; why?: string; input?: Record<string, unknown> } {
+    if (!this.on('email')) return { allow: false, why: 'email is switched off on this Mac (he types turn on email)' }
+    const c = this.emails.findLast((x): x is EmailCheck => x.state === 'approved' && !isAction(x))
+    if (!c || this.now() - (c.approvedAt ?? 0) > APPROVED_MS) {
+      if (c) { c.state = 'lapsed'; this.saveEmails() }
+      return { allow: false, why: 'no email has his yes right now. Put it up with email_check and wait for his plain yes' }
+    }
+    const input = body?.input && typeof body.input === 'object' ? body.input as Record<string, unknown> : {}
+    if (!isGmailSend(String(body?.tool ?? ''))) return { allow: false, why: 'only the send_message of Claude\'s own Gmail connector sends an email' }
+    const m = mismatch(c, input)
+    if (m) { logEmail(this.d.stateDir, { event: 'refused', id: c.id, why: m }); return { allow: false, why: `${m}. Call send_message with exactly: ${JSON.stringify(sendArgs(c))}` } }
+    let out: Record<string, unknown>
+    try { out = approvedInput(c) } catch (e) {
+      c.state = 'failed'; this.saveEmails()
+      return { allow: false, why: String((e as Error).message) }
+    }
+    c.state = 'sending'; c.usedAt = this.now(); c.toolUseId = typeof body?.toolUseId === 'string' ? body.toolUseId.slice(0, 100) : undefined; this.saveEmails()
+    logEmail(this.d.stateDir, { event: 'sending', id: c.id })
+    log('email_sending', { id: c.id })
+    // no word from the guard after the call: he is told it may or may not have gone
+    if (this.emailReportTimer) clearTimeout(this.emailReportTimer)
+    this.watchReport(c)
+    return { allow: true, input: out }
+  }
+
+  /** No word from the guard a while after the call started: he is told it may or may not have gone. */
+  private watchReport(c: Check): void {
+    if (this.emailReportTimer) clearTimeout(this.emailReportTimer)
+    this.emailReportTimer = setTimeout(() => {
+      this.emailReportTimer = null
+      if (c.state !== 'sending') return
+      c.state = 'unknown'; this.saveEmails(); logEmail(this.d.stateDir, { event: 'no_report', id: c.id })
+      void this.sendSelf(this.unknownOf(c), undefined, 'msg', true, 'notice').catch(() => this.stuckReports.push(this.unknownOf(c)))
+    }, REPORT_MS)
+    this.emailReportTimer.unref?.()
+  }
+
+  /** The guard's question before a held calendar or Drive call: is it exactly the act he said yes to? */
+  private actionUse(body: any): { allow: boolean; why?: string; input?: Record<string, unknown> } {
+    const a = this.emails.findLast((x): x is ActionCheck => x.state === 'approved' && isAction(x))
+    if (!a || this.now() - (a.approvedAt ?? 0) > APPROVED_MS) {
+      if (a) { a.state = 'lapsed'; this.saveEmails() }
+      return { allow: false, why: 'he has not said yes to this. Put it up with action_check (the exact tool and arguments) and wait for his plain yes' }
+    }
+    const input = body?.input && typeof body.input === 'object' ? body.input as Record<string, unknown> : {}
+    const m = actionMismatch(a, String(body?.tool ?? ''), input)
+    if (m) { logEmail(this.d.stateDir, { event: 'refused', id: a.id, why: m }); return { allow: false, why: `${m}. Call ${a.tool} with exactly: ${JSON.stringify(a.args)}` } }
+    a.state = 'sending'; a.usedAt = this.now(); a.toolUseId = typeof body?.toolUseId === 'string' ? body.toolUseId.slice(0, 100) : undefined; this.saveEmails()
+    logEmail(this.d.stateDir, { event: 'doing', id: a.id, tool: a.tool })
+    this.watchReport(a)
+    return { allow: true, input: a.args }
+  }
+
+  /** The guard's word after a held calendar or Drive call. */
+  private async actionDone(body: any): Promise<void> {
+    const a = this.emails.findLast((x): x is ActionCheck => x.state === 'sending' && isAction(x) && (!x.toolUseId || x.toolUseId === body?.toolUseId))
+    if (!a) return
+    if (this.emailReportTimer) { clearTimeout(this.emailReportTimer); this.emailReportTimer = null }
+    const ok = body?.ok === true
+    a.state = ok ? 'sent' : 'failed'; a.doneAt = this.now(); a.result = String(body?.detail ?? '').slice(0, 200)
+    this.saveEmails()
+    logEmail(this.d.stateDir, { event: ok ? 'done' : 'failed', id: a.id })
+    const text = ok ? doneText(a) : notDoneText(a, a.result || 'it failed')
+    await this.sendSelf(text, undefined, 'msg', true, 'notice').catch(() => this.stuckReports.push(text))
+    this.store.enqueue('bridge_note', { summary: `${ok ? 'Done' : 'NOT done'}: ${summaryOfAction(a)}. He has been told: do not repeat it.` })
+  }
+
+  /** The guard's word after send_message: he hears how it went from the bridge, once. */
+  private async emailDone(body: any): Promise<void> {
+    // only the result of the very call that used the approval (a refused retry's failure must not say "not sent")
+    const c = this.emails.findLast((x): x is EmailCheck => x.state === 'sending' && !isAction(x) && (!x.toolUseId || x.toolUseId === body?.toolUseId))
+    if (!c) return
+    if (this.emailReportTimer) { clearTimeout(this.emailReportTimer); this.emailReportTimer = null }
+    const ok = body?.ok === true
+    c.state = ok ? 'sent' : 'failed'; c.doneAt = this.now(); c.result = String(body?.detail ?? '').slice(0, 200)
+    this.saveEmails()
+    logEmail(this.d.stateDir, { event: ok ? 'sent' : 'failed', id: c.id, ...(c.result ? { detail: c.result } : {}) })
+    log(ok ? 'email_sent' : 'email_failed', { id: c.id })
+    const text = ok ? sentText(c) : notSentText(c, c.result || 'Gmail said no')
+    await this.sendSelf(text, undefined, 'msg', true, 'notice').catch(() => this.stuckReports.push(text))
+    this.store.enqueue('bridge_note', { summary: `${ok ? 'Sent' : 'NOT sent'}: the email ${summaryOfEmail(c)}${ok ? '' : ` (${c.result || 'Gmail said no'})`}. He has been told: do not repeat it.${ok ? '' : ' To try again, put it up again with email_check after he asks.'}` })
+  }
+
+  // ------------------------------------------------------------------------------------------------ his Claude connectors
+
+  private connecting = new Set<Service>()
+  /** The session's connect_service: a link on his phone to connect Gmail, Calendar, Drive or Outlook to Claude; the session starts again once it is in. */
+  private async connectService(body: any): Promise<string> {
+    const s = serviceNamed(body?.service)
+    if (!s) return `${OTHER_MAIL} Tell him that in one line.`
+    const kind = this.d.loginKind?.() ?? loginKind({ stateDir: this.d.stateDir, tokenKeychain: process.env.CLAUDE_WA_TOKEN_KEYCHAIN })
+    const say = (t: string) => this.sendSelf(t, undefined, 'msg', true, 'notice')
+    if (kind === 'token') {
+      await say(tokenText(s, existsSync(join(this.d.stateDir, 'claude-token')))); log('connect', { service: s, result: 'token' })
+      return `He has been told why it can't connect (this assistant runs on a saved Claude token, which never gets connectors) and what to do. ${TOLD}`
+    }
+    if (this.connecting.has(s)) return `Already waiting for him to finish connecting ${SERVICES[s].name}: the bridge tells him when it is in. Say nothing about it.`
+    // On his Claude account already (the last scan saw it), but he hasn't let Alfred use it: the one step, never the
+    // connect flow (the coordinator's call, 12 Dec 2026). The connect flow is only for a service not on his account.
+    const app = findApp(this.d.stateDir, SERVICES[s].name)
+    if (app && !app.on && app.status !== 'not seen now') {
+      await say(notKeptText(app.label)); log('connect', { service: s, result: 'not_kept' })
+      return `${app.label} is on his Claude account, but he has not let you use it: he was told the one step ("let ${PRODUCT.title} use ${app.label}"). ${TOLD}`
+    }
+    if (!this.d.connect) { await say(pageText(s)); return `He was sent the connectors page. ${TOLD}` }
+    this.connecting.add(s)
+    const c = this.d.connect.start(s)
+    const link = await c.link
+    await say(link ? linkText(s, link) : pageText(s))
+    log('connect', { service: s, link: !!link })
+    void c.done.then(async r => {
+      this.connecting.delete(s)
+      log('connect_done', { service: s, ok: r.ok })
+      if (r.ok) {
+        // connected on his own ask from here: that is his yes to Alfred using it (kept, and not announced again as new)
+        try { chooseApp(this.d.stateDir, connectorName(s), true); writeTold(this.d.stateDir, [connectorName(s)], new Date(this.now())) } catch (e) { log('connect_keep_failed', { service: s, error: String((e as Error).message).slice(0, 200) }) }
+        bumpConnectStamp(this.d.stateDir, this.now()) // the session starts again once idle, with the new tools
+        await say(connectedText(s)).catch(() => {})
+        this.store.enqueue('bridge_note', { summary: `${SERVICES[s].name} is now connected to Claude. Its tools come when this session starts again (in a moment, once you are idle). Then do what he asked for. He has been told: do not repeat it.` })
+      } else if (link) await say(notConnectedText(s)).catch(() => {})
+    }).catch(() => this.connecting.delete(s))
+    return `He got ${link ? 'a link' : 'the connectors page'} to connect ${SERVICES[s].name} on his phone. ${TOLD} When it is in, the bridge tells him and you start again with its tools.${s === 'outlook' ? ` ${OUTLOOK_NOTE}` : ''}`
+  }
+
+  // ------------------------------------------------------------------------------------------------ saved passwords (Vault)
+
+
+  /**
+   * The session's `vault` call while Vault is not in (cmd offer, or any command): offered when it helps, at most once in
+   * 30 days, only on a Mac that can run it and for an administrator, never for a bank or mail site, never while another
+   * question waits for him. At a sign-in wall the bridge says the line itself (his plain yes installs it); at a code the
+   * session adds the line to its own message (his reply there is the code; "install vault" is the yes).
+   */
+  private async vaultOffer(body: any): Promise<string> {
+    const v = this.d.vault!
+    const site = siteOf(body?.url)
+    const host = site?.host
+    const reason: 'login' | 'code' = body?.reason === 'code' ? 'code' : 'login'
+    const browser = !!this.d.browser && this.on('browser')
+    const meanwhile = reason === 'code' ? 'Ask him for the code as usual.' : browser && host ? `Offer "sign me in to ${host}" (a window on his Mac) instead.` : 'Tell him he needs to sign in there himself.'
+    if (host && isMoneySite(host)) return `${moneyRefusal(host)} Tell him that in one line.`
+    if (host && isMailSite(host)) return `${host} is a mail or Google sign-in page: never through Vault or a browser. Use his Claude connectors (connect_service).`
+    const fit = v.fits()
+    if (!fit.ok) return `Vault can't run on this Mac (${fit.why}): no offer. ${meanwhile}`
+    if (!v.admin()) return `Vault needs an administrator's Mac password and his account isn't one: no offer. ${meanwhile}`
+    const o = readVaultOffer(this.d.stateDir)
+    if (offeredLately(o, this.now())) return `Vault was offered on ${o.at!.slice(0, 10)} (${o.answer === 'no' ? 'he said no' : o.answer === 'yes' ? 'he said yes; it is not in yet' : 'no answer'}): not again for 30 days, and don't bring it up yourself. ${meanwhile}`
+    const browserAsk = readAsk(this.d.stateDir)
+    let busy = !!(browserAsk.askedAt && !browserAsk.answer) || !!this.offerWaiting() || this.vaultInstalling
+    try { this.checkRoom() } catch { busy = true } // a WhatsApp check, an email or act, or the session's own question waits
+    if (busy) return `Something else is waiting for his answer: no Vault offer now. ${meanwhile}`
+    const job = body?.job == null ? undefined : clean(body.job).replace(/\s+/g, ' ').trim().slice(0, 160) || undefined
+    const note: VaultOffer = { at: new Date(this.now()).toISOString(), reason, ...(host ? { site: host } : {}), ...(job ? { job } : {}) }
+    if (reason === 'code') {
+      writeVaultOffer(this.d.stateDir, { ...note, answer: 'lapsed' }) // the yes for this one is his own "install vault"
+      log('vault_offered', { reason })
+      return `Ask him for the code as usual, and end that message with this line, word for word: "${OFFER_CODE_LINE}"`
+    }
+    writeVaultOffer(this.d.stateDir, note)
+    try { writeVaultOffer(this.d.stateDir, { ...note, ids: await this.sendSelf(offerLine(host), undefined, VAULT_TAG, true, 'notice') }) } catch (e) {
+      writeVaultOffer(this.d.stateDir, o); throw e
+    }
+    log('vault_offered', { reason })
+    return `He was just offered Vault, by the bridge (the last thing he sees). Say nothing more now. His yes opens its installer on his Mac, and once it is in you are told to go back to ${job ? `"${job}"` : 'the job'}; a no gets the bridge's own line about ${browser && host ? `"sign me in to ${host}"` : 'installing it later'}.`
+  }
+
+  /**
+   * "install vault", "lock vault", "remove vault" / "forget my passwords" (any time), and his first message after the
+   * offer at a sign-in wall when it is a plain yes or no, under the same rules as the logins ask: a "yes" meant for
+   * anything else never opens the installer.
+   */
+  private async onVaultWords(ev: InboundEvent, text: string, prevAt: number, raw?: any): Promise<boolean> {
+    const o = readVaultOffer(this.d.stateDir)
+    const open = !!o.at && !o.answer && o.reason === 'login'
+    const now = new Date(this.now()).toISOString()
+    const answer = (a: 'yes' | 'no' | 'lapsed') => { if (open) writeVaultOffer(this.d.stateDir, { ...o, answer: a, answeredAt: now }) }
+    const words = vaultWords(text)
+    if (words === 'install') { answer('yes'); return this.installVault(ev, open ? o : null) }
+    if (words === 'lock') { answer('lapsed'); return this.lockVault(ev) }
+    if (words === 'remove') { answer('lapsed'); return this.removeVault(ev) }
+    if (!open) return false
+    const at = Date.parse(o.at!)
+    const quotedOther = !!ev.extracted.quoted && !(o.ids ?? []).includes(String(ev.extracted.quoted.id ?? ''))
+    if (!(prevAt < at && this.now() - at < ASK_ANSWER_MS) || this.store.getMeta('last_self_tag') !== VAULT_TAG || quotedOther
+      || waitingChecks(this.store).length || (ev.ts || 0) < Math.floor(at / 1000)) { answer('lapsed'); return false }
+    const v = classify(text)
+    if (v.kind === 'approve' && v.strength !== 'ack' && v.when == null && v.pick == null && !v.bare) {
+      answer('yes')
+      if (raw?.key) this.reactSelf(raw.key, '✅').catch(() => {}) // heard
+      return this.installVault(ev, o)
+    }
+    if (v.kind === 'deny' || saysNo(text)) {
+      answer('no')
+      await this.sendSelf(declinedText(o.site, !!this.d.browser && this.on('browser')), undefined, 'msg', true, 'notice')
+      this.store.enqueue('bridge_note', { summary: `He said no to Vault (asked again in 30 days at the earliest). He was told he can say "sign me in to ${o.site ?? 'the site'}" or install vault later. Do not repeat it.` })
+      return this.consume(ev, 'vault')
+    }
+    answer('lapsed')
+    return false
+  }
+
+  /** "lock vault": no sign-ins until he unlocks it in Terminal (an agent command: no password needed to lock). */
+  private lockVault(ev: InboundEvent): true {
+    this.consume(ev, 'vault')
+    const v = this.d.vault!
+    void (async () => {
+      if (!v.installed()) { await this.sendSelf(VAULT_NONE, undefined, 'msg', true, 'notice').catch(() => {}); return }
+      const r = await v.send({ cmd: 'lock' } as any).catch(e => ({ error: (e as Error).message }))
+      logUse(this.d.stateDir, { cmd: 'lock', by: 'him', result: (r as any).locked ? 'locked' : 'error' }, new Date(this.now()))
+      await this.sendSelf((r as any).locked ? VAULT_LOCKED : `I couldn't lock Vault (${String((r as any).error ?? 'no answer').slice(0, 80)}). In Terminal: vault lock`, undefined, 'msg', true, 'notice').catch(() => {})
+    })()
+    return true
+  }
+
+  /** "remove vault" / "forget my passwords": locked at once, then Vault's own uninstall in Terminal (his Mac password, then DELETE), at the Mac. */
+  private removeVault(ev: InboundEvent): true {
+    this.consume(ev, 'vault')
+    const v = this.d.vault!
+    const say = (t: string) => this.sendSelf(t, undefined, 'msg', true, 'notice').catch(() => {})
+    void (async () => {
+      // a pending install is called off, and counts as a no (no offer for 30 days)
+      const pending = this.vaultInstalling
+      this.vaultInstalling = false
+      if (this.vaultAtMacTimer) { clearInterval(this.vaultAtMacTimer); this.vaultAtMacTimer = null; this.atMacDone?.() }
+      writeVaultOffer(this.d.stateDir, { ...readVaultOffer(this.d.stateDir), at: new Date(this.now()).toISOString(), answer: 'no', answeredAt: new Date(this.now()).toISOString(), installing: undefined, installingAt: undefined })
+      if (!v.installed()) { await say(pending ? VAULT_INSTALL_CALLED_OFF : this.d.browser ? `${VAULT_NOT_INSTALLED} To delete the logins my browser copied from your Chrome, say forget my logins.` : VAULT_NOT_INSTALLED); return }
+      const locked = await v.send({ cmd: 'lock' } as any).then((r: any) => r?.locked === true).catch(() => false)
+      logUse(this.d.stateDir, { cmd: 'remove', by: 'him', result: locked ? 'locked' : 'lock failed' }, new Date(this.now()))
+      if (!locked) { await say(VAULT_LOCK_FAILED); return }
+      if (!v.atMac()) { await say(VAULT_REMOVE_WHEN_BACK); await this.waitAtMac(v); if (!v.atMac() || !v.installed()) return }
+      const r = await v.openUninstaller()
+      if (!r.ok) { await say(`Vault is locked, but I couldn't open Terminal (${r.error ?? 'no reason given'}). In Terminal: vault uninstall`); return }
+      this.vaultWaited = false
+      await say(VAULT_REMOVING)
+      const until = this.now() + 30 * 60_000
+      const t = setInterval(() => {
+        if (!v.installed()) { clearInterval(t); log('vault_removed', {}); void say(VAULT_REMOVED); return }
+        if (this.now() > until || this.status === 'stopped') clearInterval(t)
+      }, this.d.vaultWatchMs ?? 15_000)
+      t.unref?.()
+    })()
+    return true
+  }
+
+  /**
+   * Vault's own installer in a Terminal window on his Mac (he types his Mac password there, and its welcome offers to
+   * bring in his Chrome passwords: Vault starts empty). Then he hears when it is in and how many logins it holds, and the
+   * job that hit the sign-in wall goes on. Not in after 30 minutes (window closed, cancelled, stopped): he is told.
+   */
+  private installVault(ev: InboundEvent | null, offer: VaultOffer | null = null): true {
+    if (ev) this.consume(ev, 'vault')
+    const v = this.d.vault!
+    const say = (t: string) => this.sendSelf(t, undefined, 'msg', true, 'notice').catch(e => log('vault_say_failed', { error: String((e as Error).message).slice(0, 200) }))
+    if (this.vaultInstalling) { void say(VAULT_BUSY); return true } // one install at a time
+    void (async () => {
+      if (!this.on('vault')) { await say(VAULT_OFF); return }
+      if (v.installed()) { await say(VAULT_ALREADY); return }
+      const fit = v.fits()
+      if (!fit.ok) { await say(notFitText(fit.why, !!this.d.browser && this.on('browser'))); log('vault_install', { ok: false, why: fit.why }); return }
+      if (!v.admin()) { await say(VAULT_NOT_ADMIN); log('vault_install', { ok: false, why: 'not an administrator' }); return }
+      this.vaultInstalling = true
+      this.setInstalling('waiting')
+      try {
+        // the installer waits for his Mac password: open it only while he is at the Mac (else at his next time there, within a day)
+        if (!v.atMac()) {
+          if (ev) await say(VAULT_WHEN_BACK)
+          log('vault_install', { waiting: 'for him at the Mac' })
+          await this.waitAtMac(v)
+          if (!this.vaultInstalling || !v.atMac() || v.installed()) return // called off ("remove vault"), a day passed, or in already
+        }
+        const r = await v.openInstaller()
+        log('vault_install', { ok: r.ok, opened: true })
+        if (!r.ok) { await say(`I couldn't open Terminal on your Mac (${r.error ?? 'no reason given'}). In Terminal, paste: curl -fsSL https://raw.githubusercontent.com/udayanwalvekar/vault/main/install.sh | bash`); return }
+        this.setInstalling('opened')
+        await say(this.vaultWaited ? VAULT_OPEN_NOW : VAULT_OPENING)
+        this.vaultWaited = false
+        await this.watchInstall(v)
+      } finally { this.vaultInstalling = false; this.setInstalling(null) }
+    })()
+    return true
+  }
+
+  /** One install at a time, noted on disk (a bridge restart picks it up again: resumeVaultInstall). */
+  private vaultInstalling = false
+  private setInstalling(stage: 'waiting' | 'opened' | null): void {
+    const o = readVaultOffer(this.d.stateDir)
+    writeVaultOffer(this.d.stateDir, stage ? { ...o, installing: stage, installingAt: new Date(this.now()).toISOString() } : { ...o, installing: undefined, installingAt: undefined })
+  }
+  /** After a restart: an install that was waiting for him or open in Terminal goes on (within a day / an hour). */
+  private resumeVaultInstall(): void {
+    const v = this.d.vault
+    const o = readVaultOffer(this.d.stateDir)
+    if (!v || !o.installing || !o.installingAt || this.vaultInstalling) return
+    const age = this.now() - Date.parse(o.installingAt)
+    if (o.installing === 'opened' && age < 3600_000) {
+      this.vaultInstalling = true
+      void this.watchInstall(v).finally(() => { this.vaultInstalling = false; this.setInstalling(null) })
+    } else if (o.installing === 'waiting' && age < 24 * 3600_000) this.installVault(null)
+    else this.setInstalling(null)
+  }
+
+  /** After the installer opened: in (then its logins: the welcome may still be importing his Chrome passwords), or not. */
+  private async watchInstall(v: VaultControl): Promise<void> {
+    const every = this.d.vaultWatchMs ?? 15_000
+    const wait = () => new Promise(r => { const t = setTimeout(r, every); t.unref?.() })
+    const say = (t: string) => this.sendSelf(t, undefined, 'msg', true, 'notice').catch(() => {})
+    let until = this.now() + 30 * 60_000
+    while (!v.installed()) {
+      if (this.now() > until || this.status === 'stopped') { log('vault_install', { ok: false, why: 'not in after 30 minutes' }); await say(VAULT_NOT_FINISHED); return }
+      await wait()
+    }
+    log('vault_installed', {})
+    // its welcome offers his Chrome passwords right after: give it up to 10 minutes to bring them in
+    let logins = 0
+    until = this.now() + 10 * 60_000
+    for (;;) {
+      const st: any = await v.send({ cmd: 'status' } as any).catch(() => ({}))
+      logins = Number(st.logins) || 0
+      if (logins > 0 || this.now() > until || this.status === 'stopped') break
+      if (!v.installed()) return // removed again meanwhile: nothing to say about it being in
+      await wait()
+    }
+    if (this.status === 'stopped') return
+    // the offer that led here, read now (not when the install began): the job that hit the wall
+    const o = readVaultOffer(this.d.stateDir)
+    const offer = o.answer === 'yes' && o.at && this.now() - Date.parse(o.at) < 2 * 24 * 3600_000 ? o : null
+    // the job that hit the wall goes on: in his words when the session gave them, else by its site
+    const job = offer?.job ?? (offer?.site ? `what you asked on ${offer.site}` : undefined)
+    await say(installedText(logins, job))
+    if (job || offer?.site) this.store.enqueue('bridge_note', { summary: logins > 0
+      ? `Vault is installed with ${logins} saved logins. Go back to the job that hit the sign-in${job ? `: "${job}"` : ''}${offer?.site ? ` on ${offer.site}` : ''}: vault open its sign-in page, login, finish the job and tell him the result. If it says no_login, tell him he can add that one in Terminal: vault add https://${offer?.site ?? 'site.example'} you@example.com (in Terminal). He has been told Vault is in: do not repeat that.`
+      : `Vault is installed but holds no logins yet; he was told how to add them (vault import / vault add). When he says try again, go back to${job ? ` "${job}"` : ' the job'}${offer?.site ? ` on ${offer.site}` : ''} through Vault.` })
+  }
+
+  private vaultWaited = false
+  /** Wait (up to a day) until he is at the Mac; one wait at a time. */
+  private atMacDone: (() => void) | null = null
+  private waitAtMac(v: VaultControl): Promise<void> {
+    this.vaultWaited = true
+    return new Promise(resolve => {
+      if (this.vaultAtMacTimer) { clearInterval(this.vaultAtMacTimer); this.atMacDone?.() }
+      this.atMacDone = resolve
+      const until = this.now() + 24 * 3600_000
+      this.vaultAtMacTimer = setInterval(() => {
+        if (v.atMac() || this.now() > until || this.status === 'stopped') { clearInterval(this.vaultAtMacTimer!); this.vaultAtMacTimer = null; resolve() }
+      }, this.d.vaultWatchMs ? this.d.vaultWatchMs : 30_000)
+      this.vaultAtMacTimer.unref?.()
+    })
+  }
+  private vaultAtMacTimer: ReturnType<typeof setInterval> | null = null
+
+  /** The session's `vault` tool: one command to Vault's gateway, checked first, every use logged (never what was typed). */
+  private async vaultUse(body: any): Promise<string> {
+    const v = this.d.vault
+    if (!v) throw new BridgeError(503, 'saved passwords are not set up on this Mac')
+    // not in yet: a sign-in attempt (or the session's explicit offer) is the moment to offer it, at most once in 30
+    // days; a look at its status is not (the live run, 12 Dec 2026: a status check offered it with no site or job)
+    if (!v.installed()) {
+      if (!['offer', 'open', 'goto', 'login'].includes(String(body?.cmd ?? ''))) return 'Vault is not installed on this Mac. At a sign-in his copied logins don\'t get past, or a one-time code a site asks for, call vault with cmd offer, url (the site), reason (login or code) and job (his ask in a few words).'
+      if (!siteOf(body?.url)) return 'Vault is not installed on this Mac. To offer it, call vault with cmd offer, url (the https page that wants the sign-in), reason (login or code) and job (his ask in a few words).'
+      return this.vaultOffer(body)
+    }
+    if (body?.cmd === 'offer') return 'Vault is installed: open the sign-in page with vault (cmd open), then login.'
+    try {
+      const { reply, log: rec } = await useVault(v, body ?? {})
+      logUse(this.d.stateDir, rec, new Date(this.now()))
+      if (rec.cmd === 'login') log('vault_login', { site: rec.site ?? null, result: rec.result })
+      return vaultReplyText(reply, rec.cmd as any)
+    } catch (e) {
+      if (e instanceof VaultRefused) {
+        logUse(this.d.stateDir, { cmd: String(body?.cmd ?? '').slice(0, 10), refused: e.message.slice(0, 160) }, new Date(this.now()))
+        throw new BridgeError(400, e.message)
+      }
+      throw new BridgeError(502, (e as Error).message)
+    }
   }
 
   /**
@@ -867,6 +1547,48 @@ export class Bridge {
   }
 
   /**
+   * Apps from her Claude account she hasn't heard about: the first time Alfred sees them (what it uses, what it leaves
+   * alone), and each new one after (off unless it is a personal one). Never over a send check waiting for her yes.
+   */
+  async tellApps(): Promise<boolean> {
+    if (this.status !== 'connected' || this.previewIsLast()) return false
+    // only on a claude.ai login: ccd's accounts and a saved token load no connector, whatever the account has
+    if (readAppsLast(this.d.stateDir).source !== 'login') return false
+    const all = appRows(this.d.stateDir)
+    const told = readTold(this.d.stateDir)
+    const fresh = all.filter(r => !told.names.includes(r.name))
+    if (!fresh.length) return false
+    // an install updated from before this line existed (the updater left whats-new.json; a new setup marks them told
+    // itself): the release's own message is the one he approved, so the first-start line is kept, not sent. An app she
+    // asks for that is left alone still gets "say let <name> use X" in the moment.
+    if (!told.at && existsSync(join(this.d.stateDir, 'whats-new.json'))) {
+      writeTold(this.d.stateDir, all.map(r => r.name))
+      log('apps_told', { first: true, apps: fresh.length, silent: 'updated install' })
+      return false
+    }
+    const text = told.at ? newAppsText(fresh) : firstAppsText(all)
+    writeTold(this.d.stateDir, all.map(r => r.name))
+    if (text) await this.sendSelf(text, undefined, 'msg', true, 'notice')
+    log('apps_told', { first: !told.at, apps: fresh.length })
+    return true
+  }
+
+  /** "settings", with what this Mac has: WhatsApp for Mac (old chats come from it) and the keep-awake switch */
+  private settingsNow(): string {
+    return settingsText(this.settings, this.briefAt(), {
+      historyReady: this.d.historyReady?.(), product: RUN(), whatsappApp: this.d.hasWhatsAppApp?.(),
+      awake: this.d.keepAwake !== undefined ? readSwitch(this.d.stateDir, KEEP_AWAKE_FILE).on : undefined,
+    })
+  }
+
+  /** A voice note came while voice notes were still getting ready; now they work: one line, once. */
+  private async tellVoiceReady(): Promise<void> {
+    if (!this.store.getMeta('voice_waiting') || !this.d.voiceReady?.().ready) return
+    this.store.setMeta('voice_waiting', '')
+    await this.sendSelf(VOICE_READY, undefined, 'msg', true, 'notice').catch(() => {})
+  }
+
+  /**
    * Words the bridge answers itself, at once and without a model: the welcome on his first message after
    * linking, "settings", "turn off <part>", and "what are my agents doing?". True = handled here.
    */
@@ -885,10 +1607,46 @@ export class Bridge {
     if (!text) return false
     // Build your own feature: his yes to a new add-on, "my features", "turn off X", "remove X" (X = one of his add-ons)
     if (this.on('addons') && await this.onAddonWords(text, ev, raw)) return true
+    // Email: his answer to the email that is waiting for his yes (only while it is the last thing he got)
+    if (await this.onEmailAnswer(ev, text, prevAt, raw)) return true
     // Alfred's own browser: "copy my logins (again)", "forget my logins", his answer to the one-time ask
     if (this.d.browser && await this.onBrowserWords(ev, text, prevAt)) return true
+    // Saved passwords: "install vault", his answer to the one-time ask about Vault
+    if (this.d.vault && await this.onVaultWords(ev, text, prevAt, raw)) return true
+    // keep this Mac awake while it is plugged in (no password; the bridge holds it), or let it sleep again
+    const aw = awakeWords(text)
+    if (aw) {
+      writeSwitch(this.d.stateDir, KEEP_AWAKE_FILE, { on: aw === 'on' })
+      const holding = this.d.keepAwake?.sync()
+      log('keep_awake', { on: aw === 'on', holding: holding ?? null })
+      await this.sendSelf(aw === 'on' ? AWAKE_ON : AWAKE_OFF, undefined, 'msg', true, 'notice')
+      return this.consume(ev, 'keep-awake')
+    }
+    // apps from her Claude account: "which apps can you use?", "let Alfred use Slack", "stop using Slack" (a name that
+    // is none of her apps goes on to the session as usual: "let Alfred use my browser" is not about connectors)
+    // a quote-reply is an answer to something, never these words
+    const aw2 = ev.extracted.quoted ? null : appsWords(text)
+    const last = readAppsLast(this.d.stateDir), src = last.source
+    if (aw2?.do === 'list') {
+      await this.sendSelf(appsListText(appRows(this.d.stateDir), src, last.ok !== false || !Object.keys(last).length), undefined, 'msg', true, 'notice')
+      return this.consume(ev, 'apps')
+    }
+    // "turn on/off X" for a part of Alfred is the switch below, never an app
+    if (aw2 && !(aw2.what && parseSwitch(text))) {
+      const app = findApp(this.d.stateDir, aw2.what)
+      if (!app && aw2.do === 'on' && aw2.exact) {
+        await this.sendSelf(src && src !== 'login' ? NO_APPS_ON_SIGNIN : appUnknownText(aw2.what, appRows(this.d.stateDir)), undefined, 'msg', true, 'notice')
+        return this.consume(ev, 'apps')
+      }
+      if (app) {
+        chooseApp(this.d.stateDir, app.name, aw2.do === 'on')
+        log('apps_choice', { app: app.label, on: aw2.do === 'on' })
+        await this.sendSelf(aw2.do === 'on' ? appOnText(app.label, personalApp(app.label)) : appOffText(app.label), undefined, 'msg', true, 'notice')
+        return this.consume(ev, 'apps')
+      }
+    }
     if (isSettingsAsk(text)) {
-      await this.sendSelf(settingsText(this.settings, this.briefAt(), { historyReady: this.d.historyReady?.(), product: RUN() }), undefined, 'msg', true, 'notice')
+      await this.sendSelf(this.settingsNow(), undefined, 'msg', true, 'notice')
       return this.consume(ev, 'settings')
     }
     const sw = parseSwitch(text)
@@ -935,6 +1693,10 @@ export class Bridge {
 
   /** Mark his message handled (never a turn of the session). */
   private consume(ev: InboundEvent, what: string): true {
+    // the bridge took this message for something else (an email's yes, Vault, the logins ask, a switch): it can never
+    // also count as a yes the session claims for a waiting message (review, 12 Dec 2026: one yes approved an email AND
+    // let the session's next send_check go on it)
+    this.setUnclaimed(null)
     this.store.enqueue('bridge_word', { what }, ev.id)
     this.board.say('him', ev.text)
     return true
@@ -953,7 +1715,9 @@ export class Bridge {
       const g = d.items.find(i => i.kind === 'group')
       const text = g
         ? `${SEND_MARK} Making the group ${plain(g.name, 100)} was cut off by a restart, so I can't tell whether it exists or its first message went. Look in your WhatsApp before asking again. I won't retry on my own.`
-        : `${SEND_MARK} A send to ${namesOf(d).join(', ')} was cut off by a restart: ${done} of ${total} went, the rest did not or I can't tell. I won't retry on my own.`
+        : isGroupChange(d)
+          ? `${SEND_MARK} A change to ${namesOf(d).join(', ')} was cut off by a restart, so I can't tell whether it was done. Look in the group's info before asking again. I won't retry on my own.`
+          : `${SEND_MARK} A send to ${namesOf(d).join(', ')} was cut off by a restart: ${done} of ${total} went, the rest did not or I can't tell. I won't retry on my own.`
       this.store.enqueue('draft_result', { code: d.code, ok: done, failed: total - done, summary: `${text}\n${this.resultNote(d.code)}` })
       this.stuckReports.push(text)
       log('draft_cut_off', { code: d.code, done, total })
@@ -1006,9 +1770,11 @@ export class Bridge {
       this.backoffMs = 1000
       if (!this.store.getMeta('first_connected_at')) this.store.setMeta('first_connected_at', String(Math.floor(this.now() / 1000)))
       this.store.setMeta('logged_out_at', '')
+      this.store.setMeta('logout_notified', '')
       log('connected', { me: this.me ? redact(this.selfJid!) : null })
       this.reportStuckDrafts()
-      void this.tellWhatsNew().then(() => { this.tellAllOnLate(); return this.tellAddonSkips() })
+      void this.tellVoiceReady()
+      void this.tellWhatsNew().then(() => { this.tellAllOnLate(); this.resumeVaultInstall(); return this.tellAddonSkips() })
     } else if (u.connection === 'close') {
       const code = u.lastDisconnect?.error?.output?.statusCode ?? u.lastDisconnect?.error?.statusCode
       this.lastDisconnectCode = typeof code === 'number' ? code : null
@@ -1016,6 +1782,13 @@ export class Bridge {
         // Logged out from the phone. Retrying can't fix this; an earlier bot looped
         // ~1,600 times here. Stay up, report it, wait for a re-pair.
         this.status = 'logged_out'
+        // WhatsApp can't carry this news any more (her phone unused for 14 days, or this Mac removed under Linked
+        // devices): one notification on the Mac, once per logout, with the next step
+        // (noted only once it showed: a failed one is tried again when the bridge next meets the logout, at its restart)
+        if (!this.store.getMeta('logout_notified') && this.d.notifyMac && !this.notifyingLogout) {
+          this.notifyingLogout = true
+          void this.d.notifyMac(PRODUCT.title, loggedOutNote(PRODUCT.title)).then(ok => { log('logged_out_notified', { ok }); if (ok) this.store.setMeta('logout_notified', new Date(this.now()).toISOString()) }).finally(() => { this.notifyingLogout = false })
+        }
         this.store.setMeta('logged_out_at', new Date(this.now()).toISOString())
         log('logged_out', {})
         return
@@ -1174,8 +1947,79 @@ export class Bridge {
       }, greet ? this.t.greetWaitMs : this.t.verdictWaitMs)
       t.unref()
     }
+    // the Mac slept while she wrote this: one line that it came late, before anything else is said
+    this.wakeCheck()
+    if (ev.ts) await this.sayCameLate(ev.ts * 1000).catch(() => {})
+    // Claude can't answer right now (her plan's limit, a lapsed login): she hears that, not "On it." and silence
+    if (this.spell && !plainGreeting && !unsentApproval) void this.sayStill()
     this.talkAbout({ id, key: raw.key, payload, busy, unsentApproval, wallAt })
     await this.pump()
+  }
+
+  /**
+   * FB-3 (fresh-Mac run, 12 Dec 2026: a reminder came late with no word, and "did I miss anything?" couldn't be
+   * answered): the Mac slept from `from` to `to`. The session is told (so it can answer that), reminders due then say
+   * so, and the first message of hers sent while it slept gets one line before its answer.
+   */
+  noteSlept(from: number, to: number): void {
+    // Power Nap wakes a sleeping Mac for moments: pieces of one night close together are one sleep
+    const prev = this.slept
+    if (prev && !prev.told && from - prev.to < 15 * 60_000) from = prev.from
+    this.slept = { from, to, told: false }
+    this.store.setMeta('last_sleep', JSON.stringify({ from, to, told: false }))
+    log('mac_slept', { minutes: Math.round((to - from) / 60_000) })
+    this.addNote(`this Mac was asleep (or off) from ${clockOf(from)} to ${clockOf(to)}: nothing ran in between. Reminders and tasks due then ran late, and his messages from then were answered late. If he asks whether he missed anything, say exactly this; what other people sent meanwhile is in his chats (old chats, if on).`, to)
+  }
+
+  /**
+   * Did the Mac just sleep? Asked by the clock tick and, first, by whatever runs at a wake (a due reminder, a message
+   * that waited): on a wake every timer is late at once, and the reminder must not go out before the sleep is known.
+   */
+  private wakeCheck(): void {
+    if (!this.awakeAt) return
+    const now = this.wallNow(), mono = this.monoNow()
+    // asleep = the wall clock moved on while the Mac's own running clock did not (a busy bridge moves both)
+    if (now - this.awakeAt - (mono - this.awakeMono) > SLEPT_GAP_MS) this.noteSlept(this.awakeAt, now)
+    this.awakeAt = now; this.awakeMono = mono
+  }
+  private wallNow(): number { return this.d.clocks?.wall() ?? Date.now() }
+  private monoNow(): number { return this.d.clocks?.mono() ?? Number(process.hrtime.bigint() / 1_000_000n) }
+
+  /** "My Mac was asleep from 23:10 to 07:40, so this came late." Once per sleep, for her first message sent during it. */
+  private async sayCameLate(sentAtMs: number): Promise<void> {
+    const sl = this.slept
+    if (!sl || sl.told || !(sentAtMs >= sl.from - 60_000 && sentAtMs <= sl.to)) return
+    sl.told = true
+    this.store.setMeta('last_sleep', JSON.stringify({ from: sl.from, to: sl.to, told: true }))
+    await this.sayTalk(`My Mac was asleep from ${clockOf(sl.from)} to ${clockOf(sl.to)}, so this came late.`)
+  }
+
+  /** While Claude refuses: a short "still" line for a new message of hers, at most every STILL_GAP_MS. */
+  private async sayStill(): Promise<void> {
+    const sp = this.spell
+    if (!sp || (sp.stillAt && Date.now() - sp.stillAt < STILL_GAP_MS)) return
+    sp.stillAt = Date.now()
+    try { writeSpell(this.d.stateDir, sp) } catch {}
+    await this.sayTalk(stillLine(sp.kind, sp.resets))
+  }
+
+  /** The watchdog's word (POST /claude-blocked): Claude refuses (tell her once, in one line), or it answers again. */
+  async claudeBlocked(kind: BlockedKind | null, resets: string | null, waiting = true): Promise<{ told: boolean }> {
+    if (!kind) {
+      if (this.spell) log('claude_answers_again', { kind: this.spell.kind })
+      this.spell = null
+      writeSpell(this.d.stateDir, null)
+      return { told: false }
+    }
+    const same = this.spell?.kind === kind
+    // the same news again (the watchdog gave up waiting on a slow send and asked again): never said twice
+    if (same && (kind !== 'limit' || this.spell!.resets === resets)) return { told: false }
+    this.spell = { kind, resets, since: same ? this.spell!.since : new Date(this.now()).toISOString(), stillAt: Date.now() }
+    writeSpell(this.d.stateDir, this.spell)
+    if (this.slowTimer) { clearTimeout(this.slowTimer); this.slowTimer = null } // no "On it." after this
+    log('claude_blocked', { kind, resets })
+    await this.sendSelf(blockedLine(kind, resets, waiting), undefined, 'msg', true, 'notice')
+    return { told: true }
   }
 
   /** What the session itself said last (the quick talker's lines, reminders and bridge notices don't count). */
@@ -1247,7 +2091,7 @@ export class Bridge {
     }
     for (const d of lapse(this.store, this.now())) {
       if (isTerminal(d)) { log('draft_let_go', { code: d.code, told: false, terminal: true }); continue } // never in his WhatsApp: nothing to tell there
-      const text = `${SEND_MARK} Not sent, no yes in ${Math.round(WAIT_MS / 3600_000)} hours: ${summaryOf(d)}. Ask me again if you still want it.`
+      const text = `${SEND_MARK} ${isGroupChange(d) ? 'Not done' : 'Not sent'}, no yes in ${Math.round(WAIT_MS / 3600_000)} hours: ${summaryOf(d)}. Ask me again if you still want it.`
       let told = false
       // One that lapsed long ago (the Mac was off for a day, or it is left over from before this rule) is let go
       // without a line: "not sent" about something from yesterday is noise.
@@ -1415,7 +2259,7 @@ export class Bridge {
     }
     if (waiting) { this.freeWait.delete(id); this.routing.delete(id); this.waited.add(id) }
     await this.pump() // to the thinker first, then the line
-    if (quiet) return
+    if (quiet || this.spell) return // while Claude refuses, she got the "still" line instead of an "on it"
     if (!out) { this.armSlowLine(b.wallAt, ON_IT_LINE); return } // talker down: the fixed line, only if the thinker is still silent later
     if (out.route !== 'new' && out.route !== 'steer') return
     // One "on it" per stretch: a second ask a moment later does not get another.
@@ -1437,6 +2281,8 @@ export class Bridge {
     // If the thinker can't be seen at all (start-up, a stuck screen), claim nothing about what it is doing.
     const turn = await this.turnNow()
     if (!say && route !== 'chat') say = MID_TASK_LINE
+    // while Claude refuses (her plan's limit, a lapsed login) nothing "is next": she got the spell's own line instead
+    if (this.spell && route !== 'status' && route !== 'duplicate' && route !== 'chat') say = ''
     const told = say && turn === true ? await this.sayTalk(say) : false
     // "done?" / a repeat is answered from the board and never becomes a turn, but only if he was really told.
     if ((route === 'status' || route === 'duplicate') && !(told && answered)) route = 'new'
@@ -1510,7 +2356,7 @@ export class Bridge {
         const spoke = () => this.thinkerSpokeAt >= since || this.lastTalkAt >= since || (queueState(this.store.db, null).lastReplyAt ?? 0) >= since
         if (spoke()) return
         const working = (await this.turnNow()) === true || this.board.open().some(j => j.startedAt >= since)
-        if (!working || spoke()) return // checked again: the thinker may have answered while we looked
+        if (!working || spoke() || this.spell) return // checked again: the thinker may have answered while we looked
         await this.sayTalk(say)
       })().catch(() => {})
     }, Math.max(0, since + this.t.slowMs - Date.now()))
@@ -1542,6 +2388,7 @@ export class Bridge {
    * when the link is back. One reminder that cannot go out never holds up the others.
    */
   async remindTick(): Promise<void> {
+    this.wakeCheck()
     if (this.reminding || this._status !== 'connected' || !this.selfJid) return
     this.reminding = true
     try {
@@ -1550,35 +2397,43 @@ export class Bridge {
         await this.sendDueDrafts()
       }
       await this.tellTalkEnds()
+      this.eaKeepAwake(this.now())
       if (!this.on('reminders')) return
       const now = this.now()
       let sent = 0
       for (const r of this.reminders.due(now)) {
         if (r.kind === 'task' && r.label === HEADS_UP_LABEL && !this.on('headsUp')) { this.reminders.fired(r.id, now); continue } // switched off: it never reaches the session
+        if (r.kind === 'task' && isEaTask(r.label) && !this.on('eaMode')) { this.reminders.cancel(r.id); continue } // EA mode off: no sweep, ever
         // an add-on's task runs only while that add-on is on with exactly the contents he said yes to
         if (r.label.startsWith('addon:') && !this.addonTaskStillOk(r.label)) { this.reminders.cancel(r.id); void this.tellAddonSkips(); continue }
         const lateMs = now - r.dueAt
         const late = lateMs > REMINDER_LATE_MS ? sayWhen(r.dueAt, now) : ''
+        // due while the Mac slept: said plainly, however late it is
+        const sl = this.slept
+        const asleep = sl && r.dueAt >= sl.from && r.dueAt <= sl.to ? `due ${clockOf(r.dueAt)}; your Mac was asleep from ${clockOf(sl.from)} to ${clockOf(sl.to)}, so this came late` : ''
         try {
           if (r.kind === 'task') {
             // One copy at a time: a repeating task whose last copy has not been taken yet (the thinker is in a long
             // turn, or no session is up) skips this round instead of piling up.
-            if (r.repeat && this.taskStillWaiting(r.id)) {
+            // (never the last round of one with an end: that one carries the final word, EA mode's "EA mode is off now")
+            if (r.repeat && this.taskStillWaiting(r.id) && !lastRound(r, now)) {
               this.reminders.fired(r.id, now)
               log('task_round_skipped', { id: r.id, why: 'the previous round is still waiting for the thinker' })
               continue
             }
+            // a repeating task with an end (`until`): its last round says so, and the bridge stops it after that by itself
+            const last = lastRound(r, now)
             this.handTask(r.label, [
               r.text, '',
-              `(Scheduled task #${r.id}${r.repeat ? `, repeats ${r.repeat}; to stop it use cancel_reminder` : ''}.${late ? ` It was due ${late}: the Mac was off or the link was down. If it no longer makes sense now, tell him so in one line instead of doing it.` : ''})`,
-            ].join('\n'), { reminderId: r.id, ...(r.repeat === 'hourly' ? { quiet: true } : {}) })
+              `(Scheduled task #${r.id}${r.repeat ? `, ${repeatWords(r, now)}${last ? '. This is its LAST round: it stops by itself after this one' : '; to stop it use cancel_reminder'}` : ''}.${asleep ? ` It was ${asleep}: say that in one line with the result. If it no longer makes sense now (a message meant for an earlier hour), tell him so in one line instead of doing it.` : late ? ` It was due ${late}: the Mac was off or the link was down. If it no longer makes sense now, tell him so in one line instead of doing it.` : ''})`,
+            ].join('\n'), { reminderId: r.id, ...(last ? { last: true } : {}), ...(r.repeat === 'hourly' ? { quiet: true } : {}) })
           } else {
             if (sent >= 5) continue // a backlog (the Mac was off for a day) goes out a few at a time
             // Keep the preview the last thing he sees while he may be answering it.
             if (this.previewFresh()) continue
             sent++
             try {
-              await this.sendSelf(`⏰ ${r.text}${late ? ` (was due ${late})` : ''}`, undefined, 'reminder', false, 'reminder')
+              await this.sendSelf(`⏰ ${r.text}${asleep ? ` (${asleep})` : late ? ` (was due ${late})` : ''}`, undefined, 'reminder', false, 'reminder')
             } catch (e) {
               // "Timed out" means it may still arrive (the same rule as for drafts): never send it again. Anything else: it stays due.
               if (!(e instanceof SendTimeout)) throw e
@@ -2258,7 +3113,8 @@ export class Bridge {
       for (const d of outcome.approved) await this.sendApproved(d)
     } else if (outcome.kind === 'dropped') {
       this.reactSelf(raw.key, '🗑️').catch(() => {})
-      const text = `${SEND_MARK} Dropped. Nothing was sent to ${[...new Set(outcome.drafts.flatMap(namesOf))].join(', ')}.`
+      const who = [...new Set(outcome.drafts.flatMap(namesOf))].join(', ')
+      const text = outcome.drafts.every(isGroupChange) ? `${SEND_MARK} Dropped. Nothing was changed in ${who}.` : `${SEND_MARK} Dropped. Nothing was sent to ${who}.`
       await this.sendSelf(text, undefined, 'msg', true).catch(() => {})
       for (const d of outcome.drafts) this.store.enqueue('draft_result', { code: d.code, cancelled: true, summary: `${text}\n${this.resultNote(d.code)}` })
     } else if (outcome.kind === 'which') {
@@ -2280,6 +3136,15 @@ export class Bridge {
       writeFileSync(path, buf)
       if (ex.mediaType === 'image') return { imagePath: path }
       if ((ex.mediaType === 'ptt' || ex.mediaType === 'audio') && this.d.transcribe) {
+        // the voice model and tools download in the background after setup: until they are in, she hears that (once
+        // every half hour), and one line when they work (tellVoiceReady)
+        const v = this.d.voiceReady?.()
+        if (v && !v.ready) {
+          const last = Number(this.store.getMeta('voice_waiting') || 0)
+          this.store.setMeta('voice_waiting', String(this.now()))
+          if (this.now() - last > 30 * 60_000) await this.sendSelf(VOICE_NOT_READY(v.why), undefined, 'msg', true, 'notice').catch(() => {})
+          return { attachmentPath: path, mediaError: `voice notes are not ready on this Mac yet (${v.why ?? 'still getting ready'}). The bridge has already told him and asked him to type it: do not say it again; answer anything else he wrote` }
+        }
         const t = await this.d.transcribe(path).catch(() => null)
         return t ? { attachmentPath: path, transcript: t } : { attachmentPath: path, mediaError: 'transcription failed' }
       }
@@ -2462,7 +3327,7 @@ export class Bridge {
     const jid = this.selfJid
     if (!jid) throw new BridgeError(503, 'WhatsApp not connected yet')
     // Only the bridge may use its marks; the session's text can't imitate a real send check or report.
-    const body = raw ? text.trim() : toWhatsApp(text.split(BRIDGE_MARK).join('').split(SEND_MARK).join(''))
+    const body = raw ? text.trim() : toWhatsApp(text.split(BRIDGE_MARK).join('').split(SEND_MARK).join('').split(EMAIL_MARK).join(''))
     const prefix = this.d.selfPrefix ?? ''
     const pieces = chunk(body, MAX_CHUNK - prefix.length)
     const ids: string[] = []
@@ -2601,10 +3466,197 @@ export class Bridge {
     }
   }
 
+  /** A phone number for a private id (…@lid), when the link knows it. */
+  private async phoneOfLid(sock: SockLike, lid: string): Promise<string | null> {
+    const lidMap = sock.signalRepository?.lidMapping
+    if (domainOf(lid) !== 'lid' || !lidMap?.getPNForLID) return null
+    try {
+      const pn = await withDeadline(Promise.resolve(lidMap.getPNForLID(lid)), 1500, () => new Error('lid lookup timed out'))
+      return pn ? `${bareUser(pn)}@s.whatsapp.net` : null
+    } catch { return null }
+  }
+  /** The private id of a phone number, when the link knows it (groups often list people by private id only). */
+  private async lidOfPhone(sock: SockLike, pn: string): Promise<string | null> {
+    const lidMap = sock.signalRepository?.lidMapping
+    if (domainOf(pn) !== 's.whatsapp.net' || !lidMap?.getLIDForPN) return null
+    try {
+      const lid = await withDeadline(Promise.resolve(lidMap.getLIDForPN(pn)), 1500, () => new Error('lid lookup timed out'))
+      return lid ? `${bareUser(lid)}@lid` : null
+    } catch { return null }
+  }
+  /** Every id a person is known by: the one asked for, and its phone number or private id when the link knows them. */
+  private async idsOf(sock: SockLike, jid: string): Promise<Set<string>> {
+    const [pn, lid] = await Promise.all([this.phoneOfLid(sock, jid), this.lidOfPhone(sock, jid)])
+    return new Set([jid, pn, lid].filter((x): x is string => !!x).map(bareUser))
+  }
+
+  private async readGroup(sock: SockLike, jid: string): Promise<GroupMeta> {
+    if (!sock.groupMetadata) throw new Error('reading groups is not supported by this WhatsApp connection')
+    const meta = await withDeadline(Promise.resolve(sock.groupMetadata(jid)), 15_000, () => new Error('group info timed out'))
+    if (!meta) throw new Error('WhatsApp gave no group info')
+    return meta
+  }
+  /** The group's people, each with every id they are known by there (phone number, private id). */
+  private async groupPeople(sock: SockLike, meta: GroupMeta): Promise<{ p: NonNullable<GroupMeta['participants']>[number]; ids: Set<string> }[]> {
+    return Promise.all((meta.participants ?? []).map(async p => ({
+      p, ids: new Set([p.id, p.phoneNumber, p.lid, p.phoneNumber ? null : await this.phoneOfLid(sock, p.id)].filter((x): x is string => !!x).map(bareUser)),
+    })))
+  }
+
+  /**
+   * Group admin, on his yes to exactly this change (the owner's own assistant, 2 Dec 2026: "make them all admin"). The
+   * group is read first, so people are matched the way WhatsApp lists them there (phone number or private id), and
+   * what can't work (not in it, already an admin, he is not an admin) is said instead of sent. WhatsApp answers per
+   * person; a person it would not add (their privacy settings) is named, with why. An unclear answer is checked by
+   * reading the group again. Never retried.
+   */
+  private async manageGroup(m: ManageItem): Promise<ManageOutcome> {
+    const sock = this.requireSock()
+    const out: ManageOutcome = { done: [], skipped: [], unsure: [], already: [] }
+    let meta: GroupMeta
+    try { meta = await this.readGroup(sock, m.jid) } catch (e) {
+      throw new Error(`could not read the group, so nothing was changed (${String((e as Error)?.message ?? e).slice(0, 100)})`)
+    }
+    const entries = await this.groupPeople(sock, meta)
+    const isMe = (ids: Set<string>) => !!this.me && (ids.has(this.me.phone) || (!!this.me.lid && ids.has(this.me.lid)))
+    const mine = entries.find(e => isMe(e.ids))
+    if (!mine) throw new Error('you are not in this group')
+    const isAdmin = (p: { admin?: string | null }) => p.admin === 'admin' || p.admin === 'superadmin'
+    const unclear = (e: unknown) => Object.assign(new Error(`WhatsApp did not answer clearly (${String((e as Error)?.message ?? e).slice(0, 120)})`), { maybeDone: true })
+    log('group_change', { group: redact(m.jid), action: m.action, n: m.people?.length ?? 0 })
+
+    if (m.action === 'leave') {
+      if (!sock.groupLeave) throw new Error('leaving groups is not supported by this WhatsApp connection')
+      try { await this.serial(() => sock.groupLeave!(m.jid)) } catch (e) {
+        if (clearNo(e)) throw refused(e)
+        // no clear answer: is he still in it?
+        let now: GroupMeta | null = null
+        try { now = await this.readGroup(sock, m.jid) } catch { /* can't tell (a group he left may not be readable) */ }
+        if (now && !(await this.groupPeople(sock, now)).some(x => isMe(x.ids))) return out
+        throw unclear(e)
+      }
+      return out
+    }
+    if (m.action === 'subject' || m.action === 'description') {
+      if (groupLimit(m.action, meta, mine.p)) throw new Error(`only admins can change the group's ${m.action === 'subject' ? 'name' : 'description'}, and you are not one there`)
+      if (!(m.action === 'subject' ? sock.groupUpdateSubject : sock.groupUpdateDescription)) throw new Error('changing groups is not supported by this WhatsApp connection')
+      try {
+        await this.serial(() => m.action === 'subject' ? sock.groupUpdateSubject!(m.jid, m.text!) : sock.groupUpdateDescription!(m.jid, m.text || undefined))
+      } catch (e) {
+        if (clearNo(e)) throw refused(e)
+        // no clear answer: look at the group before saying anything
+        let now: GroupMeta | null = null
+        try { now = await this.readGroup(sock, m.jid) } catch { /* can't tell */ }
+        const has = m.action === 'subject' ? now?.subject === m.text : (now?.desc ?? '') === (m.text ?? '')
+        if (now && has) return out
+        throw unclear(e)
+      }
+      return out
+    }
+
+    // add / remove / promote / demote: admins only (anyone may add when the group lets everyone add)
+    if (groupLimit(m.action, meta, mine.p)) throw new Error("you are not an admin of this group, so WhatsApp won't let you")
+    if (!sock.groupParticipantsUpdate) throw new Error('changing groups is not supported by this WhatsApp connection')
+    const targets: { name: string; use: string; ids: Set<string> }[] = []
+    for (const person of m.people ?? []) {
+      const ids = await this.idsOf(sock, person.jid)
+      if (isMe(ids)) { out.skipped.push({ name: person.name, why: 'that is you' }); continue }
+      const there = entries.find(e => [...ids].some(i => e.ids.has(i)))
+      // the same person twice (a phone chat and a private-id chat, or a name in the group): once
+      if (targets.some(t => [...ids].some(i => t.ids.has(i)) || (!!there && [...there.ids].some(i => t.ids.has(i))))) continue
+      if (m.action === 'add') {
+        if (there) { out.already!.push({ name: person.name, why: 'already in the group' }); continue }
+        // by phone number when the link knows it, as WhatsApp's own apps add people
+        const pn = domainOf(person.jid) === 'lid' ? await this.phoneOfLid(sock, person.jid) : null
+        targets.push({ name: person.name, use: pn ?? person.jid, ids })
+        continue
+      }
+      if (!there) { (m.action === 'remove' ? out.already! : out.skipped).push({ name: person.name, why: 'not in the group' }); continue }
+      if (m.action === 'promote' && isAdmin(there.p)) { out.already!.push({ name: person.name, why: 'already an admin' }); continue }
+      if (m.action === 'demote' && !isAdmin(there.p)) { out.already!.push({ name: person.name, why: 'was not an admin' }); continue }
+      if (m.action !== 'remove' && there.p.admin === 'superadmin') { out.skipped.push({ name: person.name, why: 'they made the group, and WhatsApp keeps its maker an admin' }); continue }
+      for (const i of there.ids) ids.add(i)
+      targets.push({ name: person.name, use: there.p.id, ids })
+    }
+    if (!targets.length) return out
+    const stateNow = async (): Promise<{ p: NonNullable<GroupMeta['participants']>[number]; ids: Set<string> }[] | null> => {
+      try { return await this.groupPeople(sock, await this.readGroup(sock, m.jid)) } catch { return null }
+    }
+    const isSo = (now: { p: { admin?: string | null }; ids: Set<string> }[], t: { ids: Set<string> }) => {
+      const there = now.find(x => [...t.ids].some(i => x.ids.has(i)))
+      return m.action === 'add' ? !!there : m.action === 'remove' ? !there : m.action === 'promote' ? !!there && isAdmin(there.p) : !!there && !isAdmin(there.p)
+    }
+    let answers: { status: string; jid?: string }[]
+    try {
+      answers = await this.serial(() => sock.groupParticipantsUpdate!(m.jid, targets.map(t => t.use), m.action as 'add'))
+    } catch (e) {
+      if (clearNo(e)) throw refused(e)
+      // no clear answer: read the group again and say what is true now, person by person
+      const now = await stateNow()
+      if (!now) throw unclear(e)
+      for (const t of targets) isSo(now, t) ? out.done.push(t.name) : out.unsure.push(t.name)
+      log('group_change_unclear', { action: m.action, done: out.done.length, unsure: out.unsure.length })
+      return out
+    }
+    // a group that approves new members, and he is not its admin: WhatsApp's "200" on an add may be a request, so who is
+    // in is read from the group, never taken from the answer
+    const approval = m.action === 'add' && !!meta.joinApprovalMode && !isAdmin(mine.p)
+    const request: (typeof targets)[number][] = []
+    const left = [...targets]
+    const unnamed: { status: string; jid?: string }[] = []
+    const take = (t: (typeof targets)[number], status: string) => {
+      if (status === '200') { if (approval) request.push(t); else out.done.push(t.name) }
+      else if (status === '409' && m.action === 'add') out.already!.push({ name: t.name, why: 'already in the group' })
+      else out.skipped.push({ name: t.name, why: whyNot(status, m.action) })
+    }
+    for (const a of Array.isArray(answers) ? answers : []) {
+      const at = left.findIndex(t => !!a?.jid && (t.ids.has(bareUser(a.jid)) || bareUser(t.use) === bareUser(a.jid)))
+      if (at < 0) { unnamed.push(a); continue }
+      take(left.splice(at, 1)[0]!, String(a?.status))
+    }
+    // WhatsApp may answer under another id than the one asked (a private id for a phone number the link can't map):
+    // one person left and one answer left are each other's
+    if (left.length === 1 && unnamed.length === 1) take(left.splice(0, 1)[0]!, String(unnamed[0]!.status))
+    // anyone it did not name, and requests in a group that approves new members, are checked against the group itself
+    if (left.length || request.length) {
+      const now = await stateNow()
+      for (const t of left) now && isSo(now, t) ? out.done.push(t.name) : out.unsure.push(t.name)
+      for (const t of request) now && isSo(now, t) ? out.done.push(t.name) : out.already!.push({ name: t.name, why: "the group approves new members, so WhatsApp asked its admins to let them in" })
+    }
+    log('group_changed', { action: m.action, done: out.done.length, skipped: out.skipped.length, unsure: out.unsure.length })
+    return out
+  }
+
+  /**
+   * The invite link of a group (read only: getting it changes nothing and tells nobody). Giving it to anyone is a send
+   * check like any other words. WhatsApp gives it to the group's admins (and to everyone when the group lets anyone add).
+   */
+  async inviteLink(nameOrRef: string): Promise<{ group: string; link: string }> {
+    if (!this.d.history) throw new BridgeError(503, 'WhatsApp history is not readable on this Mac')
+    await historyRefresh(this.d.history)
+    let c
+    try { c = this.d.history.resolveChat(nameOrRef) } catch (e) { throw new BridgeError(400, (e as Error).message) }
+    if (!c.isGroup) throw new BridgeError(400, `"${nameOrRef}" is not a group`)
+    const sock = this.requireSock()
+    if (!sock.groupInviteCode) throw new BridgeError(501, 'invite links are not supported by this WhatsApp connection')
+    let code: string | undefined
+    try {
+      code = await withDeadline(Promise.resolve(sock.groupInviteCode(c.jid)), 15_000, () => new Error('WhatsApp did not answer in time'))
+    } catch (e) {
+      const b = e as any
+      const not = clearNo(e) && [401, 403].includes(Number(b?.data?.attrs?.code ?? b?.data ?? b?.output?.statusCode))
+      throw new BridgeError(502, not ? `only an admin of ${c.name} can get its invite link` : `could not get the invite link (${String(b?.message ?? e).slice(0, 120)})`)
+    }
+    if (!code || !/^[\w-]+$/.test(code)) throw new BridgeError(502, 'WhatsApp gave no invite code')
+    log('group_invite_link', { group: redact(c.jid) })
+    return { group: c.name, link: `https://chat.whatsapp.com/${code}` }
+  }
+
   private othersSender(): Sender {
     return {
       // No prefix and no reformatting: other people get exactly the approved text.
       createGroup: (name, jids) => this.createGroup(name, jids),
+      manageGroup: m => this.manageGroup(m),
       sendText: (jid, text, quote) => this.rawSend(jid, { text }, quote ? { quoted: { key: quote.key, message: { conversation: quote.text } } } : undefined, 'other'),
       // A text message forwarded: WhatsApp shows "Forwarded" on it (Baileys copies the words and marks it).
       forward: (jid, key, text) => this.rawSend(jid, { forward: { key, message: { conversation: text } }, force: true }, undefined, 'other'),
@@ -2820,7 +3872,9 @@ export class Bridge {
     let sawCheck = false // he saw these words as a real check ("To X: ...") before; otherwise the Sent line is where he sees who and what
     const u = this.unclaimed()
     try {
-      const built = buildItems(items, this.d.history, await this.prepare(items))
+      // group admin: only here, where he reads the check in his own chat and says yes
+      const built = buildItems(items, this.d.history, { ...(await this.prepare(items)), manage: true })
+      await this.refuseImpossibleChanges(built)
       const options = buildOptions(built, more.alternatives)
       this.refuseRepeatedGroup(built)
       // Exactly this went (or was approved for its time) a moment ago, on the yes in his latest message: putting it
@@ -2892,6 +3946,32 @@ export class Bridge {
     }
     const shown = await this.showDraft(d.code, false)
     return sendAt ? { ...shown, sendAt, when: sayWhen(sendAt, this.now()) } : shown
+  }
+
+  /**
+   * Group admin: what WhatsApp won't let him do is said before he is shown anything, never asked for (the new-user
+   * stories, 12 Dec 2026: "Add Lena to School Parents" where she is not an admin). The group is read once per check; if
+   * it can't be read in time the check goes up anyway, and his yes checks again.
+   */
+  private async refuseImpossibleChanges(built: DraftItem[]): Promise<void> {
+    const changes = built.filter((i): i is ManageItem => i.kind === 'manage')
+    if (!changes.length || !this.sock || this._status !== 'connected') return
+    const sock = this.sock
+    const problems: string[] = []
+    for (const jid of [...new Set(changes.map(c => c.jid))]) {
+      let meta: GroupMeta
+      try { meta = await withDeadline(this.readGroup(sock, jid), 8000, () => new Error('group info timed out')) } catch (e) {
+        log('group_precheck_skipped', { error: String((e as Error)?.message ?? e).slice(0, 120) })
+        continue
+      }
+      const name = changes.find(c => c.jid === jid)!.name
+      const me = (await this.groupPeople(sock, meta)).find(e => !!this.me && (e.ids.has(this.me.phone) || (!!this.me.lid && e.ids.has(this.me.lid))))
+      if (!me) { problems.push(`he is not in ${name} (any more), so nothing can be changed there`); continue }
+      const what = [...new Set(changes.filter(c => c.jid === jid && groupLimit(c.action, meta, me.p)).map(c =>
+        c.action === 'add' ? 'add people' : c.action === 'remove' ? 'remove people' : c.action === 'subject' ? 'rename it' : c.action === 'description' ? 'change its description' : 'change its admins'))]
+      if (what.length) problems.push(`he is not an admin of ${name}, so WhatsApp won't let him ${what.join(', ')} (an admin of ${name} can)`)
+    }
+    if (problems.length) throw new DraftError(`${problems.join('; ')}. Nothing was put up: tell him that in one line`)
   }
 
   /**
@@ -3531,7 +4611,7 @@ export class Bridge {
    * upToSeq) but that got no reply. Undelivered ones still arrive the normal way, so none is
    * handed over twice.
    */
-  async recovered(o: { upToSeq: number | null; reason: string; tell: boolean; key: string }): Promise<{ told: boolean; handed: number; nudged: boolean }> {
+  async recovered(o: { upToSeq: number | null; reason: string; tell: boolean; key: string; again?: boolean }): Promise<{ told: boolean; handed: number; nudged: boolean }> {
     // Idempotent per restart (key = when the watchdog first restarted): a retried call changes nothing.
     const prev = this.store.getMeta('last_recovered')
     if (prev) {
@@ -3541,7 +4621,9 @@ export class Bridge {
     const unanswered = queueState(this.store.db, null).unanswered
     // After a session restart: messages the replaced session had (frozen position) and the new one won't get.
     // After a bridge-only restart the live session already has them: list nothing, only nudge it.
-    const waiting = o.upToSeq == null ? [] : unanswered.filter(u => u.seq <= o.upToSeq! && !u.handedOver)
+    // `again`: a retry after Claude refused (her plan's limit, a lapsed login): the last hand-over hit the refusal too,
+    // so everything still unanswered goes again (src/lib/claude-blocked.ts)
+    const waiting = o.upToSeq == null ? [] : unanswered.filter(u => u.seq <= o.upToSeq! && (o.again || !u.handedOver))
     const nudged = o.upToSeq == null && unanswered.length > 0
     const tell = o.tell && this.now() - Number(this.store.getMeta('last_back_now_at') ?? 0) > NOTICE_GAP_MS
     if (waiting.length || nudged) {
@@ -3604,10 +4686,29 @@ export class Bridge {
           features: Object.fromEntries((Object.keys(this.settings.features) as Feature[]).map(f => [f, this.on(f)])),
         })
       }
+      case 'POST /claude-blocked': {
+        // the watchdog read the session's chat file: Claude refuses to answer (her plan's limit, a lapsed login), or answers again
+        const k = body.kind == null ? null : String(body.kind)
+        if (k != null && k !== 'limit' && k !== 'login' && k !== 'account') throw new BridgeError(400, 'kind: limit, login, account or null')
+        const resets = typeof body.resets === 'string' && body.resets.length <= 60 ? body.resets.replace(/[^\w :,.\-]/g, '') || null : null
+        return json(res, 200, await this.claudeBlocked(k as BlockedKind | null, resets, body.waiting !== false))
+      }
+      case 'POST /session-question': {
+        // the keeper: Claude Code's own question on the hidden screen that nothing here answers (scripts/dialogs.ts).
+        // She hears it once per question a day, with what to do.
+        const q = String(body.question ?? '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 160)
+        if (!q) throw new BridgeError(400, 'question')
+        const key = `session_q:${q}`
+        if (this.now() - Number(this.store.getMeta(key) || 0) < 24 * 3600_000) return json(res, 200, { told: false })
+        this.store.setMeta(key, String(this.now()))
+        log('session_question', {})
+        await this.sendSelf(`Claude Code on your Mac is showing a question I can't answer myself: "${q}". Messages may wait while it's up. At your Mac, open the Claude app and say: answer ${PRODUCT.title}'s Claude Code question.`, undefined, 'msg', true, 'notice')
+        return json(res, 200, { told: true })
+      }
       case 'POST /recovered':
         return json(res, 200, await this.recovered({
           upToSeq: body.upToSeq == null ? null : Number(body.upToSeq), reason: String(body.reason ?? 'restarted'),
-          tell: body.tell !== false, key: String(body.key ?? Date.now()),
+          tell: body.tell !== false, key: String(body.key ?? Date.now()), again: body.again === true,
         }))
       case 'GET /events': {
         this.channelV = Number(req.headers['x-wa-channel'] ?? 1) || 1 // only the relaying channel polls here
@@ -3623,7 +4724,7 @@ export class Bridge {
         return json(res, 200, { events: this.store.inboxAfter(after), status: this.status })
       }
       case 'GET /settings':
-        return json(res, 200, { text: settingsText(this.settings, this.briefAt(), { historyReady: this.d.historyReady?.(), product: RUN() }), features: Object.fromEntries(FEATURE_NAMES.map(f => [f, this.on(f)])) })
+        return json(res, 200, { text: this.settingsNow(), features: Object.fromEntries(FEATURE_NAMES.map(f => [f, this.on(f)])) })
       case 'POST /settings': {
         // The session's set_feature tool: the same switch as his "turn off X" in the chat. The bridge tells him itself.
         // Only OFF: switching a part ON (reading his chats, messaging people) happens only on his own typed words,
@@ -3647,6 +4748,12 @@ export class Bridge {
         if (!this.d.browser) throw new BridgeError(503, 'the browser is not set up on this Mac')
         const u = signInUrl(String(body.url ?? ''))
         if ('error' in u) throw new BridgeError(400, u.error)
+        // the window needs her at the Mac: never open it on a screen nobody is at
+        const here = await this.d.atMac?.().catch(() => ({ at: true, why: 'unknown' })) ?? { at: true, why: 'not checked' }
+        if (!here.at) {
+          log('browser_sign_in', { host: u.host, away: here.why })
+          throw new BridgeError(409, `He isn't at his Mac right now (${here.why}), so no sign-in window was opened (it would wait on a screen nobody sees). Tell him in one line: "Signing in needs you at your Mac. When you're at it, unlocked, touch the keyboard, then say sign me in to ${u.host}." Meanwhile carry on with anything that doesn't need the sign-in.`)
+        }
         const r = await this.d.browser.signIn(u.url)
         if (!r.ok) throw new BridgeError(500, `the sign-in window did not open${r.error ? `: ${r.error}` : ''}`)
         const said = `A sign-in window for ${u.host} is opening on your Mac. Sign in there, then quit it with Cmd-Q. It closes by itself in 10 minutes, and the login stays in my browser.`
@@ -3654,6 +4761,35 @@ export class Bridge {
         log('browser_sign_in', { host: u.host })
         return json(res, 200, { text: `${said} ${TOLD} Until he quits it (10 minutes at most) your browser tools can't reach the browser: wait for him to say he's done.` })
       }
+      case 'POST /email/check':
+        off('email', 'email')
+        return json(res, 200, { text: await this.emailCheck(body) })
+      case 'POST /email/drop': {
+        off('email', 'email')
+        const c = this.shownEmail() ?? this.emails.findLast(x => x.state === 'approved') ?? null
+        if (!c) return json(res, 200, { text: 'No email is waiting for his yes.' })
+        c.state = 'dropped'; this.saveEmails(); logEmail(this.d.stateDir, { event: 'dropped', id: c.id, by: 'session' })
+        return json(res, 200, { text: `Let go: ${this.sumOf(c)}. Nothing was sent or done.` })
+      }
+      // the email guard (scripts/mail-guard.ts), from inside the session's Claude Code: never off (with email off it refuses)
+      case 'POST /email/use':
+        return json(res, 200, this.emailUse(body))
+      case 'POST /email/done':
+        await this.emailDone(body)
+        return json(res, 200, { ok: true })
+      case 'POST /connect':
+        return json(res, 200, { text: await this.connectService(body) })
+      // a calendar invite, a change to an event, a Drive share: held for his yes like an email (never off: it only holds back)
+      case 'POST /action/check':
+        return json(res, 200, { text: await this.actionCheck(body) })
+      case 'POST /action/use':
+        return json(res, 200, this.actionUse(body))
+      case 'POST /action/done':
+        await this.actionDone(body)
+        return json(res, 200, { ok: true })
+      case 'POST /vault':
+        off('vault', 'saved passwords')
+        return json(res, 200, { text: await this.vaultUse(body) })
       case 'GET /agents': {
         off('agents', 'his agents')
         if (this.a2a.records().length) await this.a2a.refresh().catch(() => {})
@@ -3790,6 +4926,10 @@ export class Bridge {
       }
       case 'POST /drafts/drop':
         return json(res, 200, this.dropDraft(String(body.code ?? '').toUpperCase()))
+      case 'GET /groups/invite':
+        // group admin: read only (nothing changes, nobody is told); giving it to someone is a send check
+        off('sendChecks', 'group admin')
+        return json(res, 200, await this.inviteLink(String(q('chat') ?? '')))
       case 'POST /reminders': {
         try {
           if (body.action === 'cancel' && body.draft != null && body.draft !== '') {
@@ -3806,11 +4946,19 @@ export class Bridge {
             const r = this.reminders.cancel(Number(body.id))
             if (!r) throw new ReminderError(`no waiting reminder #${Number(body.id)}; waiting now:\n${renderReminders(this.reminders.pending(), this.now())}`)
             log('reminder_cancelled', { id: r.id })
+            if (isEaTask(r.label)) this.eaKeepAwake(this.now())
             return json(res, 200, { id: r.id, text: `cancelled #${r.id} (${r.kind === 'task' ? r.label : r.text})${r.kind === 'task' ? `. Its words were: ${r.text}` : ''}` })
           }
-          const r = this.reminders.add({ at: body.at, text: body.text, kind: body.kind, repeat: body.repeat, label: body.label }, this.now())
-          log('reminder_set', { id: r.id, kind: r.kind, repeat: r.repeat, inMin: Math.round((r.dueAt - this.now()) / 60_000) })
-          return json(res, 200, { id: r.id, dueAt: r.dueAt, when: sayWhen(r.dueAt, this.now()), repeat: r.repeat, kind: r.kind })
+          // EA mode's sweep task: never while the part is off, and one at a time (a second ask changes the one there)
+          if (body.kind === 'task' && isEaTask(String(body.label || body.text || ''))) {
+            if (!this.on('eaMode')) throw new ReminderError('EA mode is switched off on this Mac, so no sweep was set. Tell him in one line that "turn on EA mode" switches it on.')
+            const there = this.reminders.pending().find(r => r.kind === 'task' && isEaTask(r.label))
+            if (there) throw new ReminderError(`EA mode is already on (task #${there.id}, ${repeatWords(there, this.now())}). To change when it ends, cancel_reminder #${there.id}, then set it again; nothing new was set.`)
+          }
+          const r = this.reminders.add({ at: body.at, text: body.text, kind: body.kind, repeat: body.repeat, label: body.label, until: body.until }, this.now())
+          log('reminder_set', { id: r.id, kind: r.kind, repeat: r.repeat, inMin: Math.round((r.dueAt - this.now()) / 60_000), ...(r.until != null ? { forMin: Math.round((r.until - this.now()) / 60_000) } : {}) })
+          if (r.kind === 'task' && isEaTask(r.label)) this.eaKeepAwake(this.now())
+          return json(res, 200, { id: r.id, dueAt: r.dueAt, when: sayWhen(r.dueAt, this.now()), repeat: r.repeat, kind: r.kind, ...(r.until != null ? { until: sayWhen(r.until, this.now()) } : {}) })
         } catch (e) {
           if (e instanceof ReminderError) throw new BridgeError(400, e.message)
           throw e
@@ -3885,9 +5033,13 @@ export class Bridge {
     if (this.boardTimer) clearInterval(this.boardTimer)
     if (this.remindTimer) clearInterval(this.remindTimer)
     if (this.agentTimer) clearInterval(this.agentTimer)
+    if (this.appsTimer) clearInterval(this.appsTimer)
+    if (this.sleepTimer) clearInterval(this.sleepTimer)
     if (this.a2aTimer) clearInterval(this.a2aTimer)
     if (this.a2aLinesTimer) clearInterval(this.a2aLinesTimer)
     if (this.allOnTimer) clearTimeout(this.allOnTimer)
+    if (this.vaultAtMacTimer) clearInterval(this.vaultAtMacTimer)
+    if (this.emailReportTimer) clearTimeout(this.emailReportTimer)
     await this.flushA2ALines().catch(() => {}) // what may go now goes; the rest stays on disk for the next start
     await this.gateway?.close().catch(() => {})
     this.gateway = null
@@ -3985,8 +5137,8 @@ export function featureAsk(text: string): 'firm' | 'maybe' | null {
   return is(ADDON_THING) ? 'firm' : 'maybe'
 }
 export const isFeatureAsk = (text: string) => featureAsk(text) !== null
-const FEATURE_ASK_NOTE = 'this is a "build your own feature" ask. It becomes an add-on, built by the addon-builder helper: job_start, then the Agent tool with subagent_type "addon-builder", run_in_background true, his words, the job id, the add-ons folder and the check command from your CLAUDE.md. Do NOT set it up yourself (no remind, no task, no rules of your own), however small: an add-on is tested and goes on only after his yes.'
-const FEATURE_MAYBE_NOTE = 'this may be a "build your own feature" ask: a new ability for him (a finance agent, a coach, an assistant, a tracker, a summary that comes round again). If it is, it is an add-on, made exactly as for "build me a feature" (addon-builder helper, see your CLAUDE.md), and never something you set up yourself (no remind, no task, no rules of your own), however small. If he means ordinary work (code in a project, a file, a one-off), just do that. If you cannot tell, ask him in one line: should this be its own feature?'
+const FEATURE_ASK_NOTE = 'this is a "build your own feature" ask. It becomes an add-on, built by the addon-builder helper: job_start, then the Agent tool with subagent_type "addon-builder", run_in_background true, his words, the job id, the add-ons folder and the check command from `addons.md` in your folder (read it first). Do NOT set it up yourself (no remind, no task, no rules of your own), however small: an add-on is tested and goes on only after his yes.'
+const FEATURE_MAYBE_NOTE = 'this may be a "build your own feature" ask: a new ability for him (a finance agent, a coach, an assistant, a tracker, a summary that comes round again). If it is, it is an add-on, made exactly as for "build me a feature" (addon-builder helper: read `addons.md` in your folder first), and never something you set up yourself (no remind, no task, no rules of your own), however small. If he means ordinary work (code in a project, a file, a one-off), just do that. If you cannot tell, ask him in one line: should this be its own feature?'
 
 /** "1 message", "3 messages" */
 const sent = (n: number) => `${n} message${n === 1 ? '' : 's'}`
@@ -4185,7 +5337,8 @@ export function pairPage(state: { qrDataUrl?: string; linked?: boolean; failed?:
       : state.qrDataUrl
         ? `<h1>Link WhatsApp to ${t}</h1>
 <div class="qr"><img alt="The code to scan" width="300" height="300" src="${state.qrDataUrl}"></div>
-<ol><li>On your phone, open WhatsApp.</li><li>Tap Settings, then Linked devices, then Link a device. (On Android, Settings is under the three dots.)</li><li>Point the phone at this code.</li></ol>
+<ol><li>On your phone, open WhatsApp.</li><li>Tap Linked devices, then Link a device. (iPhone: Linked devices is in Settings. Android: in the ⋮ menu.)</li><li>Point the phone at this code.</li></ol>
+<p class="dim">If WhatsApp says it can't link more devices, log out an old one under Linked devices, then scan again.</p>
 <p class="dim">The code changes every 20 seconds or so. This page keeps up by itself.</p>`
         : `<h1>Getting a code from WhatsApp…</h1><p class="dim">This page refreshes by itself.</p>`
   const refresh = state.linked || state.failed ? '' : '<meta http-equiv="refresh" content="3">'
@@ -4205,6 +5358,19 @@ ol{margin:0;padding-left:22px}li{margin:6px 0}
 </head><body><main>${top}${body}</main></body></html>\n`
 }
 
+/**
+ * EA mode's keep-awake: `caffeinate -i -s` (no idle sleep, and no system sleep while on power) for the window, ending by
+ * itself at its end. A shut lid still sleeps the Mac, so EA mode tells him to keep the laptop open and plugged in.
+ */
+export function keepAwakeMac(ms: number): () => void {
+  try {
+    const c = spawn('/usr/bin/caffeinate', ['-i', '-s', '-t', String(Math.max(1, Math.ceil(ms / 1000)))], { stdio: 'ignore' })
+    c.on('error', () => {})
+    c.unref()
+    return () => { try { c.kill() } catch { /* already gone */ } }
+  } catch { return () => {} }
+}
+
 /** Rows a QR code takes in the terminal (two modules per character row, with its quiet zone). */
 async function terminalQr(qr: string): Promise<string[]> {
   const QR = (await import('qrcode')).default
@@ -4219,7 +5385,7 @@ async function terminalQr(qr: string): Promise<string[]> {
  */
 async function drawQr(qr: string, title: string): Promise<boolean> {
   const rows = await terminalQr(qr)
-  const need = rows.length + 5
+  const need = rows.length + 6
   const out = process.stdout
   if ((out.rows ?? 0) < need || (out.columns ?? 0) < 60) {
     out.write(`\x1b[8;${need + 1};${Math.max(out.columns ?? 80, 80)}t`) // Terminal and iTerm2 grow the window on this
@@ -4229,7 +5395,8 @@ async function drawQr(qr: string, title: string): Promise<boolean> {
   const dim = (t: string) => process.env.NO_COLOR ? t : `\x1b[2m${t}\x1b[22m`
   const bold = (t: string) => process.env.NO_COLOR ? t : `\x1b[1m${t}\x1b[22m`
   out.write('\x1b[2J\x1b[H')
-  out.write(`  ${bold(title)}\n  ${dim('On your phone: WhatsApp > Settings > Linked devices > Link a device.')}\n  ${dim('Point it at this code. It changes every 20 seconds or so.')}\n`)
+  // iPhone and Android, and the four-device limit before it bites (FR-4, SB-7 in the fresh-user stories, 12 Dec 2026)
+  out.write(`  ${bold(title)}\n  ${dim('On your phone: WhatsApp > Linked devices > Link a device.')}\n  ${dim('(iPhone: in Settings. Android: in the ⋮ menu.) Too many devices? Log one out.')}\n  ${dim('Point it at this code. It changes every 20 seconds or so.')}\n`)
   for (const r of rows) out.write(`  ${r}\x1b[0m\n`)
   out.write(`  ${dim('Waiting for the scan… (Ctrl-C to skip; later: ' + RUN() + ' link)')}`)
   return true
@@ -4456,6 +5623,12 @@ async function main(): Promise<void> {
     standinSock = new StandinSock()
     log('standin', { note: 'a stand-in WhatsApp: nothing real is linked or sent' })
   }
+  // keep this Mac awake while plugged in, if she said so (held while the bridge runs; a stand-in never holds it)
+  const keepAwake = standinSock ? null : new KeepAwake({ stateDir: STATE_DIR })
+  keepAwake?.sync()
+  if (keepAwake) setInterval(() => keepAwake.sync(), 60_000).unref() // `<name> awake on|off` from a Claude chat on the Mac
+  // old chats stay fresh: WhatsApp for Mac opened hidden once after each Mac start, on her yes (never with a stand-in)
+  if (!standinSock && isOn(settings, 'history')) void openWhatsAppOnce(STATE_DIR).then(r => { if (r !== 'off') log('open_whatsapp', { result: r }) }).catch(() => {})
   const bridge = new Bridge({
     stateDir: STATE_DIR,
     port: DEFAULT_PORT,
@@ -4463,6 +5636,7 @@ async function main(): Promise<void> {
     makeSocket: standinSock ? async () => standinSock! : await realSocketFactory(sessionDir),
     afterSwitch: applySwitch,
     afterAddons: applyAddons,
+    eaKeepAwake: keepAwakeMac,
     tellCodex,
     typeIntoTab: (pid, text, label) => typeIntoTabImpl(pid, text, label),
     // Alfred's own A2A address, only while the part (Agent-to-agent) is on: 127.0.0.1, the bridge's port + 2, its own token
@@ -4482,6 +5656,17 @@ async function main(): Promise<void> {
     afterAllOn: applyAddons, // the same as after an add-on changed: the session's files made again, no restart needed
     // Alfred's own browser (src/lib/agent-chrome.ts): scripts/browser.ts in a child process, with this bridge's settings
     browser: scriptBrowser({ stateDir: STATE_DIR, kitDir: KIT_DIR, configFile: CONFIG_FILE_PATH }),
+    // saved passwords: Vault's socket (a stand-in run points CLAUDE_WA_VAULT_SOCK and CLAUDE_WA_VAULT_APP at a sandbox)
+    vault: realVault({ stateDir: STATE_DIR }),
+    // his own Claude connectors, connected from his phone: Claude Code's own `mcp add --web` (his normal login)
+    connect: realConnect({ claudeBin: CLAUDE_BIN }),
+    // the Mac around it (src/lib/mac.ts): is she at it, a notification when WhatsApp logs it out, keep-awake. A stand-in
+    // WhatsApp (tests, proofs) never shows anything on this Mac's screen and never holds it awake.
+    atMac: () => atMac(),
+    notifyMac: standinSock ? undefined : notifyMac,
+    voiceReady: () => voiceReady(STATE_DIR),
+    hasWhatsAppApp: () => existsSync(WHATSAPP_APP),
+    keepAwake,
     selfPrefix: process.env.CLAUDE_WA_PREFIX ?? settings.replyPrefix,
     ...split,
   })

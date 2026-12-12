@@ -42,6 +42,18 @@ export type DraftItem =
       messages: string[]
       /** groups he already has with these people, when he asked for a new one anyway: his check says so */
       existing?: string[] }
+  /**
+   * Group admin (12 Dec 2026, ported from the owner's own assistant): one change to a group that already exists, done
+   * on his yes. promote/demote/add/remove carry `people` (as resolved when he was shown the check); subject (rename)
+   * and description carry `text` ('' clears the description); leave carries neither. What it did is read back from
+   * WhatsApp's own answer, person by person.
+   */
+  | { kind: 'manage'; to: string; chatRef: string; jid: string; name: string; isGroup: true
+      action: ManageAction
+      people?: { name: string; chatRef: string; jid: string }[]
+      text?: string }
+
+export type ManageAction = 'promote' | 'demote' | 'add' | 'remove' | 'subject' | 'description' | 'leave'
 
 /** 'scheduled' = he approved it and it waits for its send time (it never expires like an unanswered preview) */
 export type DraftStatus = 'pending' | 'scheduled' | 'sending' | 'sent' | 'partial' | 'cancelled' | 'superseded' | 'expired'
@@ -328,7 +340,8 @@ export class Store {
   }
   /** the very same message waiting or going anywhere else (his WhatsApp, another chat): one yes must not make two sends */
   sameWordsElsewhere(code: string, items: DraftItem[], since: number): boolean {
-    const key = (ds: DraftItem[]) => JSON.stringify(ds.map(i => (i.kind === 'text' ? [i.chatRef, i.messages] : i.kind === 'group' ? [i.chatRef, i.members.map(m => m.chatRef), i.messages] : [i.chatRef, i.kind])))
+    const key = (ds: DraftItem[]) => JSON.stringify(ds.map(i => (i.kind === 'text' ? [i.chatRef, i.messages] : i.kind === 'group' ? [i.chatRef, i.members.map(m => m.chatRef), i.messages]
+      : i.kind === 'manage' ? [i.chatRef, 'manage', i.action, (i.people ?? []).map(p => p.jid), i.text ?? null] : [i.chatRef, i.kind])))
     const want = key(items)
     const rows = this.db.prepare("SELECT code, items FROM drafts WHERE code<>? AND (status IN ('pending','scheduled','sending') OR (status IN ('sent','partial') AND created_at>=?))").all(code, since) as any[]
     return rows.some(r => { try { return key(JSON.parse(r.items)) === want } catch { return false } })

@@ -5,14 +5,14 @@ It has exact commands and exact words for the person, so read it whole, not a su
 Reading it changes nothing: `curl -fsSL https://udayan.co/alfred/setup`
 
 In short:
-1. Alfred runs on Macs only. If `uname -s` does not say `Darwin`, say so and stop.
-   No shell here, or `$CLAUDE_CODE_ENTRYPOINT` is `local-agent` (Cowork's own sandbox)? Send them to the Code tab.
-2. Tell them what will happen, and get one yes.
-3. Add what the Mac is missing: Homebrew (its .pkg installer: macOS asks the password in its own window), Node,
-   Claude Code for Terminal and its sign-in.
-4. Start `npx -y getalfred@latest` in the background. A page with a code opens; they scan it with their phone.
-5. Check it works: `~/.alfred/current/bin/cli status`.
-6. Offer two things, once each: reading their old chats, and their Chrome logins in Alfred's own browser.
+1. Alfred runs on their Mac, from a chat that runs on that Mac. Check that first (step 1).
+2. Look at what the Mac has, in one command (step 3).
+3. Tell them what will happen, and get one yes.
+4. Add what the Mac is missing: Homebrew (macOS asks the password in its own window), Node, Claude Code for Terminal
+   and its sign-in. Not Apple's command line tools: Alfred doesn't need them.
+5. Start `npx -y getalfred@latest` in the background. A page with a code opens; they scan it with their phone.
+6. Check it works: `~/.alfred/current/bin/cli status`. Offer to keep the Mac awake.
+7. Offer two things, once each: reading their old chats (with WhatsApp for Mac), and their Chrome logins.
 
 Alfred's code is public, so anyone can read what runs on their Mac: it is the `getalfred` package on npm (https://www.npmjs.com/package/getalfred). Show them any command you run if they ask.
 
@@ -27,16 +27,28 @@ It messages other people only after their yes.
 Most people setting this up are not developers. Short lines. One thing per sentence. Plain words.
 Say what they will see and what to do. Then do it.
 Everything happens here, in this chat. They don't need to type any command themselves.
-If this chat asks them to allow each command, say once: "I'll ask you to allow a few commands. That's expected." 
+If this chat asks them to allow each command, say once: "I'll ask you to allow a few commands. That's expected."
+Run each block below as ONE command (one Allow for them), and wait inside one command (the loops below), not one
+command every few seconds.
 
-## 1. Is this a Mac?
-If you can't run commands here, or `echo $CLAUDE_CODE_ENTRYPOINT` says `local-agent` (Cowork runs in a sandbox of its
-own, not on their Mac), say: "In the Claude app, open the Code tab, start a local session, and paste the line there."
+## 1. Is this chat on their Mac?
+If you can't run commands here (claude.ai in a browser, the Claude phone app), or `echo $CLAUDE_CODE_ENTRYPOINT` says
+`local-agent` (Cowork runs in a sandbox of its own), say, word for word:
+- "This chat can't reach your Mac. Alfred is set up from the Claude app on your Mac."
+- "No Claude app on your Mac yet? Download it from claude.com/download and sign in. Your Mac asks whether to allow the
+  download and whether to open the app: say Allow and Open."
+- "In the app, open the Code tab, pick Local (not Cloud) and any folder, then paste the line there."
 Then stop.
 
-Run `uname -s`.
-If it is not `Darwin`, say: "Alfred works on Macs for now, so I can't set it up here."
-Then stop. Install nothing. Change nothing.
+Run:
+```
+echo "os=$(uname -s) cloud=${CLAUDE_CODE_REMOTE:-no} macos=$(sw_vers -productVersion 2>/dev/null) chip=$(uname -m)"
+```
+- `cloud=true`, or `os` is not `Darwin`: this chat runs in the cloud, not on their Mac. Say: "This chat runs in the
+  cloud, not on your Mac. Start a new session in the Code tab, pick Local under the message box (not Cloud), choose any
+  folder, and paste the line again." (If they are not on a Mac at all: "Alfred works on Macs only for now.") Then stop.
+- `macos` older than 13.5: say "Alfred needs macOS 13.5 or newer, and this Mac has <version>. Update it in System
+  Settings > General > Software Update, then paste the line again." Install nothing. Then stop.
 
 ## 2. Is Alfred already here?
 If `~/.alfred/current/bin/cli` exists, run `~/.alfred/current/bin/cli status`.
@@ -48,26 +60,47 @@ Tell them how it is, in two or three short lines. Offer to repair it, link Whats
 After a repair or a new link, follow steps 7 and 8.
 If the repair says it is set up but not started, it never had their yes: show the three lines of step 4, and only
 after a clear yes run `ALFRED_ACCEPT_PROMPTS_OFF=1 ~/.alfred/current/bin/cli start`.
+If they came because WhatsApp told them Claude needs them to sign in again, do "Fix Alfred's sign-in" below.
 
 Then stop.
 
 ## 3. Look at what the Mac has (install nothing yet)
-Run each line. "command not found" means it is missing.
-- Homebrew: `PATH="$PATH:/opt/homebrew/bin:/usr/local/bin" brew --version`
-- Node 20 or newer: `PATH="/opt/homebrew/opt/node@24/bin:/usr/local/opt/node@24/bin:$PATH:/opt/homebrew/bin" node --version`
-- Claude Code for Terminal: `PATH="$HOME/.local/bin:$PATH" claude --version`
-- Its sign-in: `PATH="$HOME/.local/bin:$PATH" claude auth status --text`
-- The chip: `uname -m` (`arm64` is Apple silicon)
+One command:
+```
+export PATH="/opt/homebrew/opt/node@24/bin:/usr/local/opt/node@24/bin:$HOME/.alfred/node/current/bin:$HOME/.local/bin:$PATH"
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+echo "admin: $(id -Gn | tr ' ' '\n' | grep -qx admin && echo yes || echo no)"
+echo "apple tools: $(xcode-select -p >/dev/null 2>&1 && echo yes || echo no)"
+echo "homebrew: $(command -v brew >/dev/null && echo yes || echo no)"
+echo "tmux: $(command -v tmux >/dev/null && echo yes || echo no)"
+echo "node: $(node --version 2>/dev/null || echo none)"
+echo "claude: $(claude --version 2>/dev/null || echo none)"
+echo "sign-in: $(claude auth status --text 2>/dev/null | head -2 | tr '\n' ' ')"
+echo "whatsapp for mac: $([ -d /Applications/WhatsApp.app ] && echo yes || echo no)"
+```
+Never run `git` or `python3` to check anything: on a Mac without Apple's tools they open an install window.
 
 In the Claude app, Claude Code for Terminal is often missing. That's fine: Alfred's background session needs its own copy, and step 5 adds it.
 
+**Not an administrator** (`admin: no`) **and no tmux:** say "This Mac account isn't an administrator, and Alfred needs
+one tool, tmux, that only an administrator can add. Ask whoever manages this Mac to install Homebrew (brew.sh) and then
+run brew install tmux. After that, paste the line here again: nothing else needs a password." Install nothing. Then stop.
+(Not an administrator but tmux is there: go on, and skip Homebrew below; old chats will need an administrator later.)
+
 ## 4. Their yes, once
 Tell them what will happen, in short lines. Only the parts that apply:
-- "I'll set up Alfred here. It takes about two minutes."
-- "First I add Homebrew, the usual installer for Mac tools. Your Mac asks for your password once, for that."
-- "I add Node, which Alfred runs on. No password."
-- "I add Claude Code for Terminal, which Alfred's background session runs on. You sign in once, with one click."
-- "Then a page with a code opens in your browser. On your phone: WhatsApp, Settings, Linked devices, Link a device. Point the phone at the code."
+- "I'll set up Alfred here. It takes a few minutes."
+- Homebrew missing, Apple silicon (`chip=arm64`) and macOS 15 or newer: "Then Homebrew, the usual installer for Mac
+  tools. Your Mac asks for your password once, for that."
+- Homebrew missing, any other Mac: "Then Homebrew, the usual installer for Mac tools. A Terminal window opens: press
+  Return, then type your Mac password. Nothing shows while you type."
+- Node missing or older than 24: "I add Node, which Alfred runs on. No password."
+- Claude Code for Terminal missing: "I add Claude Code for Terminal, which Alfred's background session runs on. It's a
+  separate copy from this app, so it signs in once on its own: one click in your browser."
+- "Then a page with a code opens in your browser. On your phone: WhatsApp > Linked devices > Link a device (iPhone: in
+  Settings; Android: in the ⋮ menu). Point the phone at the code."
+- "If WhatsApp says it can't link more devices, log out an old one there first."
+- "Your Mac will say Alfred added background items (it may name zsh or node). That's expected."
 
 Then show these three lines, word for word:
 - Claude Code runs with permission prompts off, so it can work while you're away.
@@ -76,9 +109,13 @@ Then show these three lines, word for word:
 
 Ask: "OK to go ahead?" Only a clear yes goes on. If they already said yes to these three lines in this chat, don't ask again.
 
-## 5. Add what is missing (skip what is there)
-Homebrew, only if missing. Use its .pkg installer, not the shell script: the script needs a password typed in a
-Terminal, and there is none here. On Apple silicon:
+## 5. Add what is missing (skip what is there), in this order
+**Apple's command line tools: don't install them.** On Apple silicon with macOS 15 or newer, Alfred doesn't need them:
+old chats use a ready-made helper, and everyday jobs work without them. Apple's installer also wants about 19 GB free,
+more than many Macs have. (On Intel, or macOS 13.5 to 14, Homebrew needs them, and its own installer below adds them.)
+
+**Homebrew**, only if missing. On Apple silicon with macOS 15 or newer, its .pkg installer (macOS asks the password in
+its own window; the .pkg installs nowhere else):
 ```
 f="${TMPDIR:-/tmp}/Homebrew.pkg"
 curl -fsSL -o "$f" https://github.com/Homebrew/brew/releases/latest/download/Homebrew.pkg &&
@@ -86,34 +123,57 @@ curl -fsSL -o "$f" https://github.com/Homebrew/brew/releases/latest/download/Hom
 ```
 (Run the three lines as one command: it opens the installer only if the download is complete and signed.)
 Say: "The Homebrew installer is open. Click Continue, then Install. Type your Mac password when it asks."
-Then check `PATH="$PATH:/opt/homebrew/bin" brew --version` every 15 seconds until it works (up to 10 minutes).
-On an Intel Mac there is no .pkg: open Homebrew's own installer in a Terminal window of its own, where they type the
-password. Write it to a file and open that (never osascript):
+On any other Mac (Intel, or macOS 13.5 to 14), open Homebrew's own installer in a Terminal window of its own, where
+they type the password. Write it to a file and open that (never osascript):
 ```
 f="${TMPDIR:-/tmp}/alfred-homebrew.command"
 printf '#!/bin/bash\n/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"\n' > "$f"
 chmod +x "$f" && open "$f"
 ```
 Say: "A Terminal window opened with the Homebrew installer. Press Return, then type your Mac password. Nothing shows
-while you type." Then check `PATH="$PATH:/usr/local/bin" brew --version` every 15 seconds (up to 15 minutes).
+while you type. It may also add Apple's command line tools: if a window from Apple asks, click Install, and when it's
+done press any key in the Terminal window." On these Macs it builds tmux itself too.
+Then wait for it, one command at a time (each waits up to about 2 minutes; run it again until it says ready, up to
+15 minutes in all, or 30 on these Macs):
+```
+for i in $(seq 1 22); do PATH="$PATH:/opt/homebrew/bin:/usr/local/bin" brew --version >/dev/null 2>&1 && { echo ready; break; }; sleep 5; done
+```
+Not ready, and Apple said there isn't enough disk space: say "Homebrew needs Apple's command line tools on this Mac, and
+they need about 19 GB free. Free up space, then paste the line here again." Then stop.
 
-Node, only if missing or older than 20 (no password):
+**Node**, only if missing or older than 24 (no password). Apple silicon with macOS 15 or newer and Homebrew:
 ```
 PATH="$PATH:/opt/homebrew/bin:/usr/local/bin" brew install node@24
 ```
+Any other Mac (Homebrew would build Node for an hour there) or no Homebrew: Node's own build from nodejs.org, into
+Alfred's folder, checked against nodejs.org's list before it is unpacked:
+```
+a=$(uname -m); [ "$a" = x86_64 ] && a=x64; d="$HOME/.alfred/node"; u=https://nodejs.org/dist/latest-v24.x
+[ ! -e "$HOME/.alfred" ] || [ -e "$HOME/.alfred/install-state.json" ] || [ -f "$d/.alfred-node" ] || { echo "~/.alfred is another program's"; exit 1; }
+s=$(curl -fsSL "$u/SHASUMS256.txt") && f=$(printf '%s\n' "$s" | awk -v a="-darwin-$a.tar.gz" 'substr($2,length($2)-length(a)+1)==a{print $2;exit}') && [ -n "$f" ] &&
+w=$(printf '%s\n' "$s" | awk -v f="$f" '$2==f{print $1;exit}') && mkdir -p "$d" && curl -fsSL -o "$d/$f" "$u/$f" &&
+[ "$(shasum -a 256 "$d/$f" | cut -d' ' -f1)" = "$w" ] && tar -xzf "$d/$f" -C "$d" && rm -f "$d/$f" &&
+ln -sfn "${f%.tar.gz}" "$d/current" && echo "Node from nodejs.org, put here by Alfred's setup" > "$d/.alfred-node" && "$d/current/bin/node" --version
+```
+If it prints no version, say that Node didn't download and offer to try again. If it says ~/.alfred is another
+program's, say "This Mac already has a folder called .alfred from another program. Alfred leaves it alone: move it,
+then paste the line again." Then stop.
 
-Claude Code for Terminal, only if missing (no password):
+**Claude Code for Terminal**, only if missing (no password):
 ```
 curl -fsSL https://claude.ai/install.sh | bash
 ```
 
-Its sign-in, only if `auth status` says it is not logged in. Start it in the background:
+**Its sign-in**, only if `auth status` says it is not logged in. Start it in the background:
 ```
 PATH="$HOME/.local/bin:$PATH" nohup claude auth login > "${TMPDIR:-/tmp}/alfred-signin.log" 2>&1 &
 ```
 Say: "A Claude sign-in page opened in your browser. Click Authorize."
 If no page opened, the log has the link: open it with `open`.
-Check `PATH="$HOME/.local/bin:$PATH" claude auth status --text` every 10 seconds until it says logged in (up to 5 minutes).
+Wait (run again until it says logged in, up to 5 minutes):
+```
+for i in $(seq 1 20); do PATH="$HOME/.local/bin:$PATH" claude auth status --text >/dev/null 2>&1 && { echo "signed in"; break; }; sleep 5; done
+```
 If the sign-in says their plan doesn't include Claude Code, tell them: "Alfred runs on Claude Code, which needs a Claude
 plan that includes it (Pro or Max)." Then stop.
 
@@ -121,25 +181,36 @@ plan that includes it (Pro or Max)." Then stop.
 Say it as you start it: "Starting Alfred now. In a minute or two the page with the code opens: scan it as I said."
 Then start it. It waits for their phone, longer than one command may run, so never run it in the foreground. Use these three lines, in one command:
 ```
-export PATH="/opt/homebrew/opt/node@24/bin:/usr/local/opt/node@24/bin:$HOME/.local/bin:$PATH"
+export PATH="/opt/homebrew/opt/node@24/bin:/usr/local/opt/node@24/bin:$HOME/.alfred/node/current/bin:$HOME/.local/bin:$PATH"
 export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
 ALFRED_ACCEPT_PROMPTS_OFF=1 nohup npx -y getalfred@latest > "${TMPDIR:-/tmp}/alfred-setup.log" 2>&1 &
 ```
 Their yes from step 4 is what `ALFRED_ACCEPT_PROMPTS_OFF=1` stands for. Never set it without that yes.
 
 ## 7. Wait for the scan
-Read `"${TMPDIR:-/tmp}/alfred-setup.log"` every 15 seconds, up to 10 minutes. Stop waiting when it says "WhatsApp linked"
-or "WhatsApp is linked", when it says "Done.", when a line starts with "error:", or when the setup has ended
-(`pgrep -f getalfred` finds nothing). A new setup ends with "Done.".
-If they can't find the page with the code: `open ~/.alfred/state/pair.html`.
-If WhatsApp on the phone says it can't link more devices, they remove an old one under Linked devices, then scan again.
+Wait inside one command (each waits up to about 2 minutes; run it again until it prints its last lines, up to
+12 minutes in all):
+```
+l="${TMPDIR:-/tmp}/alfred-setup.log"; for i in $(seq 1 22); do grep -qE '^Done\.|error:' "$l" 2>/dev/null && break; pgrep -f '[g]etalfred|bin/cl[i] (link|repair)' >/dev/null || break; sleep 5; done
+grep -E 'WhatsApp (is )?(not )?linked|error:' "$l"; tail -n 3 "$l"
+```
+It is finished when the log says "Done.", a line has "error:", or the setup has ended. When the log first shows
+"WhatsApp linked", say "Linked ✓. Finishing the setup." and keep waiting for "Done."
+- They can't find the page with the code: `open ~/.alfred/state/pair.html`.
+- WhatsApp on the phone says it can't link more devices: they log out an old one under Linked devices, then scan again.
+- The setup ended with "WhatsApp not linked yet" (nobody scanned in time): start the link once more by yourself,
+  `nohup ~/.alfred/current/bin/cli link > "${TMPDIR:-/tmp}/alfred-setup.log" 2>&1 &`, and say "The code page is back.
+  Scan it when you have your phone." Wait the same way. If it times out again, say they can ask you or any Claude chat on
+  this Mac to "link Alfred's WhatsApp" any time.
+- "error: Claude could not be reached from the background": do "Claude can't be reached from the background" below.
+- "error: This Mac account isn't an administrator…" or "error: This Mac has macOS…": say that line in plain words.
+- Any other error: say what the log says in one plain line, and offer to try again.
 
 ## 8. Check it works
 Run `~/.alfred/current/bin/cli status`. When WhatsApp is connected, say:
 - "Alfred is set up and running."
 - "In WhatsApp, search your own name. That chat is Message yourself. Pin it."
-- "Say hi there. Alfred answers."
-- "It works while this Mac is awake. Asleep or lid shut: no replies until it wakes."
+- "Say hi there. Alfred answers. Its replies won't buzz your phone: they come from your own number."
 - "Every Claude Code chat here now knows Alfred too." (Only if the log says it added a skill.)
 - "You can ask me to WhatsApp someone from here. The words wait for your yes in Message yourself." (Only if the log
   says any Claude chat can now WhatsApp someone.)
@@ -150,43 +221,174 @@ Run `~/.alfred/current/bin/cli status`. When WhatsApp is connected, say:
 - "The first time Alfred passes a message to an agent in a Terminal tab, your Mac asks once whether "node" may control
   Terminal. That's Alfred. Say OK."
 
+Then the apps from their Claude account (Gmail, Calendar, Slack, Notion and the rest, if any are connected there):
+run `~/.alfred/current/bin/cli apps`. If it lists any, say:
+- "Your Claude account has these apps connected. Alfred's always-on session can use them without asking each time."
+- Then the list, in plain words: which are on (the personal ones: Gmail, Google Calendar, Google Drive) and which are
+  off (everything else, work apps included, until they say so).
+- "Want Alfred to use any of the others, or to stop using one of these?"
+For each one they name: `~/.alfred/current/bin/cli apps on "Slack"` or `~/.alfred/current/bin/cli apps off "Gmail"`.
+It applies from Alfred's next fresh start, within a couple of minutes. Say: "In WhatsApp you can ask which apps can you
+use, or say let Alfred use Slack, or stop using Slack." If it lists none, say nothing about apps.
+
+Then their Desktop, Documents and Downloads (once), while they're at the Mac: macOS asks once per folder before
+Alfred may open it, in a window that names "tmux" (the program Alfred's session runs in). Say: "So Alfred can find
+files you ask for, your Mac will now ask up to 3 times whether 'tmux' may open your Desktop, Documents and Downloads.
+That's Alfred: click Allow each time. Want that now?" On yes:
+`nohup ~/.alfred/current/bin/cli files > "${TMPDIR:-/tmp}/alfred-files.log" 2>&1 &`, then wait (run again until it has
+three lines, up to 8 minutes):
+```
+for i in $(seq 1 22); do [ $(grep -cE '^ *(ok|note):' "${TMPDIR:-/tmp}/alfred-files.log" 2>/dev/null) -ge 3 ] && break; sleep 5; done; cat "${TMPDIR:-/tmp}/alfred-files.log"
+```
+Say which folders Alfred may open now. On no: say Alfred will warn them before it first looks there.
+
+Then offer to keep it awake (once):
+- "Alfred only works while this Mac is awake. Asleep or lid shut, it can't answer until it wakes."
+- "I can keep this Mac awake while it's plugged in. No password; the screen can still turn off. Want that?"
+On yes: `~/.alfred/current/bin/cli awake on`. Say "Done. To stop it, say let my Mac sleep in WhatsApp." Then offer lfg
+once, for the lid shut: see "Keep this Mac awake" below.
+On no: say they can say keep my Mac awake in WhatsApp any time.
+
 If something failed, say what the log says in one plain line, and offer to try again.
 
 ## 9. Old chats (offer once)
-Only if `/Applications/WhatsApp.app` exists.
-Say: "The morning brief, messaging people and people notes need Alfred to read your old chats. That needs one switch in System Settings. Want it?"
-On yes, start `~/.alfred/current/bin/cli history` in the background. System Settings and a Finder window open. Say:
-- "Drag the file wa-history-copy from the Finder window into the list in System Settings."
-- "Make sure its switch is on."
+The morning brief, messaging people, group intro, people notes and talk for me all need Alfred to read their old
+chats, and old chats come from WhatsApp for Mac.
 
-Check `~/.alfred/current/bin/cli status` every 15 seconds (up to 5 minutes) until it says old chats are readable.
+**No `/Applications/WhatsApp.app`:** say:
+- "Without WhatsApp for Mac, some of Alfred waits: messaging people for you, the morning brief, people notes and talk for me."
+- "I can get WhatsApp for Mac for you: a free download from WhatsApp (about 400 MB), then one more scan with your phone. Want it?"
+On yes: do "WhatsApp for Mac" below, then go on here. On no: say they can ask any Claude chat on this Mac to "turn on
+Alfred's old chats" any time. Then go to step 10.
+
+**WhatsApp for Mac is there:** say: "Reading your old chats needs one switch in System Settings. Want it?"
+On yes:
+1. Start `nohup ~/.alfred/current/bin/cli history > "${TMPDIR:-/tmp}/alfred-history.log" 2>&1 &`. System Settings and a
+   Finder window open. Say:
+   - "Drag the file wa-history-copy from the Finder window into the list in System Settings. Already in the list? Just
+     switch it on." (Leave any other row, like node, as it is.)
+   - "Make sure its switch is on. Your Mac may ask for your password or fingerprint." (Not an administrator: "an
+     administrator's name and password".)
+2. Wait (run again until it says readable, up to 5 minutes):
+   ```
+   for i in $(seq 1 11); do zsh ~/.alfred/current/scripts/history-helper.sh status 2>/dev/null | grep -q 'Full Disk Access: ON' && { echo readable; break; }; sleep 10; done
+   ```
+3. Then ask: "Old chats are only as fresh as WhatsApp for Mac. Should I open it, hidden, whenever this Mac starts?"
+   On yes: `~/.alfred/current/bin/cli open-whatsapp on`.
 If they say not now: tell them they can ask you, or any Claude chat on this Mac, any time.
-If it says it needs Apple's command line tools, run `xcode-select --install`, say "Click Install", wait, then try again.
 
 ## 10. Their Chrome logins (offer once)
 Alfred has its own browser on this Mac: hidden, with its own profile. It can use their Chrome logins, so it opens their
 sites signed in as them. Nothing is copied without their yes.
-Only if `~/Library/Application Support/Google/Chrome/Default/Cookies` exists (they use Google Chrome). Else say:
-"Alfred's browser starts signed out. To sign in to a site, say sign me in to the site in WhatsApp, like sign me in to
-linkedin.com. A window opens on this Mac." Then stop.
+Run `~/.alfred/current/bin/cli browser profiles`. An empty list (`[]`): no Google Chrome logins here (Safari's can't be
+copied). Say: "Alfred's browser starts signed out. To sign in to a site, say sign me in to the site in WhatsApp, like
+sign me in to linkedin.com, when you're at this Mac. A window opens here." Then stop.
 
 Say:
 - "Alfred's browser can use your Chrome logins, so it opens your sites signed in as you."
 - "I'd copy them once from Chrome. Banking and payment sites are left out. The logins stay on this Mac."
-- "Your Mac asks once to let Alfred read Chrome's key. Want that?"
+- "Your Mac asks for your Mac password once, to let Alfred read Chrome's key. Want that?"
+More than one profile in the list: ask which one, by its name ("Which Chrome profile do you use for your own sites:
+Personal or Work?"). The one with `"lastUsed":true` is the one they used last.
 
-On yes, start it in the background:
+On yes, start it in the background (with `--profile "Name"` only if they picked one):
 ```
-nohup ~/.alfred/current/bin/cli browser import > "${TMPDIR:-/tmp}/alfred-browser.log" 2>&1 &
+nohup ~/.alfred/current/bin/cli browser import --profile "Name" > "${TMPDIR:-/tmp}/alfred-browser.log" 2>&1 &
 ```
-Say: "Your Mac is asking to let Alfred read Chrome's key. Click Allow."
-Read the log every 10 seconds, up to 11 minutes. A line with `"ok":true` has the number of sites: say "Done. Alfred's
-browser is signed in as you on N sites." Anything else: say in one plain line that nothing was copied, and that they can
-say copy my logins in WhatsApp any time.
+Say: "A window from 'security' asks for your Mac password, to unlock Chrome's key. Type it and click Allow (not
+Always Allow: that would let any program on this Mac read it)."
+Wait up to 11 minutes the same way (the log gets a line with `"ok"`). A line with `"ok":true` has the number of sites:
+say "Done. Alfred's browser is signed in as you on N sites." Anything else: say in one plain line that nothing was
+copied, and that they can say copy my logins in WhatsApp any time.
 On no: run `~/.alfred/current/bin/cli browser no`, and say they can say copy my logins in WhatsApp any time.
+
+## Apple's command line tools
+Only when they ask for them ("install Apple's command line tools"): Alfred and its setup don't need them. Only for an
+administrator (`id -Gn` has `admin`), and Apple's installer wants about 19 GB free. Start Apple's own installer:
+```
+xcode-select --install
+```
+Say: "A window from Apple asks to install the command line developer tools. Click Install, then Agree. It takes about
+10 minutes; I'll wait." Then wait (run again until it says ready, up to 15 minutes):
+```
+for i in $(seq 1 22); do xcode-select -p >/dev/null 2>&1 && { echo ready; break; }; sleep 5; done
+```
+If they clicked Cancel, or Apple says there isn't enough disk space, or it isn't ready by then: say Alfred works without
+them, and they can ask any Claude chat on this Mac to "install Apple's command line tools" later.
+Once they are in and Alfred is already running (`~/.alfred/current/bin/cli` exists), restart it so its session can use
+them: `~/.alfred/current/bin/cli restart`.
+
+## WhatsApp for Mac
+Only for an administrator (it goes into /Applications). Not an administrator: say "Getting WhatsApp for Mac needs an
+administrator of this Mac. Ask them to install it from whatsapp.com/download, then ask me to turn on Alfred's old
+chats." Then go on to step 10. One command: it downloads WhatsApp's own installer, checks it is
+signed by WhatsApp (team 57T9237FN3) before anything is copied, puts the app in /Applications and opens it:
+```
+d="${TMPDIR:-/tmp}/alfred-wa"; rm -rf "$d"; mkdir -p "$d" &&
+curl -fsSL -o "$d/WhatsApp.dmg" "https://web.whatsapp.com/desktop/mac_native/release/?configuration=Release" &&
+hdiutil attach -nobrowse -readonly -mountpoint "$d/mnt" "$d/WhatsApp.dmg" >/dev/null &&
+codesign --verify --deep --strict "$d/mnt/WhatsApp.app" && codesign -dv "$d/mnt/WhatsApp.app" 2>&1 | grep -qx 'TeamIdentifier=57T9237FN3' &&
+ditto "$d/mnt/WhatsApp.app" /Applications/WhatsApp.app; r=$?
+hdiutil detach "$d/mnt" >/dev/null 2>&1; rm -rf "$d"; [ "$r" = 0 ] && open -a /Applications/WhatsApp.app && echo installed
+```
+It can take a few minutes (about 400 MB). If it doesn't print "installed", say WhatsApp for Mac didn't install and offer
+https://www.whatsapp.com/download instead.
+Say: "WhatsApp for Mac is open and shows a code. On your phone: WhatsApp > Linked devices > Link a device, and point it
+at the code on your Mac's screen. Tell me when it shows your chats."
+When they say it does, go on with old chats (step 9, "WhatsApp for Mac is there").
+
+## Fix Alfred's sign-in
+WhatsApp told them "Claude needs you to sign in again on your Mac".
+- `~/.alfred/state/claude-token` exists: Alfred runs on a saved sign-in of its own, and that is what lapsed. Do "Claude
+  can't be reached from the background" below (a new one).
+- Otherwise run `PATH="$HOME/.local/bin:$PATH" claude auth status --text`. Not logged in: start the sign-in in the
+  background exactly as in step 5 ("Its sign-in"), say "A Claude sign-in page opened in your browser. Click
+  Authorize.", and wait the same way.
+- Then check, from the background, the way Alfred uses it: `~/.alfred/current/bin/cli claude-check`.
+  - It says Claude answers: say "Done. Alfred answers again within a minute, and replies to what you sent meanwhile."
+  - It doesn't: say what it printed in one plain line, then do "Claude can't be reached from the background".
+
+## Claude can't be reached from the background
+Rare: the Mac's Claude sign-in works here but not for Alfred's background session. The fix is a long-lived sign-in
+just for Alfred, made in a Terminal window (the token is pasted there, never in this chat). Say:
+- "Alfred's background session can't use your Claude sign-in on this Mac. One fix, once, in a Terminal window."
+- "A browser page opens: click Authorize. The Terminal window then shows a long code starting with sk-ant-. Copy it
+  and paste it on the line below it in the same window."
+- "With this kind of sign-in, email and calendar from Claude's connectors don't work in Alfred."
+Then open it (never osascript):
+```
+f="${TMPDIR:-/tmp}/alfred-claude-token.command"
+printf '#!/bin/zsh\n%s claude-token\n' "$HOME/.alfred/current/bin/cli" > "$f" && chmod +x "$f" && open "$f"
+```
+When they say it's done, run the setup again (step 6) if it had stopped; otherwise run
+`~/.alfred/current/bin/cli claude-check` and say what it found in one line.
+
+## Switch Alfred to the Claude login
+For email, calendar and Drive (apps from their Claude account load only on a normal Claude login, never on the saved
+sign-in some Macs need). Only if `~/.alfred/state/claude-token` exists.
+1. Check the login: `PATH="$HOME/.local/bin:$PATH" claude auth status --text`. Not logged in: sign in as in step 5 ("Its sign-in").
+2. Set the saved sign-in aside and check: `mv ~/.alfred/state/claude-token ~/.alfred/state/claude-token.off && ~/.alfred/current/bin/cli claude-check`
+3. It says Claude answers: `~/.alfred/current/bin/cli restart`; say "Done. Alfred now runs on your Claude login: ask it which apps can you use."
+4. It doesn't: put it back, `mv ~/.alfred/state/claude-token.off ~/.alfred/state/claude-token && ~/.alfred/current/bin/cli restart`, and say
+   "Alfred can't use your Claude login from the background on this Mac, so email and calendar can't work in it for now."
+
+## Keep this Mac awake
+- Plugged in, lid open: `~/.alfred/current/bin/cli awake on` (no password; the screen can still turn off). Off again:
+  `~/.alfred/current/bin/cli awake off`. In WhatsApp: "keep my Mac awake", "let my Mac sleep".
+- Lid shut: macOS sleeps whatever an app asks. lfg, a small free tool, keeps it awake with the lid shut for the hours they
+  choose; it asks for their Mac password when they run it, in Terminal. Offer it once: "For the lid shut there's lfg: you
+  type lfg in Terminal when you leave, and your Mac password. Want it?" On yes:
+  `curl -fsSL https://raw.githubusercontent.com/udayanwalvekar/lfg/main/lfg.sh | bash`.
+
+## Voice notes
+They download by themselves after setup (Homebrew's whisper-cpp and ffmpeg, and a 550 MB voice model). If WhatsApp said
+they need Homebrew, do Homebrew from step 5 first. Then start, in the background:
+`nohup ~/.alfred/current/bin/cli voice-setup > "${TMPDIR:-/tmp}/alfred-voice.log" 2>&1 &`. Say "Voice notes are
+getting ready. WhatsApp tells you when they work." Nothing else to wait for.
 
 ## Rules
 - Run the setup, `link` and `repair` in the background: they wait for the phone, longer than one command may run.
-- Their password is only ever typed into macOS's own window. Never ask for it or handle it.
+- Their password is only ever typed into macOS's own window (or Homebrew's own Terminal window). Never ask for it or handle it.
 - Open pages and installers with `open`. Not with osascript: that makes macOS ask for a permission it doesn't need.
+- Never run `git` or `python3` on a Mac without Apple's tools: they open Apple's install window.
 - Alfred has an `alfred` command too, but nobody needs it. Use `~/.alfred/current/bin/cli` yourself.

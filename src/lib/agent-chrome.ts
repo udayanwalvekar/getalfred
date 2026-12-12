@@ -98,8 +98,42 @@ export function chromeArgs(o: { profile: string; major?: string; mode: 'hidden' 
 
 // ---------------------------------------------------------------------------------------------------- the person's Chrome
 
-/** Their everyday Chrome's cookies (its Default profile, as his import). */
-export const chromeCookiesPath = (home = homedir()): string => join(home, 'Library', 'Application Support', 'Google', 'Chrome', 'Default', 'Cookies')
+/** Their everyday Chrome's cookies: a profile's folder (Default, Profile 1, …), Default unless said. */
+export const chromeCookiesPath = (home = homedir(), profile = 'Default'): string => join(chromeDataDir(home), profile, 'Cookies')
+export const chromeDataDir = (home = homedir()): string => join(home, 'Library', 'Application Support', 'Google', 'Chrome')
+
+export type ChromeProfile = { dir: string; name: string; lastUsed: boolean }
+/**
+ * Every Chrome profile with logins to copy, the one she used last first (FB-22 in the fresh-user stories, 12 Dec 2026:
+ * only the first profile was ever read, so someone who lives in a second one got a signed-out browser). Names come from
+ * Chrome's own "Local State" (what Chrome's profile menu shows); a profile it doesn't name is shown by its folder.
+ */
+export function chromeProfiles(home = homedir(), exists: (p: string) => boolean = existsSync): ChromeProfile[] {
+  let info: Record<string, any> = {}, last = ''
+  try {
+    const st = JSON.parse(readFileSync(join(chromeDataDir(home), 'Local State'), 'utf8'))
+    info = st?.profile?.info_cache ?? {}
+    last = String(st?.profile?.last_used ?? '')
+  } catch {}
+  const dirs = new Set<string>(['Default', ...Object.keys(info)])
+  const out: ChromeProfile[] = []
+  for (const dir of dirs) {
+    if (!/^(Default|Profile \d+|[\w .-]{1,40})$/.test(dir) || dir.includes('..')) continue
+    if (!exists(chromeCookiesPath(home, dir))) continue
+    const name = String(info[dir]?.name ?? '').replace(/[\u0000-\u001f]/g, '').trim().slice(0, 40) || dir
+    out.push({ dir, name, lastUsed: dir === (last || 'Default') })
+  }
+  return out.sort((a, b) => Number(b.lastUsed) - Number(a.lastUsed))
+}
+
+/** The profile meant by `wanted` (its name or folder, any case), else the one used last; null = none to copy. */
+export function pickProfile(profiles: ChromeProfile[], wanted?: string | null): ChromeProfile | null {
+  if (wanted) {
+    const w = wanted.trim().toLowerCase()
+    return profiles.find(p => p.name.toLowerCase() === w || p.dir.toLowerCase() === w) ?? null
+  }
+  return profiles[0] ?? null
+}
 
 export type CdpCookie = { name: string; value: string; domain: string; path: string; secure: boolean; httpOnly: boolean; expires?: number; sameSite?: 'None' | 'Lax' | 'Strict' }
 export type ReadCookies = { cookies: CdpCookie[]; banking: number; bankingSites: string[]; skipped: number }

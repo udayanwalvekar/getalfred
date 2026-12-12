@@ -12,12 +12,14 @@
 // stamp or model no longer matches). The watchdog itself is always on.
 
 import { RUN } from '../src/lib/product.ts'
+import { appsStamp } from '../src/lib/apps.ts'
 import { execFileSync } from 'node:child_process'
 import { existsSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { CHAT_LABELS, FEATURE_NAMES, FEATURES, type Feature, HEADS_UP_LABEL, NEEDS, isOn, needsAll, partNamed, readSettings, sessionTag, writeSettings } from '../src/lib/features.ts'
 import { STATE_DIR } from '../src/lib/paths.ts'
 import { addonsDirFor, addonsStamp } from '../src/lib/addons.ts'
+import { connectStamp } from '../src/lib/connect.ts'
 import { labels, readConfig, writeFiles } from './kit-config.ts'
 
 const say = (s: string) => console.log(s)
@@ -89,7 +91,9 @@ const [mode, a, b] = process.argv.slice(2)
 try {
   const s = readSettings(STATE_DIR)
   if (!mode || mode === 'list') list()
-  else if (mode === 'tag') say(sessionTag(s, undefined, isOn(s, 'addons') ? addonsStamp(addonsDirFor(STATE_DIR), STATE_DIR) : ''))
+  // a connector he just connected (src/lib/connect.ts) changes the stamp too: the session starts again to load its tools
+  // the apps from her Claude account she lets the session use (src/lib/apps.ts) join the stamp: a change restarts an idle session
+  else if (mode === 'tag') say(sessionTag(s, undefined, [(isOn(s, 'addons') ? addonsStamp(addonsDirFor(STATE_DIR), STATE_DIR) : '') + appsStamp(STATE_DIR), connectStamp(STATE_DIR) ? `c:${connectStamp(STATE_DIR)}` : ''].filter(Boolean).join('|')))
   else if (mode === 'chat') {
     // the same truth as "settings" in the chat: parts that need old chats wait for the laptop switch
     const helper = existsSync(join(STATE_DIR, 'history-helper.sock'))

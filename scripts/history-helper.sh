@@ -3,7 +3,9 @@
 # so the macOS pop-up "… would like to access data from other apps" is never tied to bridge restarts.
 # It runs as its own launchd agent; he gives this ONE small program Full Disk Access once.
 #
-#   scripts/history-helper.sh build                  compile bin/wa-history-copy for this Mac (runs nothing, shows nothing)
+#   scripts/history-helper.sh build                  bin/wa-history-copy for this Mac: the release's prebuilt one (checksum
+#                                                    checked) for the usual install folder, else compiled here
+#   scripts/history-helper.sh prebuild DIR           the release's build (both chips, signed ad hoc, with its checksum)
 #   scripts/history-helper.sh install                no-pop-up mode: the helper reads WhatsApp's data only once
 #                                                    Full Disk Access is on for it; never a pop-up
 #   scripts/history-helper.sh install --allow-popup  no Full Disk Access needed: macOS asks once at every Mac
@@ -33,7 +35,52 @@ NODE=${NODE_BIN:-node}
 PNAME=$(/usr/bin/plutil -extract name raw -o - $ROOT/product.json 2>/dev/null || print alfred)
 
 
+# The prebuilt helper in the package (the release builds it: `prebuild`): for the default install folder
+# (~/.<name>/state) nothing is compiled on her Mac, so Apple's command line tools are not needed (they need ~19 GB free:
+# fresh-Mac run, 12 Dec 2026). Its checksum is checked before it is used. Anything else (a sandbox, a kit run from its
+# own folder) compiles as before.
+PREBUILT=$ROOT/prebuilt/wa-history-copy
+REPLACED=0   # 1 = this run put a new file in place: a helper already running must be started again to use it
+from_prebuilt() {
+  [[ $STATE == $HOME/.$PNAME/state && -f $PREBUILT && -r $PREBUILT.sha256 ]] || return 1
+  # built from this very source (a stale prebuilt/ beside edited C is never used)
+  local src_sum=$(shasum -a 256 $SRC 2>/dev/null | cut -d' ' -f1)
+  [[ -n $src_sum && "$(<$PREBUILT.source-sha256 2>/dev/null)" == "$src_sum" ]] || { echo "the prebuilt helper is not from this source: not used"; return 1 }
+  local want=$(cut -d' ' -f1 < $PREBUILT.sha256) got=$(shasum -a 256 $PREBUILT | cut -d' ' -f1)
+  [[ -n $want && $want == $got ]] || { echo "the prebuilt helper does not match its checksum: not used"; return 1 }
+  if [[ -x $BIN && "$(<$BIN.source-sha256 2>/dev/null)" == "prebuilt $want" ]]; then echo "in place already: $BIN"; return 0; fi
+  mkdir -p ${BIN:h} && cp $PREBUILT $BIN.tmp && chmod 755 $BIN.tmp || return 1
+  # checked before it replaces anything: a bad file never takes the place of a helper that works
+  /usr/bin/codesign --verify $BIN.tmp 2>/dev/null || { echo "the prebuilt helper's signature does not verify: not used"; rm -f $BIN.tmp; return 1 }
+  [[ -x $BIN ]] && echo "NOTE: a new helper: if Full Disk Access was on for the old one, it has to be given again ($PNAME history)."
+  mv -f $BIN.tmp $BIN || return 1
+  print -r -- "prebuilt $want" > $BIN.source-sha256
+  REPLACED=1
+  echo "in place: $BIN (prebuilt, checksum checked)"
+}
+
+# The release's own build of it (release.yml, scripts/release.sh): Apple silicon and Intel in one file, macOS 13.5 and
+# later, the install folder under the real home folder, hardened runtime, signed ad hoc, and its checksum beside it.
+prebuild() {
+  local out=$1 tmp
+  [[ -n $out ]] || { echo "usage: history-helper.sh prebuild DIR"; return 2 }
+  mkdir -p $out && tmp=$(mktemp -d) || return 1
+  cc -O2 -Wall -Wextra -mmacosx-version-min=13.5 -DWA_STATE_REL="\".$PNAME/state\"" -arch arm64 -o $tmp/arm64 $SRC -lsqlite3 \
+    && cc -O2 -Wall -Wextra -mmacosx-version-min=13.5 -DWA_STATE_REL="\".$PNAME/state\"" -arch x86_64 -o $tmp/x86_64 $SRC -lsqlite3 \
+    && lipo -create -output $out/wa-history-copy $tmp/arm64 $tmp/x86_64 \
+    && codesign --force --sign - --options runtime $out/wa-history-copy || { rm -rf $tmp; echo "prebuild failed"; return 1 }
+  rm -rf $tmp
+  shasum -a 256 $out/wa-history-copy | sed 's|  .*|  wa-history-copy|' > $out/wa-history-copy.sha256
+  shasum -a 256 $SRC | cut -d' ' -f1 > $out/wa-history-copy.source-sha256
+  echo "built: $out/wa-history-copy ($(lipo -archs $out/wa-history-copy))"
+}
+
 build() {
+  # one built on this Mac from the same source stays: replacing it would cost the Full Disk Access it may have
+  if [[ -x $BIN && -r $BIN.source-sha256 && "$(<$BIN.source-sha256)" == "$(shasum -a 256 $SRC 2>/dev/null | cut -d' ' -f1) $STATE" ]]; then
+    echo "built already: $BIN"; return 0
+  fi
+  from_prebuilt && return 0
   local want="$(shasum -a 256 $SRC | cut -d' ' -f1) $STATE"
   if [[ -x $BIN && -r $BIN.source-sha256 && "$(<$BIN.source-sha256)" == "$want" ]]; then
     echo "built already: $BIN"
@@ -43,12 +90,15 @@ build() {
   mkdir -p ${BIN:h}
   compile $BIN || { echo "build failed (needs the Xcode command line tools: xcode-select --install)"; return 1 }
   print -r -- "$want" > $BIN.source-sha256
+  REPLACED=1
   echo "built: $BIN"
 }
 
 # Compile + sign. Hardened runtime: macOS then refuses to load anyone else's code into this
 # program (DYLD_INSERT_LIBRARIES and friends), so its Full Disk Access can't be borrowed.
 compile() {
+  # Without Apple's command line tools, cc is Apple's stand-in that opens its install window (~19 GB): never call it then.
+  /usr/bin/xcode-select -p >/dev/null 2>&1 || { echo "no compiler on this Mac (Apple's command line tools aren't in)"; return 1 }
   # The state folder is compiled in when it is not the default one (the program takes no arguments).
   local -a flags
   [[ $STATE != $DEFAULT_STATE ]] && flags=(-DWA_STATE_DIR="\"$STATE\"")
@@ -89,7 +139,10 @@ case $1 in
     mkdir -p $STATE && chmod 700 $STATE
     if [[ $2 == --allow-popup ]]; then rm -f $NO_POPUP; else : > $NO_POPUP; fi
     plist || exit 1
-    if loaded; then
+    if loaded && (( REPLACED )); then
+      # a new file: the running helper is the old one, so it is started again (its Full Disk Access is the new file's)
+      launchctl kickstart -k $DOMAIN/$LABEL && sleep 2
+    elif loaded; then
       # Never restart a running helper here: in --allow-popup mode that throws away its Allow (a new pop-up).
       echo "already installed and running; the mode is updated (the helper reads it on every request)."
     else
@@ -103,6 +156,7 @@ case $1 in
     launchctl kickstart -k $DOMAIN/$LABEL && sleep 2 && status
     ;;
   build-to) compile $2 ;;   # for the tests: the installed recipe, to another path
+  prebuild) prebuild $2 ;;
   status)
     status; rc=$?
     # Only the open WhatsApp app writes new messages into its database.

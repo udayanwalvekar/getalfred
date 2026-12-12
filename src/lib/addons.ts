@@ -276,7 +276,7 @@ export function firstDue(t: AddonTask, now: number): number {
   }
   if (t.repeat === 'hourly') {
     const x = new Date(n.getFullYear(), n.getMonth(), n.getDate(), n.getHours(), m, 0, 0)
-    while (x.getTime() <= now) x.setHours(x.getHours() + 1)
+    while (x.getTime() <= now) x.setTime(x.getTime() + 3_600_000) // every 60 minutes, also the night the clocks go back
     return x.getTime()
   }
   for (let i = 0; i < 400 && !ok(d); i++) d.setDate(d.getDate() + 1)

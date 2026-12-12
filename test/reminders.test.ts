@@ -75,6 +75,34 @@ test('repeats keep the wall-clock time: weekdays skip the weekend, the 31st fall
   assert.equal(nextDue(local(2026, 11, 13, 9), '', NOW), null)
 })
 
+test('where the clocks change (not India): hourly runs every 60 minutes the night they go back, and a daily time the spring skips comes back the next day', () => {
+  const was = process.env.TZ
+  process.env.TZ = 'America/New_York' // Node reads the zone again when TZ is set
+  try {
+    // 1 Nov 2026, 2:00 EDT -> 1:00 EST: 1:30 happens twice, and an hourly task (EA mode's sweep) runs at both
+    let t = Date.parse('2026-11-01T00:30:00-04:00')
+    const hourly: string[] = []
+    for (let i = 0; i < 4; i++) hourly.push(iso(t = nextDue(t, 'hourly', t)!))
+    assert.deepEqual(hourly, ['2026-11-01T05:30:00.000Z', '2026-11-01T06:30:00.000Z', '2026-11-01T07:30:00.000Z', '2026-11-01T08:30:00.000Z'])
+    // 8 Mar 2026, 2:00 EST -> 3:00 EDT: a daily 2:30 has no 2:30 that day, so it runs at 3:30; the next day it is 2:30 again
+    const r = new Reminders(new DatabaseSync(':memory:'))
+    const d = r.add({ at: '2026-03-07T02:30:00-05:00', text: 'night job', kind: 'task', repeat: 'daily' }, Date.parse('2026-03-07T00:00:00-05:00'))
+    const days: string[] = []
+    for (let i = 0; i < 3; i++) { const x = r.get(d.id)!; days.push(iso(x.dueAt)); r.fired(d.id, x.dueAt) }
+    assert.deepEqual(days, ['2026-03-07T07:30:00.000Z', '2026-03-08T07:30:00.000Z', '2026-03-09T06:30:00.000Z'], '2:30 EST, 3:30 EDT, 2:30 EDT')
+    // a weekly 2:30 too: 3:30 the week of the change, 2:30 the week after
+    const w = Date.parse('2026-03-01T02:30:00-05:00'), w2 = nextDue(w, 'weekly', w)!
+    assert.deepEqual([iso(w2), iso(nextDue(w2, 'weekly', w2, w)!)], ['2026-03-08T07:30:00.000Z', '2026-03-15T06:30:00.000Z'])
+    // a Mac that changed time zone (set in New York, now in Brisbane): the next round is a day after the last, never an
+    // hour (a round twice) or two days (one skipped), whatever the anchor's hour reads there
+    process.env.TZ = 'Australia/Brisbane'
+    for (const [anchor, last] of [['2026-07-01T09:00:00-04:00', '2026-12-01T09:00:00-05:00'], ['2026-12-01T09:00:00-05:00', '2026-04-01T09:00:00-04:00']]) {
+      const l = Date.parse(last!)
+      assert.equal(nextDue(l, 'daily', l, Date.parse(anchor!))! - l, 24 * 3_600_000, `anchor ${anchor}, last ${last}`)
+    }
+  } finally { if (was === undefined) delete process.env.TZ; else process.env.TZ = was }
+})
+
 test('times are said the way he reads them', () => {
   const n = local(2026, 11, 13, 10)
   assert.equal(sayWhen(local(2026, 11, 13, 17), n), '5:00 pm')

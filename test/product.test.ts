@@ -180,7 +180,7 @@ test('"turn off old chats" says what else goes with it; "turn off the lights" is
   try {
     say(b, 'O1', 'turn off old chats')
     await until(() => b.sock.toSelf().length >= 1)
-    assert.equal(b.sock.toSelf()[0]!.content.text, '⚛️ Read your old chats is off. So are Morning brief, Message people for you, Group intro, Message from your Claude, Tidy your chats, People notes and Talk for me, since they need it.')
+    assert.equal(b.sock.toSelf()[0]!.content.text, '⚛️ Read your old chats is off. So are Morning brief, Message people for you, Group intro, Message from your Claude, Tidy your chats, People notes, Talk for me and EA mode, since they need it.')
     say(b, 'O2', 'turn off the lights')
     await until(async () => (await toSession(b)).length > 0 as any, 2000)
     await tick(300)
@@ -362,7 +362,7 @@ test('"turn on old chats" before the laptop switch: it says first what it still 
   try {
     say(b, 'H1', 'turn on old chats')
     await until(() => b.sock.toSelf().length >= 1)
-    assert.equal(b.sock.toSelf()[0]!.content.text, `⚛️ Read your old chats is on. It needs one switch on your laptop first: open Terminal and type npx ${readProduct().npm} history. Then Morning brief, Message people for you, Group intro, Message from your Claude, Tidy your chats, People notes and Talk for me work too.`)
+    assert.equal(b.sock.toSelf()[0]!.content.text, `⚛️ Read your old chats is on. It needs one switch on your laptop first. At your Mac, ask Claude: turn on ${readProduct().title}'s old chats. Then Morning brief, Message people for you, Group intro, Message from your Claude, Tidy your chats, People notes, Talk for me and EA mode work too.`)
   } finally { await b.bridge.stop() }
   // one part comes along: "works"
   const one = await startBridge({ deps: { timings: FAST, agentTickMs: 0, features: off('history', 'reminders'), historyReady: () => false } })
@@ -377,14 +377,18 @@ test('settings tells one truth: a part that waits for old chats is not ticked an
   const noHistory = off('history')
   const t = settingsText(noHistory)
   assert.match(t, /• ⬜ Morning brief at 9/)
-  assert.match(t, /Morning brief, Message people for you, Group intro, Message from your Claude, Tidy your chats, People notes and Talk for me need old chats: say 'turn on old chats'\./)
+  assert.match(t, /Morning brief, Message people for you, Group intro, Message from your Claude, Tidy your chats, People notes, Talk for me and EA mode need old chats: say 'turn on old chats'\./)
   assert.match(t, /• ✅ Build your own feature/)
   assert.match(t, /Say 'turn off reminders' to change one\.$/, 'the morning brief is off, so the example is another part, never build your own feature')
   // old chats switched on, but the laptop switch is not done yet: nothing that needs it is ticked, and he is told
   const waiting = settingsText(DEFAULTS, undefined, { historyReady: false, product: readProduct().name })
   assert.match(waiting, /• ⬜ Read your old chats/)
   assert.match(waiting, /• ⬜ Morning brief at 9/)
-  assert.match(waiting, new RegExp(`needs one switch on your laptop: open Terminal and type ${readProduct().name} history`))
+  // FR-9 (fresh-user stories, 12 Dec 2026): someone who set it up from the Claude app is never told to open Terminal
+  assert.match(waiting, new RegExp(`Read your old chats needs one switch on your laptop first\\. At your Mac, ask Claude: turn on ${readProduct().title}'s old chats\\.`))
+  assert.doesNotMatch(waiting, /Terminal/)
+  // FB-1: no WhatsApp for Mac on this laptop: that is said first
+  assert.match(settingsText(DEFAULTS, undefined, { historyReady: false, whatsappApp: false }), /Read your old chats needs WhatsApp for Mac on your laptop first \(free, from WhatsApp\)\. At your Mac, ask Claude: turn on .+'s old chats\./)
   assert.match(settingsText(DEFAULTS, undefined, { historyReady: true }), /• ✅ Read your old chats[\s\S]*Say 'turn off morning brief' to change one\.$/)
   // "turn on morning brief" while it waits for old chats: never "already on"
   assert.equal(switchedText('headsUp', true, noHistory, noHistory, { product: 'x' }), "Morning brief is on, but it needs Read your old chats too. Say 'turn on old chats'.")
@@ -405,8 +409,10 @@ function setUpHelp(): string {
 test('old chats switched on but the laptop switch not done: the replies agree with settings (never "already on")', () => {
   const p = readProduct().name
   const waitText = (f: Feature, before: KitSettings, after: KitSettings) => switchedText(f, true, before, after, { product: p, historyReady: false })
-  assert.equal(waitText('history', DEFAULTS, DEFAULTS), `Read your old chats is on. It needs one switch on your laptop first: open Terminal and type ${p} history.`)
-  assert.equal(waitText('headsUp', DEFAULTS, DEFAULTS), `Morning brief is on. It needs one switch on your laptop first: open Terminal and type ${p} history.`)
+  const t = readProduct().title
+  assert.equal(waitText('history', DEFAULTS, DEFAULTS), `Read your old chats is on. It needs one switch on your laptop first. At your Mac, ask Claude: turn on ${t}'s old chats.`)
+  assert.equal(waitText('headsUp', DEFAULTS, DEFAULTS), `Morning brief is on. It needs one switch on your laptop first. At your Mac, ask Claude: turn on ${t}'s old chats.`)
+  assert.equal(switchedText('history', true, DEFAULTS, DEFAULTS, { product: p, historyReady: false, whatsappApp: false }), `Read your old chats is on. It needs WhatsApp for Mac on your laptop first (free, from WhatsApp). At your Mac, ask Claude: turn on ${t}'s old chats.`)
   // reminders off: the morning brief waits for reminders, not old chats, and settings says nothing about old chats
   const noReminders = off('reminders')
   assert.doesNotMatch(settingsText(noReminders, undefined, { historyReady: true }), /need(s)? old chats/)

@@ -92,6 +92,12 @@ test('times: "every Friday at 6 pm" is the next Friday 18:00 on this Mac\'s cloc
   assert.equal(sayRepeat(t), 'every Friday at 6:00 pm')
   assert.equal(new Date(firstDue({ ...t, repeat: 'daily' }, sat)).getDate(), 28)
   assert.equal(new Date(firstDue({ ...t, repeat: 'weekdays' }, sat)).getDay(), 1)
+  // where the clocks go back (New York, 1 Nov 2026): at the first 1:40 the next ":30" is the second 1:30, not 2:30
+  const was = process.env.TZ
+  process.env.TZ = 'America/New_York'
+  try {
+    assert.equal(new Date(firstDue({ ...t, repeat: 'hourly', at: '00:30' }, Date.parse('2026-11-01T01:40:00-04:00'))).toISOString(), '2026-11-01T06:30:00.000Z')
+  } finally { if (was === undefined) delete process.env.TZ; else process.env.TZ = was }
 })
 
 test('his one yes: the bridge runs the tests itself, shows what it does, and only his yes switches it on', async () => {

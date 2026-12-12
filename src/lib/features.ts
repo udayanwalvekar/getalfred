@@ -13,6 +13,13 @@ export const SETTINGS_FILE = 'kit-settings.json'
 /** the label of the seeded daily task (scripts/heads-up.ts sets it; the bridge leaves it alone while headsUp is off) */
 export const HEADS_UP_LABEL = 'morning heads-up'
 /**
+ * The label of EA mode's hourly sweep task (the session sets it from home/CLAUDE.template.md "EA mode"). The bridge
+ * keeps one at a time, refuses a new one while the part is off, and cancels them when the part goes off.
+ */
+export const EA_LABEL = 'EA mode'
+/** An EA mode sweep task: its label is "EA mode", or starts with it ("EA mode sweep"). */
+export const isEaTask = (label: string): boolean => /^ea mode\b/i.test(label.trim())
+/**
  * The settings file's version: 2 since 0.6.1. Existing installs get every part switched on, once (his words, 11 Dec
  * 2026: "They should get everything switched on."): a file saved before 0.6.1 (version 1, no version, or unreadable)
  * is read as every part on until the switch-on is noted (ALL_ON_FILE). The first save by 0.6.1 or later (the bridge
@@ -37,7 +44,7 @@ export const ALL_ON_RELEASE = '0.7.0'
 export const FEATURES = {
   talker: 'quick talker: a fast model answers "hey", "done?" and "on it" while the session works; "stop" works at once',
   reactions: 'reactions: 👀 on every message at once, then a fitting emoji',
-  sendChecks: 'send checks: messages, files, reactions and mark-read for other people, timed sends, each on his one yes',
+  sendChecks: 'send checks: messages, files, reactions and mark-read for other people, timed sends, and group admin (admins, members, name, description, leaving, the invite link), each on his one yes',
   groupIntro: 'group intro: a new WhatsApp group with the people he names (him as its admin) and its first messages, made on his one yes, for introductions (needs send checks)',
   tidy: 'chat tidy-up: quote-replies and forwards (each on his one yes, like any message), and archiving, muting and pinning his own chats',
   reminders: 'reminders and timed tasks',
@@ -54,12 +61,17 @@ export const FEATURES = {
   talkForMe: 'talk for me: for the minutes he sets, the assistant replies by itself to one person he names, in his voice; it starts only on his own words in his own chat, and every line is shown to him (needs chat history)',
   fromClaude: 'message from your Claude: in any Claude chat on this Mac, Claude can put a WhatsApp message to someone up for his yes: typed in a Claude Code chat in Terminal (two small hooks in his Claude Code settings), or here on WhatsApp from the Claude app (needs send checks)',
   addons: 'build your own feature: "build me a feature that …" has a helper build an add-on (skills, rules, scheduled tasks, a connection his Claude Code already has), tested, switched on only after his yes',
+  // EA mode and the learning loop (12 Dec 2026, ported from the first user's own assistant: his "1 3 4 5 6 7 yes")
+  eaMode: 'EA mode: "EA mode for 3 hours" and an hourly sweep works his WhatsApp like an executive assistant while he is busy: what people asked of him is moved to one step short of done (research, options, pages filled in, replies put up as send checks), family and close friends are listed, not drafted; it never pays, and nothing goes out or is submitted without his yes; it ends by itself with a final digest (needs reminders and chat history)',
+  memory: 'learns from his feedback: every correction or "I like this" is saved in the same turn, in his words with the date, and used in every chat after: lasting preferences in one file, one guide per kind of work (trips, messages, shopping, email, builds …), read before that kind of job and given to the helpers that do it',
+  email: 'email: reads his Gmail through Claude\'s own Gmail connector (once he connected Gmail in Claude), and sends an email only on his one yes to exactly the email he was shown (to, cc, bcc, subject, words, files)',
+  vault: 'saved passwords (Vault): when a site wants a sign-in, the assistant signs in with his saved logins and authenticator codes through Vault (his password vault on this Mac, installed only on his yes, with his Mac password once), in Vault\'s own browser, never seeing a password; never banking or payment sites; every use logged',
 } as const
 export type Feature = keyof typeof FEATURES
 export const FEATURE_NAMES = Object.keys(FEATURES) as Feature[]
 
 /** What a feature cannot work without (directly; needsAll follows the chain). */
-export const NEEDS: Partial<Record<Feature, Feature[]>> = { sendChecks: ['history'], fromClaude: ['sendChecks'], groupIntro: ['sendChecks'], headsUp: ['reminders', 'history'], agentPings: ['agents'], a2aGateway: ['agents'], agentRelay: ['a2aGateway'], tidy: ['history'], people: ['history'], talkForMe: ['history'] }
+export const NEEDS: Partial<Record<Feature, Feature[]>> = { sendChecks: ['history'], fromClaude: ['sendChecks'], groupIntro: ['sendChecks'], headsUp: ['reminders', 'history'], agentPings: ['agents'], a2aGateway: ['agents'], agentRelay: ['a2aGateway'], tidy: ['history'], people: ['history'], talkForMe: ['history'], eaMode: ['reminders', 'history'] }
 
 /**
  * How each part is named in the chat ("settings" lists these; every line fits on one line of a phone, about 35
@@ -77,7 +89,11 @@ export const CHAT_LABELS: [Feature, string][] = [
   ['addons', 'Build your own feature'],
   ['reminders', 'Reminders'],
   ['voice', 'Voice notes'],
+  ['eaMode', 'EA mode'],
+  ['memory', 'Learning from feedback'],
+  ['email', 'Read and send email'],
   ['browser', 'Use your browser'],
+  ['vault', 'Saved passwords (Vault)'],
   ['agents', 'Your AI agents'],
   ['agentPings', 'Ping me when an agent is done'],
   ['a2aGateway', 'Agent-to-agent (A2A)'],
@@ -109,6 +125,12 @@ export const ALIASES: Record<Feature, string[]> = {
   talker: ['quick replies', 'quick replies while i work', 'quick talker', 'talker'],
   freshChat: ['fresh chat', 'fresh chats', 'fresh chat after 2 quiet hours', 'notebook', 'topic notebook'],
   talkForMe: ['talk for me', 'talk for me feature', 'reply for me', 'talking for me'],
+  // "turn off EA mode" switches the part off (which also ends a running EA mode); "EA mode off" without "turn" goes to the session
+  eaMode: ['ea mode', 'ea', 'executive assistant', 'executive assistant mode', 'ea sweeps', 'ea mode sweeps'],
+  memory: ['learning from feedback', 'learning from your feedback', 'learns from your feedback', 'learn from my feedback', 'learning', 'learning loop', 'memory', 'preferences', 'my preferences',
+    'job guides', 'guides', 'remember what i like'],
+  email: ['email', 'emails', 'gmail', 'mail', 'read and send email', 'reading and sending email', 'send email', 'sending email', 'email sending'],
+  vault: ['vault', 'saved passwords', 'saved passwords (vault)', 'my saved passwords', 'passwords', 'password vault', 'sign in with vault', 'vault sign-ins', 'vault sign ins'],
   addons: ['build your own feature', 'build your own features', 'build my own feature', 'build your own', 'build any feature', 'build any feature you want', 'add-ons', 'addons', 'add ons', 'my own features', 'custom features'],
 }
 

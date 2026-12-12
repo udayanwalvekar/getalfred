@@ -11,7 +11,8 @@
 //  - on the build Mac (with the word list set): the id of any Claude Code chat on that Mac (the names of the chat
 //    records under its Claude Code folder), so a real session id never ends up in a story again
 // His links that are public on purpose are taken out first: the install link (product.json "setup", his own site, his
-// pick), and his GitHub repos for lfg (the keep-awake tool the setup offers) and getalfred (the public code), as a link
+// pick), and his GitHub repos for lfg (the keep-awake tool the setup offers), getalfred (the public code) and vault (the
+// password vault the setup offers), as a link
 // or as the bare owner/repo. So are the few exact lines that name him or his company on purpose (ALLOWED_LINES: the
 // licence's Required Notice and his written permission for his company's team), each only in its own file.
 
@@ -103,9 +104,9 @@ export function scan(dir: string, o: { words?: Set<string>; sessions?: Set<strin
     if (/\/Users\/(?!someone\b)[a-z][\w.-]*/.test(text)) problems.push(`${f}: a home folder`)
     const low = text.toLowerCase()
     for (const w of new Set(low.split(/[^a-z0-9_]+/))) if (words.has(w)) problems.push(`${f}: a word that is his ("${w.slice(0, 2)}…")`)
-    // his GitHub repos for lfg and getalfred, under his own (pinned) account only: as a link, or as the bare
-    // owner/repo a workflow names (`github.repository == '<owner>/getalfred'`)
-    const rest = low.replace(/(?:github(?:usercontent)?\.com\/)?(?<![a-z0-9-])([a-z0-9-]+)\/(lfg|getalfred)\b/g, (m, owner: string) => (sha(owner) === pinOwner ? '' : m))
+    // his GitHub repos for lfg, getalfred and vault (the saved-passwords part installs it on the person's yes), under
+    // his own (pinned) account only: as a link, or as the bare owner/repo a workflow names (`github.repository == '<owner>/getalfred'`)
+    const rest = low.replace(/(?:github(?:usercontent)?\.com\/)?(?<![a-z0-9-])([a-z0-9-]+)\/(lfg|getalfred|vault)\b/g, (m, owner: string) => (sha(owner) === pinOwner ? '' : m))
     for (const w of words) if (w.length >= 6 && rest.includes(w)) problems.push(`${f}: "${w.slice(0, 2)}…" inside a longer word`)
     for (const m of text.matchAll(/[\w.+-]+@[\w-]+\.[\w.-]+/g)) if (!EMAIL_OK.test(m[0])) problems.push(`${f}: an email address ${m[0]}`)
     if (sessions.size) for (const m of low.matchAll(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g)) if (sessions.has(m[0])) problems.push(`${f}: the id of a real Claude Code chat on this Mac (${m[0].slice(0, 4)}…)`)

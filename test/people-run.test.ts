@@ -622,7 +622,10 @@ test('people job: the nightly launchd job runs the refresh at 02:30 with the ser
 
 test('people notes: the shipped folder keeps every note out of git', () => {
   assert.equal(read(join(REPO, 'home', 'people', '.gitignore')).split('\n').filter(l => l && !l.startsWith('#')).join(' '), '* !.gitignore')
-  const r = spawnSync('git', ['check-ignore', '-q', 'home/people/maya/profile.md'], { cwd: REPO })
-  if (r.status !== null && existsSync(join(REPO, '.git'))) assert.equal(r.status, 0, 'a page in home/people is ignored by git')
+  // only in a checkout: in the release's self-test on her Mac, git may be Apple's stand-in, which opens its install window
+  if (existsSync(join(REPO, '.git'))) {
+    const r = spawnSync('git', ['check-ignore', '-q', 'home/people/maya/profile.md'], { cwd: REPO })
+    if (r.status !== null) assert.equal(r.status, 0, 'a page in home/people is ignored by git')
+  }
   assert.ok(statSync(join(REPO, 'home', 'people')).isDirectory())
 })

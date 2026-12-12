@@ -125,6 +125,11 @@ static void set_paths(int argc, char **argv) {
 #ifdef WA_STATE_DIR
   snprintf(state, sizeof state, "%s", WA_STATE_DIR);
   if (state[0] != '/') die("refused", "WA_STATE_DIR must be an absolute path");
+#elif defined(WA_STATE_REL)
+  // the prebuilt helper (built in the release, the same file on every Mac): the install folder under the real home
+  // folder, e.g. ".alfred/state" (fresh-Mac run, 12 Dec 2026: Apple's tools need ~19 GB free, so nothing compiles on her Mac)
+  if (WA_STATE_REL[0] == '/' || strstr(WA_STATE_REL, "..")) die("refused", "WA_STATE_REL must be a plain folder under home");
+  snprintf(state, sizeof state, "%s/%s", h, WA_STATE_REL);
 #else
   snprintf(state, sizeof state, "%s/.claude/channels/whatsapp", h);
 #endif

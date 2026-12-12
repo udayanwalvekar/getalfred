@@ -904,6 +904,22 @@ test('the quick talker never sounds as if a message to someone went out: such a 
   assert.match(TALK_PROMPT, /say nothing at all \(empty say\) and use 👀/)
 })
 
+test('nor as if a change to one of his groups was made: it waits for his yes too (group admin, live run of 12 Dec 2026)', () => {
+  for (const line of [
+    'On it, leaving the Trip Crew group.', 'On it, leaving Trip Crew now.', 'On it, adding Sam to the Book Club group.', 'Adding Hugo to Book Club.',
+    'On it, removing Ines from Book Club.', 'On it, renaming Book Club to Book Club 2027.', 'On it, making Lena and Jonas admins in Book Club.',
+    'Done, Sam is now an admin. Made him admin.', 'On it, changing the Book Club description.', 'Left the group.', 'Kicked Ines out.',
+    // found by the review: the plain verbs and other word orders
+    "I'll leave Trip Crew.", "I'll add Hugo to Book Club.", 'Added Maya.', 'Removed Sam.', 'Description updated.', 'Maya is an admin now.', 'On it, adding Maya.',
+    'Name changed to Book Club 2027.', 'Exited the group.', 'Sam is out of the group.',
+  ]) assert.equal(claimsSend(line), true, line)
+  for (const line of [
+    'On it, getting that ready.', 'On it, looking up the Book Club invite link.', 'On it, checking who is in Book Club.', 'On it, setting that reminder.',
+    'Still on the October photos: 19 left.', 'On it, making the slides.', 'On it, writing that for Maya.', 'On it, pulling the address list.',
+  ]) assert.equal(claimsSend(line), false, line)
+  assert.match(TALK_PROMPT, /Changes to his WhatsApp groups .* wait for his yes/)
+})
+
 test('review of the greeting fix: a real line that starts with "hi" is never held back; only a second pure greeting is', async () => {
   const r = rig([{ emoji: '👋', route: 'chat', say: "Hey! What's up?" }])
   const { bridge, sock, http } = await startBridge({ deps: r.deps })

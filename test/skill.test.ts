@@ -16,8 +16,8 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { readProduct } from '../src/lib/product.ts'
-import { DEFAULTS } from '../src/lib/features.ts'
-import { isOurSkill, marker, renderSkill, skillNames } from '../src/lib/claude-skill.ts'
+import { CHAT_LABELS, DEFAULTS, FEATURE_NAMES } from '../src/lib/features.ts'
+import { SKILL_LINES, isOurSkill, marker, renderSkill, skillNames } from '../src/lib/claude-skill.ts'
 import { detect, sessionSettings } from '../scripts/kit-config.ts'
 import { tmp } from './helpers.ts'
 
@@ -224,7 +224,8 @@ test('the assistant\'s own background session never loads the skill (its setting
   assert.match(readFileSync(join(REPO, 'scripts', 'run-session.sh'), 'utf8'), /--settings \$HOMEDIR\/settings\.json/)
   const c = detect({ kit: '/Users/someone/.alfred/current', appDir: '/Users/someone/.alfred', state: '/Users/someone/.alfred/state', home: '/Users/someone' })
   const s = JSON.parse(sessionSettings(c))
-  assert.deepEqual(s.skillOverrides, Object.fromEntries(skillNames(P).map(n => [n, 'off'])))
+  // and Vault's own skill (its installer puts one in his Claude Code): the session reaches Vault only through its vault tool
+  assert.deepEqual(s.skillOverrides, Object.fromEntries([...skillNames(P), 'vault'].map(n => [n, 'off'])))
   // and the skill tells a session that has the WhatsApp tools that it is the assistant itself
   const text = renderSkill(readFileSync(join(REPO, 'home', 'claude-skill.md'), 'utf8'), DEFAULTS, { cli: '~/.alfred/current/bin/cli', version: '0.4.1', appDir: '~/.alfred' })
   assert.match(text, /If you have WhatsApp tools of your own \(reply, send_check\), you are Alfred: ignore this skill\./)
@@ -268,11 +269,21 @@ test('the page with the code is the welcome for people who set it up from a chat
   const qr = pairPage({ qrDataUrl: 'data:image/png;base64,AAAA' })
   assert.match(qr, /<img class="art" alt="Alfred" width="240" height="240" src="data:image\/png;base64,iVBOR/, 'his picture, inside the page (one file)')
   assert.match(qr, /<h1>Link WhatsApp to Alfred<\/h1>/)
-  assert.match(qr, /<ol><li>On your phone, open WhatsApp\.<\/li><li>Tap Settings, then Linked devices, then Link a device\. \(On Android, Settings is under the three dots\.\)<\/li><li>Point the phone at this code\.<\/li><\/ol>/)
+  // FR-4: Android's Linked devices is in the ⋮ menu (WhatsApp's help), not under Settings; SB-7: the four-device limit said before it bites
+  assert.match(qr, /<ol><li>On your phone, open WhatsApp\.<\/li><li>Tap Linked devices, then Link a device\. \(iPhone: Linked devices is in Settings\. Android: in the ⋮ menu\.\)<\/li><li>Point the phone at this code\.<\/li><\/ol>/)
+  assert.match(qr, /If WhatsApp says it can't link more devices, log out an old one under Linked devices, then scan again\./)
+  assert.doesNotMatch(qr, /three dots/)
   assert.match(qr, /http-equiv="refresh"/, 'it keeps up with the new code by itself')
   const linked = pairPage({ linked: true })
   assert.match(linked, /<h1>Linked ✓<\/h1>/)
   assert.match(linked, /search your own name\.<\/li><li>That chat is Message yourself\. Pin it\.<\/li><li>Say hi\. Alfred answers there\./)
   assert.doesNotMatch(linked, /http-equiv="refresh"/)
   assert.doesNotMatch(qr + linked + pairPage({ failed: 'x' }), TYPE_COMMAND)
+})
+
+test('every part has its line in the skill, so the skill never says "undefined" (email and Vault had none, 12 Dec 2026)', () => {
+  for (const f of FEATURE_NAMES) assert.ok(SKILL_LINES[f]?.trim(), `${f}: a line in the Claude Code skill`)
+  for (const [f] of CHAT_LABELS) assert.ok(SKILL_LINES[f]?.trim(), `${f}: a line in the Claude Code skill`)
+  const text = renderSkill(readFileSync(join(REPO, 'home', 'claude-skill.md'), 'utf8'), DEFAULTS, { cli: '~/.alfred/current/bin/cli', version: '0.4.1', appDir: '~/.alfred' })
+  assert.doesNotMatch(text, /undefined/)
 })

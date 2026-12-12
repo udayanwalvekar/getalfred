@@ -15,11 +15,12 @@
 // diagnosable after the fact (with the bridge's own bridge.log: event_loop_stall, http_slow,
 // send_timeout, history_copy_timeout).
 
-import { appendFileSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { IDLE_ROLLOVER_MS, decideRollover, paneBusy, processBusy, type Signals } from '../src/lib/idle.ts'
 import { UNPICKED_MS, type WatchState, decideWatch, emptyState } from '../src/lib/watchdog.ts'
 import { noteLimited, sessionAccount, stoppedAtLimit } from '../src/lib/ccd.ts'
+import { RETRY_NOW_FILE, RETRY_REASON, type Spell, readBlocked, retried, sessionChat, stepBlocked } from '../src/lib/claude-blocked.ts'
 import {
   STATE_DIR, TRANSCRIPTS, bridgeDb, freshChatOn, bridgeHealth, bridgePost, capturePane, claudeCommand, descendants, newestJsonl,
   transcriptTail, networkReachable, processList, readCursor, readHeartbeat, readIntended, readRollovers, tmuxSession, transcriptsMention,
@@ -34,6 +35,8 @@ type Saved = WatchState & {
   /** WhatsApp ids already found in a session transcript (so they are not searched again) */
   seenIds?: string[]
   lastScanAt?: number
+  /** Claude refusing to answer (plan limit, lapsed login): the spell she was told about (src/lib/claude-blocked.ts) */
+  blocked?: Spell | null
 }
 
 function load(): Saved {
@@ -88,6 +91,14 @@ async function tick(): Promise<number> {
   const onAccount = tmux ? sessionAccount(STATE_DIR, tmux.startedAt) : null
   const tail = onAccount ? transcriptTail(join(TRANSCRIPTS, `${onAccount.sessionId}.jsonl`)) : null
   const limit = onAccount && tmux && tail && stoppedAtLimit(tail, tmux.startedAt) ? { account: onAccount.account } : null
+  // Claude itself refusing, ccd or not (her plan's limit, a lapsed login): told once, what waited handed over later.
+  const chatId = tmux ? sessionChat(STATE_DIR, tmux.startedAt) : null
+  const chatTail = chatId ? (onAccount?.sessionId === chatId ? tail : transcriptTail(join(TRANSCRIPTS, `${chatId}.jsonl`))) : null
+  // "fix Alfred's sign-in" at the Mac found Claude answering again (`<name> claude-check`): retry now, not in an hour
+  const retryNowFile = join(STATE_DIR, RETRY_NOW_FILE)
+  const retryNow = existsSync(retryNowFile)
+  if (retryNow) { try { unlinkSync(retryNowFile) } catch { /* gone */ } }
+  const block = stepBlocked({ now, seen: tmux && chatTail ? readBlocked(chatTail, tmux.startedAt) : null, prev: prev.blocked ?? null, waiting: waiting.length > 0, busy: !!busy, viaCcd: !!onAccount, retryNow })
 
   const sig: Signals = {
     sessionStartedAt: tmux?.startedAt ?? null,
@@ -126,12 +137,27 @@ async function tick(): Promise<number> {
     intended: readIntended(),
     rollover: tmux && freshChatOn() ? decideRollover(sig, now, IDLE_MS) : null,
     limit,
+    retryBlocked: block.retry,
   }, prev)
   if (limit && action.do === 'restart_session' && action.reason.startsWith('usage limit')) {
     noteLimited(STATE_DIR, limit.account) // the next start passes it over for an hour
     record('usage_limit', { account: limit.account })
   }
-  const out: Saved = { ...state, lastNote: prev.lastNote, seenIds: [...seenIds].slice(-50), lastScanAt }
+  // a retry counts only once the session really restarts for it (a skipped restart is tried again next tick)
+  const spell = block.spell && block.retry && action.do === 'restart_session' && action.reason === block.retry ? retried(block.spell, now) : block.spell
+  const out: Saved = { ...state, lastNote: prev.lastNote, seenIds: [...seenIds].slice(-50), lastScanAt, blocked: spell }
+  // her one line about it (the bridge says it, no model); if the bridge can't be reached, it is tried again next tick
+  if (block.tell || block.clear) {
+    try {
+      await bridgePost('/claude-blocked', block.tell ? { kind: block.tell.kind, resets: block.tell.resets, waiting: block.tell.waiting } : { kind: null }, 90_000)
+      if (block.tell) record('claude_blocked', { kind: block.tell.kind, resets: block.tell.resets })
+      else record('claude_answers_again', {})
+    } catch (e) {
+      if (block.tell && out.blocked) out.blocked = { ...out.blocked, told: out.blocked.told.slice(0, -1) } // the bridge skips a repeat it did say
+      if (block.clear) out.blocked = prev.blocked ?? null
+      record('claude_blocked_not_told', { error: String((e as Error).message).slice(0, 200) })
+    }
+  }
 
   const facts = {
     bridge: health ? health.status : `no answer (${error})`,
@@ -152,7 +178,8 @@ async function tick(): Promise<number> {
       // Keyed by the restart time: a retry after a timeout changes nothing. The client waits longer than
       // the bridge's own 75 s request deadline, so it never gives up on a call that still completes.
       const r = await bridgePost('/recovered',
-        { upToSeq: action.upToSeq, reason: action.reason, tell: action.tell, key: String(action.since) }, 90_000)
+        // after a retry for Claude's refusal, everything still unanswered goes again (the last hand-over hit the refusal too)
+        { upToSeq: action.upToSeq, reason: action.reason, tell: action.tell, key: String(action.since), again: action.reason.startsWith(RETRY_REASON) }, 90_000)
       const took = Math.round((now - action.since) / 1000)
       line = `notified ${r.told ? 'told him "Was stuck, back now"' : 'did not message him'}; `
         + `${r.nudged ? 'nudged Claude to resend any failed reply' : `handed Claude ${r.handed} unanswered message(s)`}; healthy ${took} s after the first restart`

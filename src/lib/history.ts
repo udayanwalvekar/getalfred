@@ -253,7 +253,8 @@ export const HISTORY_BLOCKED = 'WhatsApp history can\'t be read right now: the M
   + 'Replies to him still work. Tell him in one line, then try again in a few minutes.'
 
 /** The one step only he can do, said as what he will see and what to drag (never a keyboard shortcut). */
-const FDA_STEP = `run ${RUN()} history in Terminal (it opens System Settings on Full Disk Access and a Finder window with the file wa-history-copy selected); `
+const FDA_STEP = `at his Mac he asks Claude (the Claude app, or any Claude chat there) "turn on ${PRODUCT.title}'s old chats" (or runs ${RUN()} history in Terminal): `
+  + 'it opens System Settings on Full Disk Access and a Finder window with the file wa-history-copy selected; '
   + 'he drags that file into the Full Disk Access list and leaves its switch on (macOS may ask for his Mac password or fingerprint)'
 
 export const HISTORY_DENIED = 'WhatsApp history can\'t be read: macOS refused wa-history-copy access to WhatsApp\'s data '
@@ -267,7 +268,7 @@ export const HISTORY_NEEDS_FDA = 'WhatsApp history can\'t be read yet: the histo
 
 export const HISTORY_NEEDS_HELPER = 'WhatsApp history can\'t be read: the history helper is not installed on this Mac '
   + '(nothing else may open WhatsApp\'s data: that would put a macOS pop-up on his screen). '
-  + `It is set up with ${RUN()} history (in Terminal). Replies to him still work. Tell him in one line.`
+  + `He sets it up at his Mac: he asks Claude there "turn on ${PRODUCT.title}'s old chats" (it needs WhatsApp for Mac; Claude gets it if missing). Replies to him still work. Tell him in one line.`
 
 export const MEDIA_NEEDS_HELPER = 'Photos, voice notes and documents can only be fetched through the history helper (wa-history-copy), '
   + `which is not in use by this bridge yet (${RUN()} history installs it). Nothing else may open WhatsApp's folder (that would put a macOS pop-up on his screen). Tell him in one line.`
@@ -532,6 +533,47 @@ export class History {
     const rows = this.open().prepare(`SELECT Z_PK pk, ZPARTNERNAME name, ZCONTACTJID jid FROM ZWACHATSESSION
       WHERE ZSESSIONTYPE IN (1,4) AND COALESCE(ZREMOVED,0)=0 AND ZPARTNERNAME = ? COLLATE NOCASE`).all(query.trim()) as any[]
     return rows.map(r => ({ ref: `c${r.pk}`, name: r.name, jid: r.jid ?? '', isGroup: true }))
+  }
+
+  /**
+   * Group admin: someone in this group by the exact name this Mac shows for them there (his saved name for them, their
+   * first name, or the name they set themselves), for people he has no chat with. Exact and unique, or null. People who
+   * left are not counted.
+   */
+  groupMember(groupRef: string, name: string): { name: string; jid: string } | null {
+    const db = this.open()
+    const pk = /^c(\d+)$/.exec(String(groupRef).trim())
+    const want = String(name ?? '').trim().toLowerCase()
+    if (!pk || !want) return null
+    const hasActive = (db.prepare('PRAGMA table_info(ZWAGROUPMEMBER)').all() as any[]).some(c => c.name === 'ZISACTIVE')
+    const rows = db.prepare(`SELECT gm.ZMEMBERJID jid, gm.ZCONTACTNAME cn, gm.ZFIRSTNAME fn, pn.ZPUSHNAME pn FROM ZWAGROUPMEMBER gm
+      LEFT JOIN ZWAPROFILEPUSHNAME pn ON pn.ZJID = gm.ZMEMBERJID WHERE gm.ZCHATSESSION = ?${hasActive ? ' AND COALESCE(gm.ZISACTIVE, 1) = 1' : ''}`).all(Number(pk[1])) as any[]
+    for (const field of ['cn', 'fn', 'pn'] as const) {
+      const hits = rows.filter(r => typeof r[field] === 'string' && r[field].trim().toLowerCase() === want && /^[\w.-]+@(s\.whatsapp\.net|lid)$/.test(r.jid ?? ''))
+      const jids = [...new Set(hits.map(r => r.jid as string))]
+      // a name they set themselves is shown the way WhatsApp shows it, "~Ines", so it is never taken for his saved contact
+      if (jids.length === 1) return { name: `${field === 'pn' ? '~' : ''}${String(hits[0][field]).trim()}`, jid: jids[0]! }
+      if (jids.length > 1) return null // two people go by this name there: never a guess
+    }
+    return null
+  }
+
+  /** People in this group whose name there starts with these words (at most `max`), for "which one did he mean?". */
+  groupMembersLike(groupRef: string, query: string, max = 3): { name: string; jid: string }[] {
+    const db = this.open()
+    const pk = /^c(\d+)$/.exec(String(groupRef).trim())
+    const want = String(query ?? '').trim().toLowerCase()
+    if (!pk || !want) return []
+    const hasActive = (db.prepare('PRAGMA table_info(ZWAGROUPMEMBER)').all() as any[]).some(c => c.name === 'ZISACTIVE')
+    const rows = db.prepare(`SELECT gm.ZMEMBERJID jid, gm.ZCONTACTNAME cn, gm.ZFIRSTNAME fn, pn.ZPUSHNAME pn FROM ZWAGROUPMEMBER gm
+      LEFT JOIN ZWAPROFILEPUSHNAME pn ON pn.ZJID = gm.ZMEMBERJID WHERE gm.ZCHATSESSION = ?${hasActive ? ' AND COALESCE(gm.ZISACTIVE, 1) = 1' : ''}`).all(Number(pk[1])) as any[]
+    const out: { name: string; jid: string }[] = []
+    for (const r of rows) {
+      if (!/^[\w.-]+@(s\.whatsapp\.net|lid)$/.test(r.jid ?? '')) continue
+      const field = (['cn', 'fn', 'pn'] as const).find(f => typeof r[f] === 'string' && r[f].trim().toLowerCase().startsWith(want))
+      if (field && !out.some(o => o.jid === r.jid)) out.push({ name: `${field === 'pn' ? '~' : ''}${String(r[field]).trim()}`, jid: r.jid })
+    }
+    return out.slice(0, max)
   }
 
   /**

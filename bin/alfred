@@ -31,7 +31,9 @@ newer() {  # newer a b -> 0 if version a > b
 
 [[ $(uname) == Darwin ]] || fail "it runs on a Mac only."
 cur=${$(readlink $APP/current 2>/dev/null):t}
-ours() { [[ -e $APP/install-state.json ]] || [[ -n $(print -l $APP/versions/*/(.release-sha256|.release-npm)(N)) ]] }
+# ours: an install of ours, or only the Node its setup fetched from nodejs.org (SETUP.md does that before npx runs, on a
+# Mac with no Node 24: $APP/node with its note)
+ours() { [[ -e $APP/install-state.json ]] || [[ -n $(print -l $APP/versions/*/(.release-sha256|.release-npm)(N)) ]] || [[ -f $APP/node/.$NAME-node ]] }
 if [[ -f $APP/current/bin/cli ]]; then
   # set up: a word goes to the version in use; npx with nothing after it shows how it is and what to do, unless this
   # package is newer than the one in use (then it is set up, like an update)
@@ -55,6 +57,14 @@ else
       exit 0 ;;
     *) print -r -- "$TITLE is not set up on this Mac yet. Run $RUN to set it up (about two minutes)."; exit 1 ;;
   esac
+fi
+
+# Too old a Mac: said before anything is written (Node 24's own builds need macOS 13.5, Claude Code 13)
+MACVAR=${UP}_MACOS
+MACV=${(P)MACVAR:-$(sw_vers -productVersion 2>/dev/null)}
+if [[ -n $MACV ]] && newer 13.5 $MACV; then
+  print -r -- "This Mac has macOS $MACV. $TITLE needs macOS 13.5 or newer: update it in System Settings > General > Software Update, then run $RUN again. Nothing was installed."
+  exit 1
 fi
 
 # Setup of this package's version. The folder must be ours to use: never touch another program's ~/.<name>.

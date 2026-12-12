@@ -132,10 +132,18 @@ test('the release workflow: only the job that installs no packages can ask for t
   assert.match(top, /permissions:\n  contents: read\n/, 'nothing by default')
   assert.doesNotMatch(top + testJob, /id-token|contents: write|write-all/, 'the job that runs npm ci (install scripts) gets no token')
   assert.match(testJob, /npm ci --ignore-scripts/, 'no dependency install script runs before the package is made'); assert.match(testJob, /npm test/); assert.match(testJob, /node scripts\/pack\.ts release/)
+  assert.match(testJob, /\n {8}env:\n {10}TZ: UTC\n {8}run: npm test\n/, 'the tests run in UTC, not the release Mac\'s time zone')
   assert.match(publish, /needs: test/); assert.match(publish, /id-token: write/)
   assert.doesNotMatch(publish, /npm ci|npm install(?! -g npm@)|actions\/checkout|npm test|node scripts/, 'the publishing job installs nothing but npm, runs nothing of the repo')
   assert.match(publish, /npm publish "\.\/release\/getalfred-\$V\.tgz" --provenance --access public/, 'the tested package (a ./ path: "release/x.tgz" is a GitHub repo to npm), by trusted publishing')
   assert.ok(w.includes(`if: github.repository == '${new URL(P.source!).pathname.slice(1)}'`), 'only in the public repo (product.json "source")')
+})
+
+test('the release\'s own tests also run in UTC on the release Mac (12 Dec 2026: tests that read India\'s time passed there and failed on every Mac elsewhere, which then never updates)', () => {
+  const sh = readFileSync(join(REPO, 'scripts', 'release.sh'), 'utf8')
+  assert.match(sh, /\n  selftest \$CHECK\/package \$OUT\/selftest-npm\.log \|\|/, 'the npm package: this Mac\'s own time zone')
+  assert.match(sh, /\n  selftest \$CHECK \$OUT\/selftest\.log UTC \|\|/, 'the GitHub tarball: UTC')
+  assert.match(sh, /&& env \$\{3:\+TZ=\$3\} CLAUDE_WA_NO_CONFIG=1 /, 'the zone reaches the tests (and none is forced when none is given)')
 })
 
 test('the README names the package product.json names (the install line and every picture link)', () => {
@@ -173,11 +181,14 @@ test('the install prompt comes first in the README, and the page it names is in 
 
 test('the page for Claude: not a Mac = say so and stop, installing and changing nothing; the setup runs in the background after their yes', () => {
   const page = readFileSync(join(REPO, 'SETUP.md'), 'utf8')
-  const mac = page.slice(page.indexOf('## 1. Is this a Mac?'), page.indexOf('## 2.'))
-  assert.match(mac, /Run `uname -s`\./)
-  assert.match(mac, /If it is not `Darwin`, say: "Alfred works on Macs for now, so I can't set it up here\."\nThen stop\. Install nothing\. Change nothing\./)
-  for (const step of ['Homebrew.pkg', 'claude.ai/install.sh', 'brew install', 'nohup npx']) assert.ok(page.indexOf('## 1. Is this a Mac?') < page.indexOf(step), `the Mac check comes before ${step}`)
-  assert.match(page.split('\n## ')[0], /1\. Alfred runs on Macs only\. If `uname -s` does not say `Darwin`, say so and stop\./, 'and the page says so first, in case only a summary of it is read')
+  // SB-1 (fresh-user stories, 12 Dec 2026): a cloud session or a chat that is not on their Mac is told the clicks that
+  // put it on their Mac, never "Alfred works on Macs for now" when they are on one
+  const mac = page.slice(page.indexOf('## 1. Is this chat on their Mac?'), page.indexOf('## 2.'))
+  assert.match(mac, /echo "os=\$\(uname -s\) cloud=\$\{CLAUDE_CODE_REMOTE:-no\}/)
+  assert.match(mac, /`cloud=true`, or `os` is not `Darwin`: this chat runs in the\s+cloud, not on their Mac\. Say: "This chat runs in the\s+cloud, not on your Mac\. Start a new session in the Code tab, pick Local under the message box \(not Cloud\), choose any\s+folder, and paste the line again\."/)
+  assert.match(mac, /Then stop\./)
+  for (const step of ['Homebrew.pkg', 'claude.ai/install.sh', 'brew install', 'nohup npx']) assert.ok(page.indexOf('## 1. Is this chat on their Mac?') < page.indexOf(step), `the Mac check comes before ${step}`)
+  assert.match(page.split('\n## ')[0], /1\. Alfred runs on their Mac, from a chat that runs on that Mac\. Check that first \(step 1\)\./, 'and the page says so first, in case only a summary of it is read')
   // the three lines are the welcome's own, word for word, and their yes is asked before anything is added
   const cli = readFileSync(join(REPO, 'bin', 'cli'), 'utf8')
   for (const line of ['Claude Code runs with permission prompts off, so it works while you\'re away.', 'It links WhatsApp the way WhatsApp Web does (unofficial, a small risk).', 'What it reads goes to Claude. Nothing goes to anyone without your yes.']) {
@@ -190,7 +201,7 @@ test('the page for Claude: not a Mac = say so and stop, installing and changing 
   for (const l of page.split('\n').filter(l => l.includes('ALFRED_ACCEPT_PROMPTS_OFF=1'))) assert.ok(/nohup npx|only\s*$|after a clear yes|`ALFRED_ACCEPT_PROMPTS_OFF=1` stands for/.test(l) || /cli start`/.test(l), l)
   assert.doesNotMatch(page, /ALFRED_ACCEPT_PROMPTS_OFF=1 nohup ~\/\.alfred\/current\/bin\/cli repair/, 'a repair never turns prompts off without the yes')
   // Cowork runs in a sandbox of its own: sent to the Code tab, never told it is not a Mac
-  assert.match(page, /`local-agent`[\s\S]{0,120}open the Code tab, start a local session, and paste the line there/)
+  assert.match(page, /`local-agent`[\s\S]{0,500}In the app, open the Code tab, pick Local \(not Cloud\) and any folder, then paste the line there\./)
   // the installer opens only when its download is complete and signed
   assert.match(page, /curl -fsSL -o "\$f" https:\/\/github\.com\/Homebrew\/brew\/releases\/latest\/download\/Homebrew\.pkg &&\n\s+pkgutil --check-signature "\$f" >\/dev\/null && open "\$f"/)
   assert.doesNotMatch(page, /[ "']\/tmp\//, 'temporary files in their own temp folder, not the shared /tmp')
@@ -530,5 +541,7 @@ test('nothing anyone reads tells them to type the command: the setup, npx again,
       assert.doesNotMatch(readFileSync(join(REPO, dir, f), 'utf8'), BUILT, `${dir}/${f} builds a line that says to type the command`)
     }
   }
-  assert.match(settingsText(DEFAULTS, undefined, { historyReady: false, product: RUN() }), new RegExp(`type npx ${P.npm} history`))
+  // FR-9 (fresh-user stories, 12 Dec 2026): the one step old chats wait for is asked of a Claude chat on the Mac, never typed
+  assert.match(settingsText(DEFAULTS, undefined, { historyReady: false, product: RUN() }), new RegExp(`At your Mac, ask Claude: turn on ${P.title}'s old chats\\.`))
+  assert.doesNotMatch(settingsText(DEFAULTS, undefined, { historyReady: false, product: RUN() }), /Terminal/)
 })

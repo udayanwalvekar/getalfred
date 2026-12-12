@@ -83,15 +83,39 @@ export function siteOf(url: unknown): { origin: string; host: string } | null {
 
 export type VaultFit = { ok: true } | { ok: false; why: string }
 
-/** Vault's own needs (its installer checks the same): Apple silicon, macOS 26 or newer, Google Chrome in /Applications. */
-export function vaultFits(o: { arch?: string; darwinMajor?: number; chrome?: boolean } = {}): VaultFit {
-  const a = o.arch ?? arch()
+/**
+ * Vault's own needs (its installer and its key tool check the same): Apple silicon, macOS 26 or newer, a Secure Enclave
+ * (its keys live there, with no fallback: gateway/vaultkey.swift), Google Chrome in /Applications.
+ */
+export function vaultFits(o: { arch?: string; darwinMajor?: number; chrome?: boolean; secureEnclave?: boolean } = {}): VaultFit {
+  // Node's own build, unless this Mac is Apple silicon running an Intel Node (Rosetta: a Mac moved over from Intel)
+  const a = o.arch ?? (arch() === 'arm64' || spawnSync('/usr/sbin/sysctl', ['-n', 'hw.optional.arm64'], { encoding: 'utf8', timeout: 5000 }).stdout?.trim() === '1' ? 'arm64' : arch())
   const major = o.darwinMajor ?? Number(release().split('.')[0])
-  const chrome = o.chrome ?? existsSync('/Applications/Google Chrome.app')
   if (a !== 'arm64') return { ok: false, why: 'Vault needs a Mac with Apple silicon' }
   if (!(major >= 25)) return { ok: false, why: 'Vault needs macOS 26 or newer' }
-  if (!chrome) return { ok: false, why: 'Vault needs Google Chrome in Applications (its own browser is a copy of it)' }
+  if (!(o.secureEnclave ?? hasSecureEnclave())) return { ok: false, why: 'Vault needs a Mac with a Secure Enclave (a real Apple silicon Mac, not a virtual one)' }
+  if (!(o.chrome ?? existsSync('/Applications/Google Chrome.app'))) return { ok: false, why: 'Vault needs Google Chrome in Applications (its own browser is a copy of it)' }
   return { ok: true }
+}
+
+type Run = (cmd: string, args: string[]) => { status: number | null; stdout?: string | null }
+const runQuiet: Run = (cmd, args) => spawnSync(cmd, args, { encoding: 'utf8', timeout: 5000 })
+let enclave: boolean | undefined
+/**
+ * This Mac has a Secure Enclave (fresh-Mac run B, 12 Dec 2026: settings said ✅ for Vault on a virtual Mac, where Vault's
+ * key tool stops at start). A virtual Mac has none (macOS guests on Apple silicon get no Secure Enclave); a real Apple
+ * silicon Mac shows macOS's AppleSEPManager. Unreadable = yes: Vault's own installer checks again. Asked once per process.
+ */
+export function hasSecureEnclave(run: Run = runQuiet): boolean {
+  if (run === runQuiet && enclave !== undefined) return enclave
+  let yes = true
+  if (run('/usr/sbin/sysctl', ['-n', 'kern.hv_vmm_present']).stdout?.trim() === '1') yes = false
+  else {
+    const r = run('/usr/sbin/ioreg', ['-rc', 'AppleSEPManager', '-d', '1'])
+    if (r.status === 0) yes = /AppleSEPManager/.test(r.stdout ?? '')
+  }
+  if (run === runQuiet) enclave = yes
+  return yes
 }
 
 // ---------------------------------------------------------------------------------------------------- the bridge's handle

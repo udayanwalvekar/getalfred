@@ -603,7 +603,7 @@ cmd_install() {
       else
         local said=$(grep -h 'Claude Code says:' $LOG 2>/dev/null | tail -1 | sed 's/^ *Claude Code says: //')
         fail "Claude could not be reached from the background${said:+ (Claude Code says: $said)}" \
-          "Next: open a Terminal window that runs \"$APP/current/bin/cli claude-token\" (SETUP.md: Claude can't be reached from the background). The person approves in the browser and pastes one token there; it never goes through this chat. Then run the setup again."
+          "Next: open a Terminal window that runs \"$APP/current/bin/cli claude-token\" (SETUP.md: Claude can't be reached from the background). The person approves in the browser and pastes one token there; it never goes through this chat. Then finish the setup as that section of SETUP.md says (a repair in the background, never link or start instead: they skip the rest), then its steps 8 to 10."
       fi
     fi
   fi
@@ -846,6 +846,11 @@ link_whatsapp() {
   return 1
 }
 
+# Old chats are readable (Full Disk Access is on for the helper). Read whole, never `| grep -q`: under pipe_fail, grep's
+# early exit can make the helper's next line die of SIGPIPE and the test fail, and a repair would then switch old chats
+# off for someone who has them (fresh review, 12 Dec 2026).
+history_readable() { local hs; hs=$(zsh $APP/current/scripts/history-helper.sh status 2>/dev/null); [[ $hs == *'Full Disk Access: ON'* ]] }
+
 history_screen() {
   clear_screen; header
   if [[ ! -d /Applications/WhatsApp.app ]]; then
@@ -855,7 +860,7 @@ history_screen() {
     (( FANCY )) || say "Without WhatsApp for Mac, these wait: messaging people, the morning brief, people notes, talk for me, group intro. Get it free from https://www.whatsapp.com/download (no Apple ID), link it with the phone, then: $RUN history"
     return 0
   fi
-  if zsh $APP/current/scripts/history-helper.sh status 2>/dev/null | grep -q 'Full Disk Access: ON'; then done_add "$(okline 'Old chats' 'readable')"; return 0; fi
+  if history_readable; then done_add "$(okline 'Old chats' 'readable')"; return 0; fi
   ASK_DEFAULT=2 ask "Let me read your old chats?" "To find things and see who's waiting on you. One switch in Settings." \
     "Set it up|opens Settings and shows you the file" "Skip for now|$RUN history any time"
   if (( REPLY != 1 )); then
@@ -912,7 +917,7 @@ history_setup() {
   say "  ${D}Waiting for the switch… (Enter to skip; $RUN history any time)${R}"
   local i key
   for i in {1..90}; do
-    if zsh $APP/current/scripts/history-helper.sh status 2>/dev/null | grep -q 'Full Disk Access: ON'; then return 0; fi
+    if history_readable; then return 0; fi
     if (( FANCY )); then read -t 2 -rsk1 key </dev/tty && [[ $key == $'\n' || $key == $'\r' || $key == $'\e' ]] && break; else sleep 2; fi
   done
   return 1
@@ -944,19 +949,40 @@ lfg_screen() {
   esac
 }
 
+# No terminal: a Claude chat runs this setup (SETUP.md). Its last line names the questions still that chat's to ask, so
+# none is skipped (fresh-Mac run B, 12 Dec 2026: after a sign-in detour the chat called them "optional steps" and never
+# offered WhatsApp for Mac until she asked).
+setup_asks() {
+  local -a q=()
+  files_ok || q+=("their Desktop, Documents and Downloads")
+  awake_on || q+=("keeping this Mac awake")
+  if [[ ! -d ${WHATSAPP_APP:-/Applications/WhatsApp.app} ]]; then q+=("getting WhatsApp for Mac, for old chats")
+  elif ! history_readable; then q+=("reading their old chats"); fi
+  if browser_in_use; then
+    local st; st=$(kit $APP/current/scripts/browser.ts status 2>/dev/null)
+    [[ $st == *'"chromeLogins":true'* && $st != *'"imported":true'* && $st != *'"asked":"no"'* ]] && q+=("their Chrome logins")
+  fi
+  (( ${#q} )) || return 0
+  print -r -- "Next, for the chat setting this up (SETUP.md steps 8 to 10): ask each, one question at a time, and wait for each answer: ${(j:; :)q}."
+}
+
 hooked() { CLAUDE_WA_CONFIG=$CONF $NODE $APP/current/scripts/kit-config.ts hooked >/dev/null 2>&1 }   # the two Claude Code hooks are in
 skilled() { CLAUDE_WA_CONFIG=$CONF $NODE $APP/current/scripts/kit-config.ts skilled >/dev/null 2>&1 }  # the Claude Code skill is in
 
 finish_screen() {
   clear_screen; header
   if (( ! FANCY )); then
+    # everything that takes a moment is worked out first: the chat's wait (SETUP.md step 7) stops at "Done." and reads
+    # the last lines, so they are all printed at once (fresh review, 12 Dec 2026)
+    local hk=0 sk=0 next; hooked && hk=1; skilled && sk=1; next=$(setup_asks)
     say ""
     say "Done. Now: open WhatsApp on your phone, search your own name to find Message yourself, and pin it."
     say "Replies there won't buzz your phone: they come from your own number. Say hi. Type settings any time."
-    hooked && say "Any Claude chat on this Mac can now WhatsApp someone after the person's yes (typed in a Claude Code chat in Terminal; on WhatsApp from the Claude app): it added two small hooks to their Claude Code settings."
-    skilled && say "Every Claude Code chat on this Mac now knows $TITLE: it added a small skill to their Claude Code."
+    (( hk )) && say "Any Claude chat on this Mac can now WhatsApp someone after the person's yes (typed in a Claude Code chat in Terminal; on WhatsApp from the Claude app): it added two small hooks to their Claude Code settings."
+    (( sk )) && say "Every Claude Code chat on this Mac now knows $TITLE: it added a small skill to their Claude Code."
     say "Everything else happens in WhatsApp: settings, turning things off, asking if it's there. It starts by itself at login and updates itself."
     say "To see how it is, link WhatsApp again or remove it: $RUN"
+    [[ -n $next ]] && say "$next"
     return 0
   fi
   rule

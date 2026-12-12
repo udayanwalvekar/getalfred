@@ -90,6 +90,12 @@ test('the hidden browser: Chrome for Testing, the mock keychain always, DevTools
   assert.ok(!login.some(a => a.startsWith('--remote-debugging')), 'nothing can drive the window while he types')
   assert.ok(!login.includes('--headless'))
   assert.throws(() => chromeArgs({ profile: '/p', mode: 'hidden' }), /port/)
+  // NB-9: nothing on the local network, so macOS never asks whether "node" may find devices there (both kinds; one
+  // --disable-features only: Chrome keeps just the last one it is given)
+  for (const args of [hidden, login]) {
+    for (const f of ['--disable-features=MediaRouter,WebRtcHideLocalIpsWithMdns', '--webrtc-ip-handling-policy=default_public_interface_only']) assert.ok(args.includes(f), f)
+    assert.equal(args.filter(a => a.startsWith('--disable-features')).length, 1)
+  }
 })
 
 test('which Chrome for Testing: the one Playwright wants, else the newest there, else none', () => {

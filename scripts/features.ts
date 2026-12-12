@@ -20,6 +20,8 @@ import { CHAT_LABELS, FEATURE_NAMES, FEATURES, type Feature, HEADS_UP_LABEL, NEE
 import { STATE_DIR } from '../src/lib/paths.ts'
 import { addonsDirFor, addonsStamp } from '../src/lib/addons.ts'
 import { connectStamp } from '../src/lib/connect.ts'
+import { blockedParts } from '../src/lib/can-work.ts'
+import { realVault } from '../src/lib/vault.ts'
 import { labels, readConfig, writeFiles } from './kit-config.ts'
 
 const say = (s: string) => console.log(s)
@@ -97,10 +99,13 @@ try {
   else if (mode === 'chat') {
     // the same truth as "settings" in the chat: parts that need old chats wait for the laptop switch
     const helper = existsSync(join(STATE_DIR, 'history-helper.sock'))
+    // and parts that can't work on this Mac (email on a token sign-in, Vault where it can't run): ⬜ and their line
+    const blocked = blockedParts(s, { stateDir: STATE_DIR, vault: realVault({ stateDir: STATE_DIR }), tokenKeychain: process.env.CLAUDE_WA_TOKEN_KEYCHAIN })
     for (const [f, label] of CHAT_LABELS) {
-      const works = isOn(s, f) && (helper || !(f === 'history' || needsAll(f).includes('history')))
+      const works = isOn(s, f) && !blocked[f] && (helper || !(f === 'history' || needsAll(f).includes('history')))
       say(`  ${works ? '✅' : '⬜'} ${label}`)
     }
+    for (const line of Object.values(blocked)) say(`  ${line}`)
   }
   else if (mode === 'on' || mode === 'off') {
     // a part's own name (headsUp), or what he calls it in the chat ("morning brief", "the people notes")

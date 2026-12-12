@@ -40,6 +40,7 @@ import { ccdState } from './lib/ccd.ts'
 import { CLAUDE_CONFIG_DIR, CONFIG_FILE_PATH, isMain, KIT_DIR, PORT, STANDIN, STATE_DIR, TMUX_NAME } from './lib/paths.ts'
 import { type AllOn, CHAT_LABELS, DEFAULTS, type Feature, FEATURE_NAMES, HEADS_UP_LABEL, type KitSettings, allOnDue, allOnLine, commitAllOn, isEaTask, isOn, isSettingsAsk, markAllOnTold, parseSwitch, readAllOn, readSettings, writeSettings } from './lib/features.ts'
 import { firstName, isGreeting, settingsText, switchedText, welcomeMessages } from './lib/onboarding.ts'
+import { type Blocked, blockedParts } from './lib/can-work.ts'
 import { type Agent, type AgentKind, type AgentSources, AgentWatcher, isAgentsAsk, listAgents, oneLine, renderAgents } from './lib/agents.ts'
 import { A2AAgents, A2AError, cleanWords, secretProblem } from './lib/a2a.ts'
 import { BRIDGE_MARK as PEER_STRIP_1, SEND_MARK as PEER_STRIP_2 } from './lib/drafts.ts'
@@ -779,7 +780,7 @@ export class Bridge {
   async switchFeature(f: Feature, on: boolean): Promise<string> {
     const before = this.settings
     const after: KitSettings = { ...before, features: { ...before.features, [f]: on } }
-    const text = switchedText(f, on, before, after, { product: RUN(), historyReady: this.d.historyReady?.(), whatsappApp: this.d.hasWhatsAppApp?.() })
+    const text = switchedText(f, on, before, after, { product: RUN(), historyReady: this.d.historyReady?.(), whatsappApp: this.d.hasWhatsAppApp?.(), blocked: this.blocked(after) })
     // "turn off EA mode" while one runs is what he says when he is back: it ends that one and leaves the part on;
     // only with none running does it switch the part off (review, 12 Dec 2026)
     if (f === 'eaMode' && !on && isOn(before, 'eaMode') && this.eaTasks().length) {
@@ -1275,6 +1276,12 @@ export class Bridge {
     if (!fit.ok) return `Vault can't run on this Mac (${fit.why}): no offer. ${meanwhile}`
     if (!v.admin()) return `Vault needs an administrator's Mac password and his account isn't one: no offer. ${meanwhile}`
     const o = readVaultOffer(this.d.stateDir)
+    // asked again for the same moment (the rules have the session ask at every wall, a helper's too): an offer he hasn't
+    // answered yet stays the last thing he sees, and after his no just now he already has the sign-in line (fresh review)
+    if (o.at && !o.answer && o.reason === 'login' && this.now() - Date.parse(o.at) < ASK_ANSWER_MS && this.store.getMeta('last_self_tag') === VAULT_TAG)
+      return 'He was just offered Vault and hasn\'t answered yet: say nothing about this sign-in now (anything you send would come after the offer, and his yes would no longer count). His answer comes to the bridge, which tells you what to do.'
+    if (o.answer === 'no' && o.answeredAt && this.now() - Date.parse(o.answeredAt) < 10 * 60_000 && (!host || o.site === host))
+      return `He said no to Vault just now and was told how to say "sign me in to ${o.site ?? host ?? 'the site'}": say nothing more about this sign-in; the job waits for his words.`
     if (offeredLately(o, this.now())) return `Vault was offered on ${o.at!.slice(0, 10)} (${o.answer === 'no' ? 'he said no' : o.answer === 'yes' ? 'he said yes; it is not in yet' : 'no answer'}): not again for 30 days, and don't bring it up yourself. ${meanwhile}`
     const browserAsk = readAsk(this.d.stateDir)
     let busy = !!(browserAsk.askedAt && !browserAsk.answer) || !!this.offerWaiting() || this.vaultInstalling
@@ -1323,7 +1330,7 @@ export class Bridge {
     if (v.kind === 'deny' || saysNo(text)) {
       answer('no')
       await this.sendSelf(declinedText(o.site, !!this.d.browser && this.on('browser')), undefined, 'msg', true, 'notice')
-      this.store.enqueue('bridge_note', { summary: `He said no to Vault (asked again in 30 days at the earliest). He was told he can say "sign me in to ${o.site ?? 'the site'}" or install vault later. Do not repeat it.` })
+      this.store.enqueue('bridge_note', { summary: `He said no to Vault (asked again in 30 days at the earliest). He was told he can say "sign me in to ${o.site ?? 'the site'}" or install vault later. Do not repeat it, also not when a helper reports that wall later: the job waits for his "sign me in".` })
       return this.consume(ev, 'vault')
     }
     answer('lapsed')
@@ -1496,6 +1503,10 @@ export class Bridge {
       const { reply, log: rec } = await useVault(v, body ?? {})
       logUse(this.d.stateDir, rec, new Date(this.now()))
       if (rec.cmd === 'login') log('vault_login', { site: rec.site ?? null, result: rec.result })
+      // Vault is in but can't sign in there (no saved login, locked, capped, refused): the sign-in window is the other
+      // way, and the rules offer it only when the bridge says so (fresh review, 12 Dec 2026)
+      const host = rec.cmd === 'login' && ['no_login', 'not_signed_in', 'capped', 'locked'].includes(String(rec.result)) ? siteOf(rec.site)?.host : undefined
+      if (host && this.d.browser && this.on('browser')) return `${vaultReplyText(reply, rec.cmd as any)}\nVault can't sign in there now: tell him why in one line, and offer "sign me in to ${host}" (a window on his Mac) as the other way.`
       return vaultReplyText(reply, rec.cmd as any)
     } catch (e) {
       if (e instanceof VaultRefused) {
@@ -1578,7 +1589,15 @@ export class Bridge {
     return settingsText(this.settings, this.briefAt(), {
       historyReady: this.d.historyReady?.(), product: RUN(), whatsappApp: this.d.hasWhatsAppApp?.(),
       awake: this.d.keepAwake !== undefined ? readSwitch(this.d.stateDir, KEEP_AWAKE_FILE).on : undefined,
+      blocked: this.blocked(this.settings),
     })
+  }
+
+  /** Parts that are on but can't work on this Mac (email on a token sign-in, Vault where it can't run), with their line. */
+  private blocked(s: KitSettings): Blocked {
+    try {
+      return blockedParts(s, { stateDir: this.d.stateDir, vault: this.d.vault, kind: this.d.loginKind?.(), tokenKeychain: process.env.CLAUDE_WA_TOKEN_KEYCHAIN })
+    } catch (e) { log('blocked_parts_failed', { error: String((e as Error).message).slice(0, 200) }); return {} }
   }
 
   /** A voice note came while voice notes were still getting ready; now they work: one line, once. */

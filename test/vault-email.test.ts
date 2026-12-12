@@ -15,7 +15,7 @@ import {
 } from '../src/lib/email.ts'
 import {
   LOCKED_TEXT, NOT_FINISHED, OFFER_CODE_LINE, OPENING, REMOVED, REMOVING, REMOVE_WHEN_BACK, VAULT_TAG, type VaultControl, VaultRefused, declinedText, installedText, installerScript, isMoneySite,
-  offerLine, readVaultOffer, realVault, socketCall, uninstallerScript, useVault, vaultFits, vaultWords,
+  hasSecureEnclave, offerLine, readVaultOffer, realVault, socketCall, uninstallerScript, useVault, vaultFits, vaultWords,
 } from '../src/lib/vault.ts'
 import { CHAT_LABELS, DEFAULTS, FEATURE_NAMES, type KitSettings, isOn, parseSwitch, renderRules } from '../src/lib/features.ts'
 import { MAIL_MATCHER, OWN_TOOLS, VAULT_DENY, detect, sessionSettings } from '../scripts/kit-config.ts'
@@ -60,7 +60,7 @@ test('the rules: an email section and a Vault section only while each part is on
   assert.match(all, /Sending \(hard rule\): only through `email_check`/)
   assert.match(all, /## Saved passwords: Vault/)
   assert.match(all, /Emailed: read the newest one from that site in his Gmail/)
-  assert.match(all, /A sign-in goes through Vault first/)
+  assert.match(all, /you call `vault` cmd offer\*\* \(never a helper: it reports the wall to you\) before a word to him about it/)
   const noEmail = renderRules(TEMPLATE, off('email'))
   assert.doesNotMatch(noEmail, /## Email: his Gmail|Emailed: read the newest/)
   assert.match(noEmail, /## Saved passwords: Vault/)
@@ -418,11 +418,19 @@ test('Vault\'s socket: one JSON line each way, as Alfred, nothing on a command l
   await assert.rejects(socketCall(join(dir, 'none.sock'), { cmd: 'status' }), /Vault is not answering/)
 })
 
-test('this Mac and Vault: Apple silicon, macOS 26 or newer, Google Chrome; the installer window runs Vault\'s own public line and removes itself', async () => {
-  assert.deepEqual(vaultFits({ arch: 'arm64', darwinMajor: 25, chrome: true }), { ok: true })
-  assert.match((vaultFits({ arch: 'x64', darwinMajor: 25, chrome: true }) as any).why, /Apple silicon/)
-  assert.match((vaultFits({ arch: 'arm64', darwinMajor: 24, chrome: true }) as any).why, /macOS 26/)
-  assert.match((vaultFits({ arch: 'arm64', darwinMajor: 25, chrome: false }) as any).why, /Google Chrome/)
+test('this Mac and Vault: Apple silicon, macOS 26 or newer, a Secure Enclave, Google Chrome; the installer window runs Vault\'s own public line and removes itself', async () => {
+  const se = { secureEnclave: true }
+  assert.deepEqual(vaultFits({ arch: 'arm64', darwinMajor: 25, chrome: true, ...se }), { ok: true })
+  assert.match((vaultFits({ arch: 'x64', darwinMajor: 25, chrome: true, ...se }) as any).why, /Apple silicon/)
+  assert.match((vaultFits({ arch: 'arm64', darwinMajor: 24, chrome: true, ...se }) as any).why, /macOS 26/)
+  assert.match((vaultFits({ arch: 'arm64', darwinMajor: 25, chrome: false, ...se }) as any).why, /Google Chrome/)
+  // fresh-Mac run B: a virtual Mac (no Secure Enclave) was called fit; Vault's key tool stops at start there
+  assert.match((vaultFits({ arch: 'arm64', darwinMajor: 25, chrome: true, secureEnclave: false }) as any).why, /Secure Enclave/)
+  const probe = (vm: string, ioreg: { status: number | null; stdout: string }) => hasSecureEnclave((cmd: string) => cmd.endsWith('sysctl') ? { status: 0, stdout: vm } : ioreg)
+  assert.equal(probe('1\n', { status: 0, stdout: '+-o AppleSEPManager  <class AppleSEPManager>' }), false, 'a virtual Mac: none, whatever ioreg says')
+  assert.equal(probe('0\n', { status: 0, stdout: '+-o AppleSEPManager  <class AppleSEPManager>' }), true)
+  assert.equal(probe('0\n', { status: 0, stdout: '' }), false, 'no AppleSEPManager on a Mac that answers')
+  assert.equal(probe('0\n', { status: null, stdout: '' }), true, 'unreadable: Vault\'s own installer checks again')
   const script = installerScript()
   assert.match(script, /^#!\/bin\/bash\n/)
   assert.ok(script.includes('curl -fsSL https://raw.githubusercontent.com/udayanwalvekar/vault/main/install.sh | bash'))

@@ -14,7 +14,8 @@
 //       GET  /group-admin       the groups as they are now, and every group change asked of the stand-in
 //   --talker   use the real Haiku talker (a real, tiny model call: the token in <stateDir>/claude-token, else the Claude Code login)
 //   --tmux     the tmux session the sim Claude runs in (for busy checks and stop)
-//   CLAUDE_WA_VAULT_SOCK + CLAUDE_WA_VAULT_APP: a stand-in Vault for saved passwords (its installer window is only logged)
+//   CLAUDE_WA_VAULT_SOCK + CLAUDE_WA_VAULT_APP: a stand-in Vault for saved passwords (its installer window is only logged;
+//     CLAUDE_WA_SIM_VAULT_FITS=0 plays a Mac that can't run it, CLAUDE_WA_SIM_VAULT_WHY says why)
 //   CLAUDE_WA_SIM_CONNECT=<ms>: a stand-in for connecting a service from his phone (a made-up link, "connected" after <ms>)
 //   --mac-standin  a made-up Mac around it (at the Mac only with CLAUDE_WA_AT_MAC=1; a stand-in browser; see below)
 
@@ -65,8 +66,10 @@ if (flags.includes('--history')) {
 // never reaches the Vault of the Mac it runs on
 if (process.env.CLAUDE_WA_VAULT_SOCK && process.env.CLAUDE_WA_VAULT_APP) {
   const { realVault } = await import('../src/lib/vault.ts')
-  // CLAUDE_WA_SIM_VAULT_FITS=0 plays a Mac that can't run Vault; the installer and uninstaller windows are only logged
-  const fits = process.env.CLAUDE_WA_SIM_VAULT_FITS === '0' ? () => ({ ok: false as const, why: 'Vault needs a Mac with Apple silicon' }) : () => ({ ok: true as const })
+  // CLAUDE_WA_SIM_VAULT_FITS=0 plays a Mac that can't run Vault (CLAUDE_WA_SIM_VAULT_WHY: why, as vaultFits says it); the
+  // installer and uninstaller windows are only logged
+  const why = process.env.CLAUDE_WA_SIM_VAULT_WHY || 'Vault needs a Mac with Apple silicon'
+  const fits = process.env.CLAUDE_WA_SIM_VAULT_FITS === '0' ? () => ({ ok: false as const, why }) : () => ({ ok: true as const })
   deps.vault = realVault({ stateDir, open: async file => { log('sim_vault_window', { file: file.split('/').pop() }); return 0 }, admin: () => true, atMac: () => true, fits })
 }
 // his Claude connectors: a stand-in for `claude mcp add --web` (a made-up link, "connected" a while later), never claude.ai
@@ -74,6 +77,7 @@ if (process.env.CLAUDE_WA_SIM_CONNECT) {
   const after = Number(process.env.CLAUDE_WA_SIM_CONNECT) || 20_000
   deps.loginKind = () => 'login'
   deps.connect = { start: (svc: string) => ({ link: Promise.resolve(`https://claude.ai/customize/connectors?standin=${svc}`), done: new Promise(r => setTimeout(() => r({ ok: true, said: 'stand-in: connected' }), after)) }) }
+}
 
 // --mac-standin: the Mac around Alfred, made up (src/lib/mac.ts), for the fresh-user stories (12 Dec 2026): she is at the
 // Mac only if CLAUDE_WA_AT_MAC=1, no WhatsApp for Mac, old chats not readable yet, Chrome logins that a stand-in

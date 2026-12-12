@@ -87,10 +87,19 @@ export function chromeMajor(exe: string): string {
  * flag, a normal user agent. Hidden: --headless with the DevTools port on 127.0.0.1. A sign-in window: no port at all
  * (nothing can drive it while he types) and --test-type=gpu, which hides the "Chrome for Testing is only for automated
  * testing" bar (Chromium skips it for GPU tests: chrome/browser/ui/startup/infobar_utils.cc, IsGpuTest).
+ *
+ * Nothing on the local network (NB-9, fresh-Mac run B, 12 Dec 2026: "Allow 'node' to find devices on local networks?"
+ * came up during a browser job on macOS 26). This Chrome is started by node (the launchd job runs scripts/browser.ts), so
+ * macOS asks in node's name for whatever Chrome does on the local network. A page that opens a WebRTC connection (sign-in
+ * pages' bot checks do) makes Chrome bind UDP 5353 and multicast mDNS names that hide this Mac's address; Cast discovery
+ * (the Media Router) browses the network too, which is why Playwright turns it off for its own Chrome. Measured on this
+ * Chrome (159) under a sandbox that refuses those packets: today's flags bind 5353 on such a page; with these three,
+ * nothing, and a page still gets a public (STUN) candidate but never this Mac's private address.
  */
+export const NO_LOCAL_NETWORK = ['--disable-features=MediaRouter,WebRtcHideLocalIpsWithMdns', '--webrtc-ip-handling-policy=default_public_interface_only']
 export function chromeArgs(o: { profile: string; major?: string; mode: 'hidden' | 'window' | 'login'; port?: number; urls?: string[]; headlessLogin?: boolean }): string[] {
   const ua = o.major ? [`--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${o.major}.0.0.0 Safari/537.36`] : []
-  const base = [`--user-data-dir=${o.profile}`, '--use-mock-keychain', '--no-first-run', '--no-default-browser-check', '--disable-blink-features=AutomationControlled', ...ua]
+  const base = [`--user-data-dir=${o.profile}`, '--use-mock-keychain', '--no-first-run', '--no-default-browser-check', '--disable-blink-features=AutomationControlled', ...NO_LOCAL_NETWORK, ...ua]
   if (o.mode === 'login') return [...base, '--test-type=gpu', ...(o.headlessLogin ? ['--headless'] : []), ...(o.urls?.length ? o.urls : ['about:blank'])]
   if (!o.port || !Number.isInteger(o.port)) throw new Error('no DevTools port')
   return [...base, ...(o.mode === 'hidden' ? ['--headless'] : []), '--window-size=1440,900', '--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${o.port}`, 'about:blank']

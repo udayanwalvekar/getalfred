@@ -19,7 +19,7 @@ export function firstName(pushName: unknown): string | null {
 }
 
 /**
- * The welcome: one short message with what it can do, then one more. Only what is switched on is promised.
+ * The welcome: one short message with what it can do, then one more. Only what is switched on and works now is promised.
  * `historyReady` false = old chats are switched on but this Mac can't read them yet (the history helper's switch).
  * `first` false = this Mac was linked before and welcomed then (a re-link): the people notes paragraph is not said again.
  */
@@ -27,17 +27,21 @@ export function welcomeMessages(name: string | null, s: KitSettings, o: { histor
   // the browser rides on the first bullet, so build your own feature gets one of its own and the welcome stays at five
   // (his "highlight the build any feature you want proactively", 30 Nov 2026; a bullet is at most 37 characters)
   const can: string[] = [isOn(s, 'browser') ? 'Work on your laptop, browser too' : 'Work on your laptop for you']
+  // only what works now (fresh-Mac run B, 12 Dec 2026: it promised messaging and the brief while old chats were off):
+  // both read his old chats, so they wait for them
+  const chats = o.historyReady !== false
   // group intro (0.4.3) rides on the messaging bullet: his rule is a few simple bullets, not one per part ("four", 27 Nov 2026)
-  if (isOn(s, 'sendChecks')) can.push(isOn(s, 'groupIntro') ? 'Message people, make group intros' : 'Message people for you')
-  if (isOn(s, 'headsUp')) can.push('Send you a brief every morning')
+  if (chats && isOn(s, 'sendChecks')) can.push(isOn(s, 'groupIntro') ? 'Message people, make group intros' : 'Message people for you')
+  if (chats && isOn(s, 'headsUp')) can.push('Send you a brief every morning')
   // his "talk to any agent on your claude codex cursor or gemini" (30 Nov 2026); the tools are named in settings and the README (one line at 390 px)
   if (isOn(s, 'agents')) can.push('Talk to your other AI agents')
   if (isOn(s, 'addons')) can.push('Build any feature you want')
   return [
     `Hi${name ? ` ${name}` : ''}! I run on your laptop, but you can talk to me here. I can:\n\n${can.map(c => `• ${c}`).join('\n')}`,
     `You can send me ${isOn(s, 'voice') ? 'voice notes, photos, anything' : 'messages, photos, anything'}.`
-      // message from your Claude: one plain line, and that it changed their Claude Code (two small hooks)
-      + (isOn(s, 'fromClaude') ? '\n\nIn any Claude chat on this laptop, you can also ask Claude to WhatsApp someone. You say yes in that chat, or here from the Claude app. For that I added two small hooks to your Claude Code.' : '')
+      // message from your Claude: one plain line, and that it changed their Claude Code (two small hooks); without old
+      // chats it can't work yet, but the hooks are in, so that is still said, with what it waits for
+      + (isOn(s, 'fromClaude') ? (chats ? '\n\nIn any Claude chat on this laptop, you can also ask Claude to WhatsApp someone. You say yes in that chat, or here from the Claude app. For that I added two small hooks to your Claude Code.' : '\n\nI also added two small hooks to your Claude Code, so that once I can read your old chats, any Claude chat on this laptop can ask me to WhatsApp someone.') : '')
       // people notes start on (0.6.0): the first read uses part of their Claude plan, so a new install hears it once,
       // here. Said whenever the switch is on, also while old chats are still off (setup from the Claude app turns them
       // on after this welcome): then it says the read waits for them.
@@ -53,9 +57,10 @@ export const PEOPLE_WELCOME = (tonight: boolean) =>
  * "settings": every part with ✅ (working) or ⬜, then, in one line, what switched-on parts still wait for, then how
  * to change one (the example is a part that is on, so the words always fit what he sees).
  */
-export function settingsText(s: KitSettings, briefAt?: string, o: { historyReady?: boolean; product?: string; whatsappApp?: boolean; awake?: boolean } = {}): string {
+export function settingsText(s: KitSettings, briefAt?: string, o: { historyReady?: boolean; product?: string; whatsappApp?: boolean; awake?: boolean; blocked?: Partial<Record<Feature, string>> } = {}): string {
   const historyWaits = s.features.history && o.historyReady === false
-  const working = (f: Feature) => isOn(s, f) && !(historyWaits && (f === 'history' || needsAll(f).includes('history')))
+  // blocked: on, but known not to work on this Mac (src/lib/can-work.ts): ⬜, and its one line below (fresh-Mac run B)
+  const working = (f: Feature) => isOn(s, f) && !o.blocked?.[f] && !(historyWaits && (f === 'history' || needsAll(f).includes('history')))
   const rows = CHAT_LABELS.map(([f, label]) => {
     const text = f === 'headsUp' && briefAt ? label.replace(/at 9$/, `at ${briefAt}`) : label
     return `• ${working(f) ? '✅' : '⬜'} ${text}`
@@ -64,6 +69,7 @@ export function settingsText(s: KitSettings, briefAt?: string, o: { historyReady
   const notes: string[] = []
   if (historyWaits) notes.push(OLD_CHATS_STEP(o.whatsappApp, labelOf('history')))
   else if (waiting.length) notes.push(`${waiting.map(labelOf).reduce(andList, '')} ${waiting.length > 1 ? 'need' : 'needs'} old chats: say 'turn on old chats'.`)
+  for (const [f] of CHAT_LABELS) if (isOn(s, f) && o.blocked?.[f]) notes.push(o.blocked[f]!)
   // never "turn off build your own feature": it is the part to try (the first user, 30 Nov 2026: "highlight ... proactively")
   // agent-to-agent, in his words for it (30 Nov 2026): only Alfred by default, how to extend it, and the talk budget
   if (working('a2aGateway')) notes.push(A2A_WORDS(working('agentRelay')))
@@ -102,8 +108,10 @@ export function labelOf(f: Feature): string {
 /** What "turn on EA mode" leads to: the part is ready; EA mode itself starts on his "EA mode for N hours". */
 export const EA_START = "Say 'EA mode for 3 hours' to start it."
 
-export function switchedText(f: Feature, on: boolean, before: KitSettings, after: KitSettings, o: { product: string; historyReady?: boolean; whatsappApp?: boolean } = { product: 'npx getalfred' }): string {
+export function switchedText(f: Feature, on: boolean, before: KitSettings, after: KitSettings, o: { product: string; historyReady?: boolean; whatsappApp?: boolean; blocked?: Partial<Record<Feature, string>> } = { product: 'npx getalfred' }): string {
   const name = labelOf(f)
+  // on, but it can't work on this Mac: said with the one thing that would make it work (fresh-Mac run B)
+  if (on && isOn(after, f) && o.blocked?.[f]) return `${name} is on. ${o.blocked[f]}`
   // old chats switched on but the laptop switch not done yet: whatever needs them waits for that, and says so
   if (on && o.historyReady === false && after.features.history && (f === 'history' || needsAll(f).includes('history'))
     && needsAll(f).every(n => n === 'history' || isOn(after, n))) {

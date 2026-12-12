@@ -79,6 +79,13 @@ test('the welcome promises only what is switched on, and works without a name', 
   assert.equal(welcomeMessages(null, off('browser', 'agents', 'voice', 'fromClaude', 'people'))[1], 'You can send me messages, photos, anything.', 'message from your Claude off: no word about hooks')
   assert.doesNotMatch(welcomeMessages('Sam', off('history'))[1]!, /hooks/, 'it needs old chats too')
   assert.doesNotMatch(welcomeMessages('Sam', off('history'))[0]!, /Message people|brief every morning/, 'both need old chats')
+  // fresh-Mac run B: old chats switched on, but this Mac can't read them yet: no promise of messaging or the brief, and
+  // the hooks are said with what they wait for
+  const [w1, w2] = welcomeMessages('Priya', DEFAULTS, { historyReady: false })
+  assert.equal(w1, 'Hi Priya! I run on your laptop, but you can talk to me here. I can:\n\n• Work on your laptop, browser too\n• Talk to your other AI agents\n• Build any feature you want')
+  assert.match(w2!, /I also added two small hooks to your Claude Code, so that once I can read your old chats, any Claude chat on this laptop can ask me to WhatsApp someone\./)
+  assert.doesNotMatch(w2!, /You say yes in that chat/)
+  assert.match(welcomeMessages('Priya', DEFAULTS, { historyReady: true })[0]!, /Message people, make group intros\n• Send you a brief every morning/)
   assert.equal(firstName('  Sam  Rivera '), 'Sam')
   assert.equal(firstName('📱'), null)
 })

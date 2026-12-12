@@ -11,8 +11,10 @@ In short:
 4. Add what the Mac is missing: Homebrew (macOS asks the password in its own window), Node, Claude Code for Terminal
    and its sign-in. Not Apple's command line tools: Alfred doesn't need them.
 5. Start `npx -y getalfred@latest` in the background. A page with a code opens; they scan it with their phone.
-6. Check it works: `~/.alfred/current/bin/cli status`. Offer to keep the Mac awake.
-7. Offer two things, once each: reading their old chats (with WhatsApp for Mac), and their Chrome logins.
+6. Check it works: `~/.alfred/current/bin/cli status`.
+7. Then ask, one question at a time, and wait for each answer: their folders, keeping the Mac awake, old chats (you
+   get WhatsApp for Mac for them if it's missing), their Chrome logins (steps 8 to 10). These are questions you ask,
+   not a list of "optional steps" to mention. The setup is done only when each was asked.
 
 Alfred's code is public, so anyone can read what runs on their Mac: it is the `getalfred` package on npm (https://www.npmjs.com/package/getalfred). Show them any command you run if they ask.
 
@@ -220,6 +222,13 @@ Run `~/.alfred/current/bin/cli status`. When WhatsApp is connected, say:
   Your agents can talk to Alfred, and, unless that is switched off in settings, to each other through it. Agents can over-communicate, so Alfred keeps each one to a small talk budget." Nothing to set up.
 - "The first time Alfred passes a message to an agent in a Terminal tab, your Mac asks once whether "node" may control
   Terminal. That's Alfred. Say OK."
+- "If your Mac ever asks whether "node" may find devices on your local network, click Don't Allow. Alfred doesn't need
+  that."
+
+Then the questions, in this order, each in its own message, waiting for the answer before the next: the apps (only if
+there are any), their folders and keeping the Mac awake (these three just below), then old chats (step 9) and their
+Chrome logins (step 10). Never fold them into one list, and never "tell me if you want any of them": a question they never see is
+a part of Alfred they never get. Skip one only when it is done already.
 
 Then the apps from their Claude account (Gmail, Calendar, Slack, Notion and the rest, if any are connected there):
 run `~/.alfred/current/bin/cli apps`. If it lists any, say:
@@ -253,7 +262,7 @@ If something failed, say what the log says in one plain line, and offer to try a
 
 ## 9. Old chats (offer once)
 The morning brief, messaging people, group intro, people notes and talk for me all need Alfred to read their old
-chats, and old chats come from WhatsApp for Mac.
+chats, and old chats come from WhatsApp for Mac. Ask, don't report: "old chats are off for now" is not the offer.
 
 **No `/Applications/WhatsApp.app`:** say:
 - "Without WhatsApp for Mac, some of Alfred waits: messaging people for you, the morning brief, people notes and talk for me."
@@ -360,8 +369,14 @@ Then open it (never osascript):
 f="${TMPDIR:-/tmp}/alfred-claude-token.command"
 printf '#!/bin/zsh\n%s claude-token\n' "$HOME/.alfred/current/bin/cli" > "$f" && chmod +x "$f" && open "$f"
 ```
-When they say it's done, run the setup again (step 6) if it had stopped; otherwise run
-`~/.alfred/current/bin/cli claude-check` and say what it found in one line.
+When they say it's done:
+- The setup had stopped (the log said "error: Claude could not be reached from the background"): finish it, the whole
+  setup from where it stopped, in the background:
+  `nohup ~/.alfred/current/bin/cli repair > "${TMPDIR:-/tmp}/alfred-setup.log" 2>&1 &`
+  Never `link` or `start` instead: they skip the rest of the setup. Wait as in step 7. If it says it is set up but not
+  started, their yes from step 4 stands: `ALFRED_ACCEPT_PROMPTS_OFF=1 ~/.alfred/current/bin/cli start`
+  Then steps 8 to 10, as if from the start.
+- Otherwise run `~/.alfred/current/bin/cli claude-check` and say what it found in one line.
 
 ## Switch Alfred to the Claude login
 For email, calendar and Drive (apps from their Claude account load only on a normal Claude login, never on the saved

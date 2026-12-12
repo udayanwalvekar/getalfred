@@ -1,6 +1,8 @@
 # What's new
 One section per release. After an update, the first lines of its section reach the person once on WhatsApp.
 
+## 0.8.1
+
 ## 0.8.0
 - New: EA mode. Say "EA mode for 3 hours" and I'll work your WhatsApp while you're busy, getting what people asked of you one step short of done. Nothing goes out without your yes.
 - I can now read your Gmail and send emails for you. You see the exact email first, and only your yes sends it.

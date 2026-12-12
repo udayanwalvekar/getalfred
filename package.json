@@ -1,6 +1,6 @@
 {
   "name": "assistant-kit",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "private": true,
   "type": "module",
   "description": "Claude Code in your WhatsApp: a linked-device bridge, a Claude Code channel, a quick talker, send checks, reminders, chat history, your agents.",

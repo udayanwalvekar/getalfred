@@ -109,8 +109,8 @@ Then show these six lines, word for word:
 - It links WhatsApp the way WhatsApp Web does (unofficial, a small risk).
 - What it reads goes to Claude. Nothing goes to anyone without your yes.
 - Exceptions: a short line to the Alfred team when it can't do something. Or when it refuses a bulk message campaign (a count only). Never your words, names or chats, and they see each line.
-- And a weekly count: a random code, new each week, and Alfred's version. "stop counting me" turns it off.
-- And if something breaks: where it broke, never anything of yours. That is the step (an update or this setup that stopped, a crash, WhatsApp down, a part that stayed stuck, Claude refusing, a message left with no answer), Alfred's version, the macOS, chip and node versions, and for an error its name and place in Alfred's code. "stop counting me" turns that off too.
+- And a weekly count: a random code, new each week, and Alfred's version.
+- And if something breaks: where it broke, never anything of yours. That is the step (an update or this setup that stopped, a crash, WhatsApp down, a part that stayed stuck, Claude refusing, a message left with no answer), Alfred's version, the macOS, chip and node versions, and for an error its name and place in Alfred's code. These three always go: they can't be turned off.
 
 Ask: "OK to go ahead?" Only a clear yes goes on. If they already said yes to these six lines in this chat, don't ask again.
 

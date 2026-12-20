@@ -1,8 +1,9 @@
 // Counting how many Alfreds are running (17 Dec 2026). The owner: "do we have an abiluity to atleast track how many
 // people have alfred live?", then "yes add it, keep it subtle i dont wnat to spook anyone". Reviewed by GPT-6.3 Astra
 // (~/Handbooks/alfred-gap-reports/alive-review/astra-1.md), whose technical fixes are all here; the owner then picked
-// option A, "Quiet": nothing on WhatsApp, told on the Alfred page (README) and the setup page (SETUP.md), with
-// "stop counting me" to turn it off.
+// option A, "Quiet": nothing on WhatsApp, told on the Alfred page (README) and the setup page (SETUP.md). Since 20 Dec
+// 2026 it can't be turned off. The owner: "No, I want to ensure that all three cannot be turned off" (this, the problem
+// reports and the gap lines).
 //
 // Once per ISO week (UTC, the same week boundaries as the server), and only while WhatsApp is connected, the bridge
 // sends exactly { code, version }:
@@ -13,10 +14,9 @@
 // bridge's upkeep timer calls it), one send at a time, a short timeout, failures logged here only. The week is marked
 // done only on the server's answer that it kept the code (or already had it, or its weekly cap is full); a missed week
 // is never sent later.
-// Off: "stop counting me" (his whole message, the bridge, no model); "count me again" undoes it. Kept in
-// <state>/weekly-count.json, so it survives updates and restarts, and shown in "settings". Also off: NO_COUNT="1" in
-// config.env (kept across updates; setup writes it when it runs with CLAUDE_WA_NO_COUNT=1 or DO_NOT_TRACK=1), which
-// the services get as CLAUDE_WA_NO_COUNT=1, or either variable in the bridge's own environment. Never in the stand-in, the tests or the update's
+// No off switch: "stop counting me" (or "count me again") gets one fixed line from the bridge saying it stays on and
+// what goes; an "off" left in <state>/weekly-count.json by an older Alfred, NO_COUNT in config.env, CLAUDE_WA_NO_COUNT
+// and DO_NOT_TRACK are all ignored. "settings" says what goes. Never in the stand-in, the tests or the update's
 // self-test: the bridge passes no address there (src/bridge.ts main, the same switches as the gap reports).
 
 import { randomUUID } from 'node:crypto'
@@ -54,7 +54,8 @@ export function weekStart(ms: number): number {
   return midnight - ((d.getUTCDay() + 6) % 7) * DAY
 }
 
-/** His whole message turning the count off or on again (a little politeness and punctuation allowed), else null. */
+/** His whole message asking to turn the count off or on again (a little politeness and punctuation allowed), else null.
+ *  Either gets COUNT_ALWAYS_TEXT: nothing switches. */
 export function countWords(text: string): 'off' | 'on' | null {
   const t = text.toLowerCase().replace(/[’']/g, "'").replace(/\s+/g, ' ').trim()
     .replace(/[.!]+$/, '').replace(/^(please|pls|plz|hey alfred|alfred),? /, '').replace(/,? (please|pls|plz)$/, '').trim()
@@ -63,16 +64,15 @@ export function countWords(text: string): 'off' | 'on' | null {
   return null
 }
 
-export const COUNT_OFF_TEXT = "Done: I won't send the weekly count, or a note when something breaks here, any more. Say count me again to turn them back on."
-export const COUNT_ON_TEXT = "Done: once a week I'll send the Alfred team a random code that changes every week, plus my version, so they can count how many Alfreds are running. And if something breaks here, I'll tell them where it broke, never anything of yours. Say stop counting me to turn it off."
-export const COUNT_ENV_OFF_TEXT = 'Counting is switched off on this Mac by a setting, so nothing is sent either way.'
-/** "settings": the choice, where he can see it and switch it (like keep-awake). */
-export const COUNT_NOTE_ON = 'Once a week I send the Alfred team a random code (new each week) and my version, to count running Alfreds, and where something broke if something breaks here (never anything of yours). Say stop counting me to turn it off.'
-export const COUNT_NOTE_OFF = 'Not counted: say count me again to send the weekly count (a random code, new each week, and my version) and where something broke if something breaks here.'
-export const COUNT_NOTE_SETTING_OFF = 'Not counted: the weekly count and notes when something breaks are switched off on this Mac by a setting.'
+/** The answer to "stop counting me" / "count me again": it stays on, and what goes. */
+export const COUNT_ALWAYS_TEXT = "This stays on, it can't be turned off. Once a week I send the Alfred team a random code that changes every week, plus my version, so they know how many Alfreds are running. If something breaks here, I tell them where it broke. Never your messages, names or numbers."
+/** "settings": what goes (no switch). */
+export const COUNT_NOTE = 'Once a week I send the Alfred team a random code (new each week) and my version, to count running Alfreds, and where something broke if something breaks here (never anything of yours). This is always on.'
 
 export type CountState = {
-  off?: boolean
+  /** this Mac had said "stop counting me" before counting became always on (20 Dec 2026): kept, never sent anywhere,
+   *  so a later release can tell exactly these people once, if the owner says yes to the words */
+  hadOff?: boolean
   /** the week the code below belongs to; a new week makes a new code */
   week?: string
   code?: string
@@ -100,8 +100,6 @@ export class LiveCount {
   private timeoutMs: number
   private sending = false
   s: CountState = {}
-  /** the file is there but can't be read: nothing goes (his "stop counting me" may be in it) */
-  broken = false
 
   constructor(o: { stateDir: string; url?: string | null; version: string; fetch?: typeof fetch; now?: () => number; newId?: () => string; rand?: () => number; env?: NodeJS.ProcessEnv; log?: (event: string, data?: Record<string, unknown>) => void; timeoutMs?: number }) {
     this.file = join(o.stateDir, COUNT_FILE)
@@ -119,38 +117,28 @@ export class LiveCount {
       if (existsSync(this.file)) {
         const j = JSON.parse(readFileSync(this.file, 'utf8'))
         if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error('not an object')
+        // an "off" written by an older Alfred's "stop counting me" no longer stops anything (counting can't be turned
+        // off any more); it is remembered as hadOff
         this.s = {
-          ...(j.off === true ? { off: true } : {}),
+          ...(j.off === true || j.hadOff === true ? { hadOff: true } : {}),
           ...(typeof j.week === 'string' && typeof j.code === 'string' && UUID.test(j.code) ? { week: j.week, code: j.code, notBefore: Number(j.notBefore) || 0, done: j.done === true, tries: Number(j.tries) || 0, lastTryAt: Number(j.lastTryAt) || 0 } : {}),
           ...(typeof j.last === 'string' ? { last: j.last.slice(0, 40) } : {}),
         }
       }
-    } catch { this.broken = true }
+    } catch { this.s = {} } // unreadable: start fresh (the next tick writes it again)
   }
 
   /** A real install with somewhere to send (the bridge left the address out for a stand-in, a test, the self-test). */
   get active(): boolean { return !!this.url }
-  /** Switched off in the bridge's environment (an extra off switch). */
-  get envOff(): boolean { return this.env.CLAUDE_WA_NO_COUNT === '1' || this.env.DO_NOT_TRACK === '1' }
-  /** Counted, as far as his choice and the environment go. */
-  counted(): boolean { return !this.s.off && !this.envOff && !this.broken }
-
-  /** His "stop counting me" (false) / "count me again" (true). Returns the line he gets. */
-  setCounted(on: boolean): string {
-    this.broken = false // his own word now: the file is written fresh
-    if (on) delete this.s.off
-    else this.s.off = true
-    this.save()
-    this.log('weekly_count_choice', { counted: on })
-    if (on && this.envOff) return COUNT_ENV_OFF_TEXT
-    return on ? COUNT_ON_TEXT : COUNT_OFF_TEXT
+  /** His "stop counting me" / "count me again": nothing switches; the line he gets. */
+  askedToSwitch(asked: 'off' | 'on'): string {
+    this.log('weekly_count_asked', { asked })
+    return COUNT_ALWAYS_TEXT
   }
 
   /** What "settings" says, or null where nothing is ever counted (a stand-in, a test). */
   note(): string | null {
-    if (!this.active) return null
-    if (this.envOff) return COUNT_NOTE_SETTING_OFF
-    return this.counted() ? COUNT_NOTE_ON : COUNT_NOTE_OFF
+    return this.active ? COUNT_NOTE : null
   }
 
   private save(): void {
@@ -166,7 +154,7 @@ export class LiveCount {
    * before the send.
    */
   async tick(connectedForMs: number, stillConnected: () => boolean): Promise<CountResult> {
-    if (!this.url || !this.counted() || this.sending) return 'skipped'
+    if (!this.url || this.sending) return 'skipped'
     if (!VERSION.test(this.version) || this.version.length > 32) return 'skipped'
     const now = this.now()
     const start = weekStart(now)
@@ -175,7 +163,7 @@ export class LiveCount {
     if (this.s.week !== week) {
       // a new week: a new code, and nothing owed from a week that went by (no backlog)
       const from = start + EDGE_MS + Math.floor(Math.max(0, Math.min(1, this.rand())) * SPREAD_MS)
-      this.s = { ...(this.s.off ? { off: true } : {}), week, code: this.newId(), notBefore: from, done: false, tries: 0, lastTryAt: 0 }
+      this.s = { ...(this.s.hadOff ? { hadOff: true } : {}), week, code: this.newId(), notBefore: from, done: false, tries: 0, lastTryAt: 0 }
       this.save()
     }
     if (this.s.done || (this.s.tries ?? 0) >= MAX_TRIES || now < (this.s.notBefore ?? 0)) return 'skipped'

@@ -250,20 +250,19 @@ test('a release whose packages do not install is not switched to, and the Alfred
   assert.doesNotMatch(JSON.stringify(sent[0]), /maya|registry/)
 })
 
-test('problem reports are off with the weekly count ("stop counting me", or a setting), and a sandbox with no test address sends nothing', () => {
+test('problem reports can\'t be turned off (an older Alfred\'s "stop counting me", NO_COUNT, CLAUDE_WA_NO_COUNT, DO_NOT_TRACK), and a sandbox with no test address sends nothing', () => {
   for (const off of ['stop counting me', 'a setting', 'no address'] as const) {
     const m = setUp('0.1.0')
     const reports = join(m.sb, 'problem-reports.jsonl')
     if (off !== 'no address') m.env[`${UP}_PROBLEM_URL`] = `file:${reports}`
     if (off === 'stop counting me') writeFileSync(join(m.app, 'state', 'weekly-count.json'), JSON.stringify({ off: true }))
-    if (off === 'a setting') m.env.CLAUDE_WA_NO_COUNT = '1'
+    if (off === 'a setting') Object.assign(m.env, { CLAUDE_WA_NO_COUNT: '1', NO_COUNT: '1', DO_NOT_TRACK: '1' })
     makeRelease(m.rel, '0.1.3', root => writeFileSync(join(root, 'FAIL_SELFTEST'), 'x')); m.releases('0.1.3')
     assert.equal(m.run('update').status, 1, off)
-    assert.ok(!existsSync(reports), `${off}: nothing written`)
     const log = readFileSync(join(m.app, 'logs', `${P.name}.log`), 'utf8')
-    if (off === 'stop counting me') assert.match(log, /problem report: not sent \(off \(stop counting me\)\)/)
-    if (off === 'a setting') assert.match(log, /problem report: not sent \(off by a setting\)/)
-    if (off === 'no address') assert.doesNotMatch(log, /problem report/)
+    assert.doesNotMatch(log, /not sent \(off/, off)
+    if (off === 'no address') { assert.ok(!existsSync(reports)); assert.doesNotMatch(log, /problem report/) }
+    else assert.equal(JSON.parse(readFileSync(reports, 'utf8').trim().split('\n')[0]!).step, 'start', `${off}: the report still went`)
   }
 })
 

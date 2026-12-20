@@ -8,22 +8,26 @@
 //
 //   crash       the bridge stopped with an error: a "fatal" line, or node's own report of an uncaught error (it ends
 //               with "Node.js v24..."), in bridge.log since the last tick
-//   whatsapp    LOGGED_OUT (the phone unlinked this Mac, or 14 days unused), or DOWN_<WhatsApp's code> after half an hour
-//               of reconnecting while the Mac is online (DOWN when there was no code)
+//   whatsapp    why it is logged out, as the bridge's fixed word (src/lib/logout-code.ts: NEVER_LINKED, AUTH_*,
+//               LOGGED_OUT_EARLIER, LOGGED_OUT_<LOGIN|LIVE>[_<hint>]; plain LOGGED_OUT from a bridge before 0.11.4), or
+//               DOWN_<WhatsApp's code> after half an hour of reconnecting while the Mac is online (DOWN when there was no
+//               code), or REPLACED when another client took this login twice in an hour (two copies of one login)
 //   stuck       a part the watchdog restarted was still not working half an hour later ("NOT HEALTHY"), or it needed
 //               more restarts than an hour allows ("HELD BACK"): <BRIDGE|SESSION>_<why>, or HELD_<BRIDGE|SESSION>_<why>;
 //               only with the Mac awake the whole half hour (the watchdog's clock runs on through a sleep)
 //   claude      Claude itself refuses, once she was told (ccd gets its minutes to move accounts first): LIMIT (the plan's
-//               limit), LOGIN (a lapsed sign-in), ACCOUNT
+//               limit), ACCOUNT, or a lapsed sign-in Alfred could not mend by itself, as LOGIN_<which>_<how> after 0.11.3
+//               (src/lib/claude-blocked.ts blockedCode: LOGIN_MAC_EXPIRED, LOGIN_TOKEN_REVOKED, LOGIN_CCD_NO_LOGIN ...)
 //   unanswered  NOT_DELIVERED: a message of theirs never reached Claude in half an hour, with WhatsApp up and the Mac
 //               awake all along. (Not one Claude had and didn't answer: a "thanks" often gets no answer, on purpose;
 //               fresh review, 18 Dec 2026, found 14 of 650 in the owner's own assistant in a month.)
 //
 // Each goes once per release (and at most BREAKS_PER_DAY a day in all): sentKey and holdBack in
-// src/lib/problem-report.ts. Off with the weekly count ("stop counting me"). Pure: the script reads the signals and
+// src/lib/problem-report.ts. Always on (no off switch since 20 Dec 2026). Pure: the script reads the signals and
 // sends.
 
 import { signature } from './problem-report.ts'
+import { reportedLogout } from './logout-code.ts'
 import type { BlockedKind } from './claude-blocked.ts'
 
 export const BROKEN_FOR_MS = 30 * 60_000
@@ -47,13 +51,15 @@ export type BreakSignals = {
   bridgeLog: { size: number; read: (from: number, to: number) => string } | null
   /** this version's folder: only places inside it are read from a crash */
   root: string
-  health: { status: string; statusSinceMs?: number | null; lastDisconnectCode?: number | null } | null
+  health: { status: string; statusSinceMs?: number | null; lastDisconnectCode?: number | null; logoutCode?: string | null; replacedLastHour?: number | null } | null
   /** asked only when WhatsApp has been down long enough to matter */
   network: () => boolean | null
   /** the watchdog's note this tick, when it did nothing ("NOT HEALTHY ...", "HELD BACK: ...") */
   note: string | null
   /** Claude refusing right now, once she has been told (src/lib/claude-blocked.ts) */
   blocked: BlockedKind | null
+  /** its code (blockedCode: which sign-in lapsed and how); the kind in capitals when not given */
+  blockedCode?: string | null
   /** the oldest message of theirs with no answer yet, and whether the channel handed it to Claude */
   oldestUnanswered: { at: number; delivered: boolean } | null
 }
@@ -62,6 +68,8 @@ export type BreakSignals = {
 export function whyCode(why: string): string {
   const rules: [RegExp, string][] = [
     [/^bridge not answering/, 'NOT_ANSWERING'],
+    // the link's last code goes with it (HELD_BRIDGE_LINK_DOWN_408): a restart can't help a Mac that is offline (408), a
+    // login WhatsApp refuses (405, 500) or one another client holds (440); the code says which (20 Dec 2026)
     [/^WhatsApp link /, 'LINK_DOWN'],
     [/send has been hanging|sends in a row timed out/, 'SENDS_STUCK'],
     [/^usage limit/, 'USAGE_LIMIT'],
@@ -72,7 +80,9 @@ export function whyCode(why: string): string {
     [/^Claude moved this session/, 'MODEL_MOVED'],
     [/^session runs |switched-on parts changed/, 'WRONG_MODEL'],
   ]
-  return rules.find(([re]) => re.test(why))?.[1] ?? 'OTHER'
+  const word = rules.find(([re]) => re.test(why))?.[1] ?? 'OTHER'
+  const last = word === 'LINK_DOWN' ? /\(last code (\d{1,5})\)/.exec(why)?.[1] : undefined
+  return last ? `${word}_${last}` : word
 }
 
 /** The watchdog's note, when it says a part is broken past mending: the stuck code, or null. */
@@ -123,19 +133,25 @@ export function decideBreaks(prev: BreakState, sig: BreakSignals): { breaks: Bre
 
   // WhatsApp
   const h = sig.health
-  if (h?.status === 'logged_out') breaks.push({ step: 'whatsapp', error: '', code: 'LOGGED_OUT', at: '' })
+  if (h?.status === 'logged_out') breaks.push({ step: 'whatsapp', error: '', code: reportedLogout(h.logoutCode), at: '' })
   else if ((h?.status === 'reconnecting' || h?.status === 'connecting') && h.statusSinceMs != null
     && now - h.statusSinceMs > BROKEN_FOR_MS && now - state.awakeSince! > BROKEN_FOR_MS && sig.network() !== false) {
     const c = h.lastDisconnectCode
     breaks.push({ step: 'whatsapp', error: '', code: typeof c === 'number' && Number.isInteger(c) && c > 0 && c < 100000 ? `DOWN_${c}` : 'DOWN', at: '' })
   }
+  // another client took this login from the bridge twice within the hour: two copies of one login (a second install, a
+  // copied Mac) fight over it, which no restart mends
+  if (h && h.status !== 'logged_out' && (h.replacedLastHour ?? 0) >= 2) breaks.push({ step: 'whatsapp', error: '', code: 'REPLACED', at: '' })
 
   // a part the watchdog could not bring back, the Mac awake the whole half hour
   const stuck = stuckCode(sig.note)
   if (stuck && now - state.awakeSince! > BROKEN_FOR_MS) breaks.push({ step: 'stuck', error: '', code: stuck, at: '' })
 
   // Claude refusing
-  if (sig.blocked) breaks.push({ step: 'claude', error: '', code: sig.blocked.toUpperCase(), at: '' })
+  if (sig.blocked) {
+    const code = sig.blockedCode && /^[A-Z][A-Z0-9_]{1,39}$/.test(sig.blockedCode) ? sig.blockedCode : sig.blocked.toUpperCase()
+    breaks.push({ step: 'claude', error: '', code, at: '' })
+  }
 
   // a message that never reached Claude: WhatsApp up, Claude not refusing, the Mac awake the whole half hour
   const u = sig.oldestUnanswered

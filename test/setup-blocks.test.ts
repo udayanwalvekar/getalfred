@@ -35,7 +35,7 @@ const texts = (sock: any): string[] => sock.toSelf().map((m: any) => String(m.co
 test('FB-4/FB-5: the session\'s own chat file says when Claude refuses (limit with its reset time, lapsed login), and a real answer ends it', () => {
   const since = T0
   assert.deepEqual(readBlocked([his(T0 + 1000), limitLine(T0 + 2000)].join('\n'), since), { state: 'blocked', kind: 'limit', resets: '3:45pm', at: T0 + 2000 })
-  assert.deepEqual(readBlocked([his(T0 + 1000), loginLine(T0 + 2000)].join('\n'), since), { state: 'blocked', kind: 'login', resets: null, at: T0 + 2000 })
+  assert.deepEqual(readBlocked([his(T0 + 1000), loginLine(T0 + 2000)].join('\n'), since), { state: 'blocked', kind: 'login', resets: null, at: T0 + 2000, why: 'EXPIRED' })
   assert.deepEqual(readBlocked([limitLine(T0 + 1000), answer(T0 + 5000)].join('\n'), since), { state: 'answered', at: T0 + 5000 })
   // only since this session started: an old limit carried over is not today's
   assert.deepEqual(readBlocked(limitLine(T0 - 1000), since), { state: 'quiet' })
@@ -56,7 +56,7 @@ test('FB-4: the reset time is read in this Mac\'s time; a time that passed today
   assert.equal(resetAt(null, now), null)
 })
 
-test('FB-4/FB-5: told once per spell; the waiting messages go to a fresh session after the reset (every hour for a login); a real answer clears it', () => {
+test('FB-4/FB-5: told once per spell; the waiting messages go to a fresh session after the reset (a login: at once, quietly, then every half hour); a real answer clears it', () => {
   const blocked = (kind: 'limit' | 'login', resets: string | null = null, at = T0) => ({ state: 'blocked' as const, kind, resets, at })
   // limit: told at once, with the reset time
   let r = stepBlocked({ now: T0, seen: blocked('limit', '11:00am'), prev: null, waiting: true, busy: false, viaCcd: false })
@@ -85,15 +85,22 @@ test('FB-4/FB-5: told once per spell; the waiting messages go to a fresh session
   // a real answer: the spell ends
   const end = stepBlocked({ now: after + M, seen: { state: 'answered', at: after + M }, prev: r.spell, waiting: false, busy: false, viaCcd: false })
   assert.equal(end.clear, true); assert.equal(end.spell, null)
-  // a lapsed login: told at once, retried every hour (it may have been renewed on the Mac)
+  // a lapsed login: a fresh session at once, nothing said (it may have been renewed on the Mac: claude-login.test.ts);
+  // told when the fresh one is refused too; then retried every half hour
   let l = stepBlocked({ now: T0, seen: blocked('login'), prev: null, waiting: true, busy: false, viaCcd: false })
+  assert.equal(l.tell, null)
+  assert.ok(l.retry)
+  l = stepBlocked({ now: T0 + M, seen: blocked('login', null, T0 + M), prev: retried(l.spell!, T0 + 30_000), waiting: true, busy: false, viaCcd: false })
   assert.deepEqual(l.tell, { kind: 'login', resets: null, waiting: true })
-  l = stepBlocked({ now: T0 + RETRY_LOGIN_MS - 1000, seen: blocked('login'), prev: l.spell, waiting: true, busy: false, viaCcd: false })
+  const refusedAgain = T0 + M
+  l = stepBlocked({ now: refusedAgain + RETRY_LOGIN_MS - 1000, seen: blocked('login', null, refusedAgain), prev: l.spell, waiting: true, busy: false, viaCcd: false })
   assert.equal(l.retry, null)
-  l = stepBlocked({ now: T0 + RETRY_LOGIN_MS, seen: blocked('login'), prev: l.spell, waiting: true, busy: false, viaCcd: false })
+  l = stepBlocked({ now: refusedAgain + RETRY_LOGIN_MS, seen: blocked('login', null, refusedAgain), prev: l.spell, waiting: true, busy: false, viaCcd: false })
   assert.ok(l.retry)
   // ... or at once when "fix Alfred's sign-in" found Claude answering (claude-check)
-  assert.ok(stepBlocked({ now: T0 + 2 * M, seen: blocked('login'), prev: stepBlocked({ now: T0, seen: blocked('login'), prev: null, waiting: true, busy: false, viaCcd: false }).spell, waiting: true, busy: false, viaCcd: false, retryNow: true }).retry)
+  const toldSpell = { ...retried(stepBlocked({ now: T0, seen: blocked('login'), prev: null, waiting: true, busy: false, viaCcd: false }).spell!, T0), told: ['login|'] }
+  assert.equal(stepBlocked({ now: T0 + 2 * M, seen: blocked('login'), prev: toldSpell, waiting: true, busy: false, viaCcd: false }).retry, null)
+  assert.ok(stepBlocked({ now: T0 + 2 * M, seen: blocked('login'), prev: toldSpell, waiting: true, busy: false, viaCcd: false, retryNow: true }).retry)
   // a limit with no readable time: every 30 minutes
   const u = stepBlocked({ now: T0, seen: blocked('limit'), prev: null, waiting: true, busy: false, viaCcd: false })
   assert.equal(stepBlocked({ now: T0 + 29 * M, seen: blocked('limit'), prev: u.spell, waiting: true, busy: false, viaCcd: false }).retry, null)
@@ -117,8 +124,11 @@ test('FB-4: a session ccd started gets its chance to move to another account fir
   assert.deepEqual(r.tell, { kind: 'limit', resets: null, waiting: true })
   // nothing of hers waiting (the morning brief ran into it): the line doesn't promise an answer
   assert.equal(blockedLine('limit', '9:00am', false), 'Your Claude plan has hit its usage limit until 9:00am. Anything you send waits till then.')
-  // a lapsed login is never ccd's to fix: told at once
-  assert.ok(stepBlocked({ now: T0, seen: { state: 'blocked', kind: 'login', resets: null, at: T0 }, prev: null, waiting: true, busy: false, viaCcd: true }).tell)
+  // a lapsed login gets no ccd minutes: a fresh session at once (ccd passes that account over), and she is told as soon
+  // as that one is refused too
+  const lc = stepBlocked({ now: T0, seen: { state: 'blocked', kind: 'login', resets: null, at: T0 }, prev: null, waiting: true, busy: false, viaCcd: true })
+  assert.ok(lc.retry)
+  assert.ok(stepBlocked({ now: T0 + M, seen: { state: 'blocked', kind: 'login', resets: null, at: T0 + M }, prev: retried(lc.spell!, T0 + 20_000), waiting: true, busy: false, viaCcd: true }).tell)
 })
 
 test('FB-4: the watchdog restarts the session for a retry (nothing said), and never while it works', () => {
@@ -178,7 +188,7 @@ test('FB-4/FB-5: the bridge says the one line, then "still" (at most every 10 mi
     assert.ok(!texts(b.sock).slice(2).some(t => t.startsWith('Still')), JSON.stringify(texts(b.sock)))
     // a lapsed login: her next step, in one line
     await b.http('POST', '/claude-blocked', { kind: 'login' })
-    assert.equal(texts(b.sock).at(-1), `Claude needs you to sign in again on your Mac. At your Mac, open the Claude app and say: fix ${readProduct().title}'s sign-in.`)
+    assert.equal(texts(b.sock).at(-1), `Claude needs you to sign in again on your Mac. At your Mac, open the Claude app and say: fix ${readProduct().title}'s sign-in. I'll answer what you sent once you have.`)
     assert.equal((await b.http('POST', '/claude-blocked', { kind: 'nonsense' })).status, 400)
     // the watchdog asked again (it gave up waiting on a slow send): never said twice
     const n = texts(b.sock).length

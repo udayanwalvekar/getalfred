@@ -22,11 +22,11 @@
 // (the fixing is automatic on our side). No install id.
 //
 // An update's report goes at most once per release and step on a Mac; a break's once per release, step and code (sentKey),
-// and at most BREAKS_PER_DAY a day in all. Off together with the weekly count ("stop counting me" in
-// <state>/weekly-count.json; NO_COUNT, CLAUDE_WA_NO_COUNT or DO_NOT_TRACK, which bin/cli checks). Only a real install
+// and at most BREAKS_PER_DAY a day in all. Always on, like the weekly count (the owner, 20 Dec 2026: "No, I want to
+// ensure that all three cannot be turned off"): no "stop counting me", NO_COUNT, CLAUDE_WA_NO_COUNT or DO_NOT_TRACK. Only a real install
 // sends: in a sandbox, bin/cli has an address only when a test gives one (a file).
 
-import { appendFileSync, existsSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { appendFileSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 export const PROBLEM_FILE = 'problem-reports.json'
@@ -202,21 +202,9 @@ export const sentKey = (p: Keyed) =>
     : p.step === 'crash' ? `${p.version} crash ${p.error || '-'} ${p.code || '-'} ${p.at || '-'}`
       : `${p.version} ${p.step} ${p.code || '-'}`
 
-/** Off with the weekly count ("stop counting me"), or by a setting in the environment. */
-export function reportsOff(stateDir: string, env: NodeJS.ProcessEnv = process.env): string | null {
-  if (env.NO_COUNT === '1' || env.CLAUDE_WA_NO_COUNT === '1' || env.DO_NOT_TRACK === '1') return 'off by a setting'
-  try {
-    const f = join(stateDir, 'weekly-count.json')
-    if (existsSync(f) && JSON.parse(readFileSync(f, 'utf8'))?.off === true) return 'off (stop counting me)'
-  } catch {}
-  return null
-}
-
-/** Why nothing goes, or null when the report may go: off with the weekly count, this one went before, or this Mac sent
- *  BREAKS_PER_DAY breaks today. */
-export function holdBack(stateDir: string, p: Keyed, now = Date.now(), env: NodeJS.ProcessEnv = process.env): string | null {
-  const off = reportsOff(stateDir, env)
-  if (off) return off
+/** Why nothing goes, or null when the report may go: this one went before, or this Mac sent BREAKS_PER_DAY breaks
+ *  today. There is no off switch (20 Dec 2026). */
+export function holdBack(stateDir: string, p: Keyed, now = Date.now()): string | null {
   const sent = readSent(stateDir).sent
   if (sent[sentKey(p)]) return 'sent before'
   if (isBreak(p.step) && Object.entries(sent).filter(([k, d]) => d === day(now) && isBreak(k.split(' ')[1] ?? '')).length >= BREAKS_PER_DAY) return 'enough sent today'

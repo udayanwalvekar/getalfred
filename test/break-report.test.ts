@@ -82,7 +82,8 @@ test('WhatsApp: logged out at once; down only after half an hour of trying while
 
 test('stuck: the watchdog\'s "not healthy half an hour after a restart" and "held back" notes, as fixed words with no numbers', () => {
   assert.equal(stuckCode('NOT HEALTHY 1800 s after restarting the session (Claude never picked up his message from 130 s ago); stopped waiting to tell him'), 'SESSION_NOT_PICKED_UP')
-  assert.equal(stuckCode('NOT HEALTHY 1801 s after restarting the bridge (WhatsApp link reconnecting for 200 s (last code 428)); stopped waiting to tell him'), 'BRIDGE_LINK_DOWN')
+  // the link's last code goes with it (20 Dec 2026: HELD_BRIDGE_LINK_DOWN alone could not tell offline from refused)
+  assert.equal(stuckCode('NOT HEALTHY 1801 s after restarting the bridge (WhatsApp link reconnecting for 200 s (last code 428)); stopped waiting to tell him'), 'BRIDGE_LINK_DOWN_428')
   assert.equal(stuckCode('HELD BACK: bridge restart needed (bridge not answering for 2 checks in a row (no answer in 4 s)) but 4 restarts in the last hour'), 'HELD_BRIDGE_NOT_ANSWERING')
   assert.equal(stuckCode('HELD BACK: session restart needed (WhatsApp channel not running in the session: no channel heartbeat) but 4 restarts in the last hour'), 'HELD_SESSION_CHANNEL_DOWN')
   assert.equal(stuckCode('NOT HEALTHY 1900 s after restarting the session (something new); stopped waiting to tell him'), 'SESSION_OTHER')
@@ -116,22 +117,20 @@ test('every break fits the problem report\'s shape; each kind goes once per rele
     assert.equal(problemShape(p(s, c)), null, `${s} ${c}`)
   }
   const state = tmp()
-  const env = {}
-  assert.equal(holdBack(state, p('whatsapp', 'LOGGED_OUT'), T0, env), null)
+  assert.equal(holdBack(state, p('whatsapp', 'LOGGED_OUT'), T0), null)
   remember(state, p('whatsapp', 'LOGGED_OUT'), T0)
-  assert.equal(holdBack(state, p('whatsapp', 'LOGGED_OUT'), T0 + 3600_000, env), 'sent before')
-  assert.equal(holdBack(state, p('whatsapp', 'LOGGED_OUT'), T0 + 5 * 86_400_000, env), 'sent before', 'a lasting condition: told once, not every day')
-  assert.equal(holdBack(state, { ...p('whatsapp', 'LOGGED_OUT'), version: '0.11.4', from: '0.11.4' }, T0, env), null, 'a new release tells again')
-  assert.equal(holdBack(state, p('whatsapp', 'DOWN_428'), T0, env), null, 'another code is its own')
+  assert.equal(holdBack(state, p('whatsapp', 'LOGGED_OUT'), T0 + 3600_000), 'sent before')
+  assert.equal(holdBack(state, p('whatsapp', 'LOGGED_OUT'), T0 + 5 * 86_400_000), 'sent before', 'a lasting condition: told once, not every day')
+  assert.equal(holdBack(state, { ...p('whatsapp', 'LOGGED_OUT'), version: '0.11.4', from: '0.11.4' }, T0), null, 'a new release tells again')
+  assert.equal(holdBack(state, p('whatsapp', 'DOWN_428'), T0), null, 'another code is its own')
   // two different crashes with no code are two reports
   remember(state, { ...p('crash', ''), error: 'TypeError', at: 'src/a.ts:1' }, T0 - 86_400_000)
-  assert.equal(holdBack(state, { ...p('crash', ''), error: 'TypeError', at: 'src/b.ts:2' }, T0, env), null)
+  assert.equal(holdBack(state, { ...p('crash', ''), error: 'TypeError', at: 'src/b.ts:2' }, T0), null)
   for (const c of ['A', 'B', 'C']) remember(state, p('stuck', `SESSION_${c}`), T0)
   assert.equal(BREAKS_PER_DAY, 4)
-  assert.equal(holdBack(state, p('claude', 'LOGIN'), T0, env), 'enough sent today')
-  assert.equal(holdBack(state, p('claude', 'LOGIN'), T0, { DO_NOT_TRACK: '1' }), 'off by a setting')
+  assert.equal(holdBack(state, p('claude', 'LOGIN'), T0), 'enough sent today')
   // an update's report is its own thing: once per release and step, not counted with the day's breaks
-  assert.equal(holdBack(state, { ...p('start', ''), from: '0.11.2' }, T0, env), null)
+  assert.equal(holdBack(state, { ...p('start', ''), from: '0.11.2' }, T0), null)
 })
 
 const exec = promisify(execFile)
@@ -199,22 +198,21 @@ test('the watchdog never sends what it can\'t mark first (a full disk), and keep
   assert.deepEqual(JSON.parse(readFileSync(join(dir, 'watchdog.json'), 'utf8')).breaks.pending, [])
 })
 
-test('the watchdog never keeps what it saw while reports were off: switched back on, it sends nothing from that time', async () => {
+test('reports can\'t be turned off (20 Dec 2026): an older Alfred\'s "stop counting me" or DO_NOT_TRACK still lets a crash report go', async () => {
   const dir = tmp()
   writeFileSync(join(dir, 'token'), 'test-token\n')
   const reports = join(dir, 'reports.jsonl')
   const env = {
     ...process.env, CLAUDE_WA_NO_CONFIG: '1', CLAUDE_WA_STATE: dir, CLAUDE_WA_PORT: '1', CLAUDE_WA_TMUX_NAME: 'cwa-test-no-such-session',
     CLAUDE_WA_TRANSCRIPTS: dir, CLAUDE_WA_SESSION_CONF: join(ROOT, 'home/session.conf'), CLAUDE_WA_PROBLEM_URL: `file:${reports}`,
+    DO_NOT_TRACK: '1', CLAUDE_WA_NO_COUNT: '1', NO_COUNT: '1',
   }
   const tick = () => exec(process.execPath, [join(ROOT, 'scripts/watchdog.ts'), 'tick'], { env })
   writeFileSync(join(dir, 'bridge.log'), '{"event":"connected"}\n')
   await tick()
-  writeFileSync(join(dir, 'weekly-count.json'), JSON.stringify({ off: true }))   // "stop counting me"
+  writeFileSync(join(dir, 'weekly-count.json'), JSON.stringify({ off: true }))   // an older Alfred's "stop counting me"
   appendFileSync(join(dir, 'bridge.log'), crash(ROOT) + '\n')
   await tick()
-  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'watchdog.json'), 'utf8')).breaks.pending ?? [], [], 'not even queued')
-  writeFileSync(join(dir, 'weekly-count.json'), JSON.stringify({}))              // "count me again"
-  await tick()
-  assert.ok(!existsSync(reports), 'nothing from the time it was off')
+  assert.ok(existsSync(reports), 'the crash went')
+  assert.equal(JSON.parse(readFileSync(reports, 'utf8').trim().split('\n')[0]!).step, 'crash')
 })

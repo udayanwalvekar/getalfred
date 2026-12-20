@@ -12,6 +12,7 @@ import { chmodSync, existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir, tmpdir, userInfo } from 'node:os'
 import { dirname, join } from 'node:path'
 import { type CcdState, ccdAccount, ccdEnv, ccdState } from './ccd.ts'
+import { refusedTokenPrint, tokenPrint } from './claude-blocked.ts'
 import { TOKEN_KEYCHAIN, TOKEN_KEYCHAIN_FILE } from './paths.ts'
 
 export type PickInput = { text?: string; mediaType?: string; transcript?: string }
@@ -204,6 +205,8 @@ export function readKeychain(k: KeychainItem): string | null {
  * in TOKEN_KEYCHAIN (config.env or the environment), else null: then every Claude call uses his normal Claude
  * Code login. Re-read at most once a minute, so a token he saves (or removes) is picked up without a restart.
  * The file is kept private (mode 600). Never logged, never in argv.
+ * A token Claude refused in the session (the watchdog noted its print in claude-token-refused.json) is set aside the
+ * same way the session's start does (scripts/run-session.sh): the calls use his normal login until a new token is saved.
  */
 export class ClaudeAuth {
   private path: string
@@ -214,10 +217,12 @@ export class ClaudeAuth {
   private lastSource: string | null = null
   private keychain: KeychainItem | null
   private readKc: (k: KeychainItem) => string | null
-  constructor(o: { path: string; ttlMs?: number; now?: () => number; log?: (event: string, data: Record<string, unknown>) => void; keychain?: KeychainItem | null; readKeychain?: (k: KeychainItem) => string | null }) {
+  private refused: () => string | null
+  constructor(o: { path: string; ttlMs?: number; now?: () => number; log?: (event: string, data: Record<string, unknown>) => void; keychain?: KeychainItem | null; readKeychain?: (k: KeychainItem) => string | null; refusedPrint?: () => string | null }) {
     this.path = o.path
     this.keychain = o.keychain === undefined ? keychainItem(TOKEN_KEYCHAIN, TOKEN_KEYCHAIN_FILE) : o.keychain
     this.readKc = o.readKeychain ?? readKeychain
+    this.refused = o.refusedPrint ?? (() => refusedTokenPrint(dirname(o.path), this.now()))
     this.ttlMs = o.ttlMs ?? 60_000
     this.now = o.now ?? Date.now
     this.log = o.log ?? (() => {})
@@ -240,6 +245,10 @@ export class ClaudeAuth {
     if (!token && this.keychain) {
       token = this.readKc(this.keychain)
       why = token ? 'keychain' : 'keychain item not readable: using his Claude Code login'
+    }
+    if (token) {
+      const refused = this.refused()
+      if (refused && refused === tokenPrint(token)) { token = null; why = 'saved token refused by Claude: using his Claude Code login' }
     }
     this.cached = { at: now, token }
     if (why !== this.lastSource) { this.lastSource = why; this.log('claude_account', { source: why }) }

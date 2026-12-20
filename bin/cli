@@ -881,9 +881,29 @@ link_whatsapp() {
     kill -0 $pid 2>/dev/null || break
     sleep 1
   done
-  kill $pid 2>/dev/null
-  grep -q '^LINKED' $STATE/pair.log && return 0   # the caller says it
+  local linked=0; grep -q '^LINKED' $STATE/pair.log && linked=1
+  (( linked )) && kill -0 $pid 2>/dev/null && say "  Linked. Finishing the first sync with WhatsApp (a few seconds)…"
+  end_pair $pid $linked
+  grep -q '^PAIR_FAILED' $STATE/pair.log && linked=0   # logged out again before its first sync was done: not linked
+  (( linked )) && return 0   # the caller says it
   return 1
+}
+
+# The link step ends by itself once the new link's first sync is written (src/bridge.ts settleLink: ~35 s at most). It is
+# never cut off in the middle of writing the login, and nothing goes on (the bridge never starts) while it still holds
+# the login: two holders of one login, or a login cut off mid-write, can leave WhatsApp and this Mac with keys that no
+# longer match (20 Dec 2026). Before, it was stopped the moment it said LINKED.
+end_pair() {  # end_pair PID LINKED(0|1)
+  local pid=$1 linked=${2:-0} i
+  if (( linked )); then for i in {1..45}; do kill -0 $pid 2>/dev/null || return 0; sleep 1; done; fi
+  kill $pid 2>/dev/null   # asked: it ends the link and finishes the login's writes first (at most ~5 s)
+  for i in {1..40}; do kill -0 $pid 2>/dev/null || return 0; sleep 0.25; done
+  kill -9 $pid 2>/dev/null; return 0
+}
+
+# A background job asked to stop is gone (launchd kills it 5 s after asking): before anything else opens its files.
+gone() {  # gone LABEL
+  local i; for i in {1..40}; do loaded $1 || return 0; sleep 0.25; done; return 1
 }
 
 # Old chats are readable (Full Disk Access is on for the helper). Read whole, never `| grep -q`: under pipe_fail, grep's
@@ -1222,13 +1242,12 @@ start_check() {  # start_check DIR -> 0; 1 = it doesn't start here; 3 = its own 
 
 # Tell the Alfred team that an update failed here (src/lib/problem-report.ts says what goes: the step, the versions,
 # macOS, chip and node, and the error's kind, code and place in Alfred's code; never its words). Owner, 17 Dec 2026: "if
-# something breaks, then they should tell us, and we can auto fix it". Off with the weekly count. Only a real install
-# sends: a sandbox has an address only when its test gives one (a file).
+# something breaks, then they should tell us, and we can auto fix it". Always on (20 Dec 2026: "all three cannot be
+# turned off"). Only a real install sends: a sandbox has an address only when its test gives one (a file).
 problem() {  # problem STEP FROM TO VERSION-FOLDER LOG[@FROM[-TO]]...
   local url= script=$ROOT/scripts/problem-report.ts
   if [[ -n ${(P)SANDBOX_VAR} ]]; then url=${(P)PROBLEM_VAR}; else url=$(jval problemReports $ROOT/product.json); fi
   [[ -n $url && -f $script ]] || return 0
-  if [[ $NO_COUNT == 1 || $CLAUDE_WA_NO_COUNT == 1 || $DO_NOT_TRACK == 1 ]]; then log "problem report: not sent (off by a setting)"; return 0; fi
   $NODE $script --url $url --state $STATE --step $1 --from $2 --to $3 --root $4 ${${@[5,-1]}/#/--log=} >>$LOG 2>&1
 }
 logpos() { stat -f %z $1 2>/dev/null || print 0 }   # where a log ends now: a report reads only what came after
@@ -1237,7 +1256,7 @@ logpos() { stat -f %z $1 2>/dev/null || print 0 }   # where a log ends now: a re
 # btw. how do we actually debug this? how can other devices send us anon errors?"). The same fixed shape as any problem
 # report (src/lib/problem-report.ts): step "setup", the step it stopped at as a fixed word (SETUP_AT, set as the setup
 # goes), this version, macOS, chip and node ("" before node is there); never anything of the person's. Plain curl, so it
-# works before node is there. Once per version and step; off with the weekly count. Only from after the welcome, which
+# works before node is there. Once per version and step; always on. Only from after the welcome, which
 # says it (SETUP.md's lines say it before an agent runs the setup). Only an installed copy sends: a sandbox writes it to
 # the file its test gives.
 SETUP_AT=
@@ -1249,9 +1268,6 @@ setup_report() {  # setup_report CODE
   elif [[ $ROOT == $APP/versions/* ]]; then url=$(jval problemReports $ROOT/product.json)
   else return 0; fi
   [[ -n $url ]] || return 0
-  if [[ $NO_COUNT == 1 || $CLAUDE_WA_NO_COUNT == 1 || $DO_NOT_TRACK == 1 || $(readf $STATE/weekly-count.json) == *'"off":'[[:space:]]#true* ]]; then
-    log "setup report: not sent (off)"; return 0
-  fi
   [[ -d $STATE ]] && mark=$STATE/.setup-report-$VERSION-$code   # once per version and step
   [[ -n $mark && -e $mark ]] && return 0
   local macos=${(P)MACOS_VAR:-$(sw_vers -productVersion 2>/dev/null)} chip=$(uname -m) nv=
@@ -1512,7 +1528,8 @@ cmd_uninstall() {
   local unlinked=0
   if [[ -s $STATE/session/creds.json ]]; then
     # the bridge stops first; then one short connection with the saved login tells WhatsApp to drop this laptop
-    launchctl bootout $DOMAIN/$LABEL_PREFIX.session 2>/dev/null; launchctl bootout $DOMAIN/$LABEL_PREFIX.bridge 2>/dev/null; sleep 1
+    launchctl bootout $DOMAIN/$LABEL_PREFIX.session 2>/dev/null; launchctl bootout $DOMAIN/$LABEL_PREFIX.bridge 2>/dev/null
+    gone $LABEL_PREFIX.bridge; sleep 1
     CLAUDE_WA_CONFIG=$CONF CLAUDE_WA_STATE=$STATE $NODE $APP/current/src/bridge.ts --unlink 2>>$LOG | grep -q '^UNLINKED' && unlinked=1
   else unlinked=2; fi
   (( unlinked == 1 )) && ok "WhatsApp unlinked" "this laptop is gone from Linked devices"
@@ -1590,6 +1607,7 @@ cmd_again() {
 cmd_link() {
   # link WhatsApp again = a new code: the old link is logged out first (so the phone keeps no stale entry), then gone
   load_conf; launchctl bootout $DOMAIN/$LABEL_PREFIX.bridge 2>/dev/null
+  gone $LABEL_PREFIX.bridge || log "link: the bridge was still running after 10 s"   # never two holders of one login
   if [[ -s $STATE/session/creds.json ]]; then
     CLAUDE_WA_CONFIG=$CONF CLAUDE_WA_STATE=$STATE $NODE $APP/current/src/bridge.ts --unlink >>$LOG 2>&1
     rm -rf $STATE/session

@@ -71,13 +71,15 @@ import { type Addon, AddonError, type AddonState, NAME_RE, addonsDirFor, firstDu
 import { classify } from './lib/approval.ts'
 import { keepAskingForWaiting } from './lib/offline-catchup.ts'
 import { pickWaVersion } from './lib/wa-version.ts'
+import { AuthLost, type AuthStore, openAuthState } from './lib/auth-state.ts'
+import { logoutCode } from './lib/logout-code.ts'
 import { ASK_ANSWER_MS, ASK_NO, BROWSER_OFF, type BrowserControl, COPYING, GETTING_READY, browserAskLine, browserWords, forgotText, importFrom, importedText, readAsk, saysNo, scriptBrowser, writeAsk } from './lib/browser-control.ts'
 import { signInUrl } from './lib/agent-chrome.ts'
 import { APPROVED_MS, EMAIL_MARK, EMAIL_NO, EMAIL_TAG, EmailError, REPORT_MS, SHOWN_MS, type ActionCheck, type Check, type EmailCheck, actionMismatch, approvedInput, buildAction, buildCheck, clean, doneText, isAction, isGmailSend, logEmail, mismatch, notDoneText, notSentText, readChecks, renderAction, renderEmail, sendArgs, sentText, summaryOfAction, summaryOfEmail, unknownText, writeChecks } from './lib/email.ts'
 import { type ConnectControl, OTHER_MAIL, OUTLOOK_NOTE, type Service, SERVICES, bumpConnectStamp, connectedText, connectorName, linkText, loginKind, notConnectedText, notKeptText, pageText, realConnect, serviceNamed, tokenText } from './lib/connect.ts'
 import { ALREADY as VAULT_ALREADY, BUSY as VAULT_BUSY, INSTALL_CALLED_OFF as VAULT_INSTALL_CALLED_OFF, LOCK_FAILED as VAULT_LOCK_FAILED, NONE as VAULT_NONE, LOCKED_TEXT as VAULT_LOCKED, NOT_ADMIN as VAULT_NOT_ADMIN, NOT_FINISHED as VAULT_NOT_FINISHED, NOT_INSTALLED as VAULT_NOT_INSTALLED, OFFER_CODE_LINE, OPEN_NOW as VAULT_OPEN_NOW, OPENING as VAULT_OPENING, REMOVED as VAULT_REMOVED, REMOVE_WHEN_BACK as VAULT_REMOVE_WHEN_BACK, REMOVING as VAULT_REMOVING, VAULT_OFF, VAULT_TAG, WHEN_BACK as VAULT_WHEN_BACK, type VaultControl, type VaultOffer, VaultRefused, declinedText, installedText, isMailSite, isMoneySite, logUse, moneyRefusal, notFitText, offerLine, offeredLately, readVaultOffer, realVault, replyText as vaultReplyText, siteOf, useVault, vaultWords, writeVaultOffer } from './lib/vault.ts'
 import { NO_APPS_ON_SIGNIN, appOffText, appOnText, appUnknownText, appsListText, appsWords, choose as chooseApp, findApp, firstAppsText, newAppsText, personal as personalApp, readLast as readAppsLast, readTold, shownRows as appRows, writeTold } from './lib/apps.ts'
-import { AWAKE_OFF, AWAKE_ON, AWAY_FOR_LOGINS, KEEP_AWAKE_FILE, KeepAwake, WHATSAPP_APP, atMac, awakeWords, loggedOutNote, notifyMac, openWhatsAppOnce, readSwitch, writeSwitch } from './lib/mac.ts'
+import { AWAKE_OFF, AWAKE_ON, AWAY_FOR_LOGINS, KEEP_AWAKE_FILE, KeepAwake, WHATSAPP_APP, atMac, awakeWords, linkLostNote, loggedOutNote, notifyMac, openWhatsAppOnce, readSwitch, writeSwitch } from './lib/mac.ts'
 import { VOICE_NOT_READY, VOICE_READY, transcribe, voiceReady } from './lib/transcribe.ts'
 import { type BlockedKind, type BridgeSpell, blockedLine, readSpell, stillLine, writeSpell } from './lib/claude-blocked.ts'
 import { LAPTOP_TAG, LaptopAsks, askAnswer, closedText, laptopWords, notNowText, openText } from './lib/laptop-asks.ts'
@@ -92,6 +94,13 @@ export const DEFAULT_PORT = PORT
 export const SELF_PREFIX = process.env.CLAUDE_WA_PREFIX ?? '⚛️ '
 const MAX_CHUNK = 4000
 const SEND_TIMEOUT_MS = 60_000
+/** a WhatsApp link up this long counts as up: only then does the reconnect backoff start again from 1 s */
+export const STABLE_LINK_MS = 60_000
+/** the first wait after another client took over the login (440); it doubles each time, up to an hour */
+export const REPLACED_WAIT_MS = 300_000
+/** how long a stop gives each part of the WhatsApp link's ending (launchd kills the bridge 5 s after asking it to stop) */
+const STOP_LINK_MS = 1000
+const STOP_AUTH_MS = 2000
 /** a Claude Code hook's request older than this when the bridge gets to it is not acted on (the hook has given up) */
 const TERMINAL_FRESH_MS = 5_000
 /** `message --earlier-yes`: his answer can be used for this long (a long turn of work can sit between his message and it) */
@@ -431,6 +440,15 @@ export type BridgeDeps = {
   keepAwake?: { sync(): boolean } | null
   /** create a connected-or-connecting WhatsApp socket */
   makeSocket: () => Promise<SockLike>
+  /**
+   * Waits for the saved login's writes started so far, at most `ms` (src/lib/auth-state.ts): a stop finishes them before
+   * the process ends. Left out = nothing to wait for (stand-ins, tests).
+   */
+  flushAuth?: (ms: number) => Promise<boolean>
+  /** this bridge's version, for "logged out right after an update" (src/lib/logout-code.ts). Left out = CODE_VERSION. */
+  version?: string
+  /** ms when this Mac was last linked (the link step's <state>/linked-at), or null. Left out = read from the state folder. */
+  linkedAt?: () => number | null
   /** download the media of an inbound message */
   downloadMedia?: (raw: any, sock: SockLike | null) => Promise<Buffer>
   history?: History | null
@@ -613,6 +631,21 @@ export class Bridge {
   /** ids of messages he sent to an AI bot (Muse, Meta AI): never his asks to Alfred */
   private botSends = new BotSends(() => this.now())
   private backoffMs = 1000
+  /** ms; when the current link opened (null = not open): the backoff starts again only after a link that stayed up */
+  private openedAt: number | null = null
+  /** ms of each connection attempt in the last hour, and of each 440 (another client took over the login) in 6 hours */
+  private attempts: number[] = []
+  private replaced: number[] = []
+  /** ms; the last connection attempt (the watchdog leaves a link alone while the bridge is still trying) */
+  lastAttemptAt: number | null = null
+  /** the WhatsApp Web build the current connection says it is (real sockets only) */
+  private tryVersion: string | null = null
+  /** why it is logged out, as a fixed word for the report (src/lib/logout-code.ts); null while it isn't */
+  logoutCode: string | null = null
+  /** logged out already when this bridge started (an older logout) */
+  private carriedLogout = false
+  /** the bridge before this one: its version and whether it finished writing the login before it ended */
+  private prevRun: { version: string; clean: boolean } | null = null
   private staleSkipped = 0
   private staleTimer: NodeJS.Timeout | null = null
   private reconnectTimer: NodeJS.Timeout | null = null
@@ -661,6 +694,7 @@ export class Bridge {
     if (!this.on('history')) this.d.history = null
     mkdirSync(join(d.stateDir, 'media'), { recursive: true })
     this.store = new Store(join(d.stateDir, 'bridge.sqlite3'))
+    this.noteRun()
     this.refs = new Refs(this.store.db)
     this.board = new Board(this.store.db)
     this.spell = readSpell(d.stateDir)
@@ -2448,12 +2482,13 @@ export class Bridge {
     return u
   }
 
-  /** His whole message: "update yourself", "stop counting me", "count me again". True = handled here, no model. */
+  /** His whole message: "update yourself", or "stop counting me" / "count me again" (answered: it can't be turned off,
+   *  the owner, 20 Dec 2026). True = handled here, no model. */
   private async onUpkeepWords(ev: InboundEvent, text: string): Promise<boolean> {
     if (ev.extracted.quoted) return false // a quote-reply answers something else
     const cw = countWords(text)
     if (cw) {
-      await this.sendSelf(this.upkeep.count.setCounted(cw === 'on'), undefined, 'msg', true, 'notice').catch(() => {})
+      await this.sendSelf(this.upkeep.count.askedToSwitch(cw), undefined, 'msg', true, 'notice').catch(() => {})
       return this.consume(ev, 'weekly-count')
     }
     if (!this.d.upkeep || !isUpdateAsk(text)) return false
@@ -2546,7 +2581,7 @@ export class Bridge {
     if (await this.onLaptopWords(ev, text, prevAt)) return true
     // his rules ("send without asking", "rules"), his yes to the bridge's question about a change, "use the new X"
     if (await this.onChoiceWords(ev, text, prevAt)) return true
-    // "update yourself", "stop counting me", "count me again" (src/lib/upkeep.ts)
+    // "update yourself"; "stop counting me" / "count me again" get the always-on line (src/lib/upkeep.ts)
     if (await this.onUpkeepWords(ev, text)) return true
     // keep this Mac awake while it is plugged in (no password; the bridge holds it), or let it sleep again
     const aw = awakeWords(text)
@@ -2696,10 +2731,67 @@ export class Bridge {
   }
 
   // ---- connection -------------------------------------------------------
+  /**
+   * The bridge before this one (meta bridge_run): its version, and whether it finished writing the login before it ended.
+   * This one is noted as running, not yet finished; stop() marks it finished once the login's writes are done.
+   */
+  private noteRun(): void {
+    try {
+      const r = JSON.parse(this.store.getMeta('bridge_run') || 'null')
+      if (r && typeof r.version === 'string') this.prevRun = { version: r.version, clean: r.clean === true }
+    } catch { /* none yet */ }
+    // a logout from before is carried over, unless this Mac was linked again since (the link step writes linked-at; the
+    // bridge only clears the logout once a link opens, and a new link refused at its first login is the case to see)
+    const lo = this.store.getMeta('logged_out_at')
+    const linked = this.d.linkedAt ? this.d.linkedAt() : linkedAtFrom(this.d.stateDir)
+    if (lo && linked != null && linked > Date.parse(lo)) {
+      for (const k of ['logged_out_at', 'logout_code', 'logout_version', 'logout_notified']) this.store.setMeta(k, '')
+    }
+    this.carriedLogout = !!this.store.getMeta('logged_out_at')
+    this.store.setMeta('bridge_run', JSON.stringify({ version: this.version, startedAt: new Date(this.now()).toISOString(), clean: false }))
+  }
+
+  private get version(): string { return this.d.version ?? CODE_VERSION }
+
+  private lastHour(list: number[], ms = 3600_000): number[] {
+    const now = this.now()
+    return list.filter(t => now - t < ms)
+  }
+
+  /** No saved login at all: never linked on this Mac, or its login folder is gone. */
+  noLogin(): void {
+    this.status = 'logged_out'
+    this.logoutCode = this.store.getMeta('first_connected_at') ? 'AUTH_MISSING' : 'NEVER_LINKED'
+    log('not_linked', { code: this.logoutCode })
+  }
+
   async connect(): Promise<void> {
     this.status = this.status === 'starting' ? 'connecting' : 'reconnecting'
-    const sock = await this.d.makeSocket()
+    const at = this.now()
+    this.lastAttemptAt = at
+    this.attempts = [...this.lastHour(this.attempts), at]
+    this.openedAt = null
+    let sock: SockLike
+    try {
+      sock = await this.d.makeSocket()
+    } catch (e) {
+      // the saved login can't be used (unreadable, or no linked account in it): never a new identity, never a code shown
+      // here; it needs linking again, like a logout (src/lib/auth-state.ts)
+      if (e instanceof AuthLost) {
+        this.status = 'logged_out'
+        // a login with no account in it on a Mac that never connected is a link started and never scanned, not a loss
+        const never = e.why === 'not_linked' && !this.store.getMeta('first_connected_at')
+        this.logoutCode = never ? 'NEVER_LINKED' : e.why === 'unreadable' ? 'AUTH_UNREADABLE' : 'AUTH_NOT_LINKED'
+        log('auth_lost', { why: e.why, code: this.logoutCode })
+        if (!never) this.notifyLogout(linkLostNote(PRODUCT.title)) // the next step: link again (before: a silent new identity, nobody told)
+        return
+      }
+      throw e
+    }
+    // stopped while this socket was being made: it is ended here, never left holding the login after the stop's flush
+    if (this.status === 'stopped') { void Promise.resolve(sock.end?.(undefined)).catch(() => {}); return }
     this.sock = sock
+    this.tryVersion = typeof (sock as any).waVersion === 'string' ? (sock as any).waVersion : null
     sock.ev.on('connection.update', (u: any) => this.onConnection(sock, u))
     // before messages.upsert: what he sends to an AI bot (Muse, Meta AI) is filed under his own chat by the library
     if (!watchBotSends(sock.ws, this.botSends)) log('bot_watch_missing', {})
@@ -2709,51 +2801,133 @@ export class Bridge {
     if (sock.user?.id) this.me = meFromSockUser(sock.user)
   }
 
+  /**
+   * The watchdog's repair for a link that stopped trying (src/lib/watchdog.ts): reconnect in place, in this process,
+   * instead of a whole restart (a fresh process is one more login for WhatsApp and can cut the login's writes off).
+   */
+  reconnectNow(why: string): { ok: boolean; did: string } {
+    if (this.status === 'connected' || this.status === 'logged_out' || this.status === 'stopped') return { ok: false, did: `nothing: ${this.status}` }
+    this.backoffMs = 1000
+    log('reconnect_in_place', { why: why.slice(0, 80), status: this.status })
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+      this.connect().catch(e => {
+        log('reconnect_failed', { error: String(e?.message ?? e) })
+        this.onConnection(this.sock!, { connection: 'close', lastDisconnect: { error: { output: { statusCode: 0 } } } })
+      })
+      return { ok: true, did: 'connecting now' }
+    }
+    if (this.sock?.end) {
+      // its close reconnects (after the backoff, now 1 s)
+      void Promise.resolve(this.sock.end(new Error('watchdog: reconnect in place'))).catch(() => {})
+      return { ok: true, did: 'ended the stuck connection' }
+    }
+    return { ok: false, did: 'nothing: no connection' }
+  }
+
   private onConnection(sock: SockLike, u: any): void {
     if (sock !== this.sock) return
     if (u.connection === 'open') {
       this.me = meFromSockUser(sock.user)
       this.status = 'connected'
-      this.backoffMs = 1000
+      this.openedAt = this.now()
       if (!this.store.getMeta('first_connected_at')) this.store.setMeta('first_connected_at', String(Math.floor(this.now() / 1000)))
       this.store.setMeta('logged_out_at', '')
       this.store.setMeta('logout_notified', '')
-      log('connected', { me: this.me ? redact(this.selfJid!) : null })
+      this.store.setMeta('logout_code', '')
+      this.logoutCode = null
+      this.carriedLogout = false
+      if (this.tryVersion) this.store.setMeta('wa_version_open', this.tryVersion)
+      log('connected', { me: this.me ? redact(this.selfJid!) : null, ...(this.tryVersion ? { waVersion: this.tryVersion } : {}) })
       this.reportStuckDrafts()
       void this.flushKeptReplies()
       void this.tellVoiceReady()
       void this.tellWhatsNew().then(() => this.tellKept()).then(() => { this.tellAllOnLate(); this.resumeVaultInstall(); return this.tellAddonSkips() })
     } else if (u.connection === 'close') {
-      const code = u.lastDisconnect?.error?.output?.statusCode ?? u.lastDisconnect?.error?.statusCode
+      const err = u.lastDisconnect?.error
+      const code = err?.output?.statusCode ?? err?.statusCode
       this.lastDisconnectCode = typeof code === 'number' ? code : null
+      const wasOpen = this.openedAt != null
+      // A link that opened and dropped at once is not a fresh start: the backoff grows until a link stays up a minute
+      // (20 Dec 2026: it went back to 1 s on every open, so a link WhatsApp closed right after each login was tried
+      // again every second or two, all day: many fresh logins, the pattern of a client that misbehaves).
+      if (wasOpen && this.now() - this.openedAt! >= STABLE_LINK_MS) this.backoffMs = 1000
+      this.openedAt = null
       if (code === 401) {
         // Logged out from the phone. Retrying can't fix this; an earlier bot looped
         // ~1,600 times here. Stay up, report it, wait for a re-pair.
         this.status = 'logged_out'
-        // WhatsApp can't carry this news any more (her phone unused for 14 days, or this Mac removed under Linked
-        // devices): one notification on the Mac, once per logout, with the next step
-        // (noted only once it showed: a failed one is tried again when the bridge next meets the logout, at its restart)
-        if (!this.store.getMeta('logout_notified') && this.d.notifyMac && !this.notifyingLogout) {
-          this.notifyingLogout = true
-          void this.d.notifyMac(PRODUCT.title, loggedOutNote(PRODUCT.title)).then(ok => { log('logged_out_notified', { ok }); if (ok) this.store.setMeta('logout_notified', new Date(this.now()).toISOString()) }).finally(() => { this.notifyingLogout = false })
-        }
-        this.store.setMeta('logged_out_at', new Date(this.now()).toISOString())
-        log('logged_out', {})
+        this.noteLogout(wasOpen, err)
+        this.notifyLogout()
         return
       }
       if (this.status === 'stopped' || !this.d.reconnect) return
-      // 440 = another client took over this login; hammering makes it worse.
-      const wait = code === 515 ? 500 : code === 440 ? 300_000 : this.backoffMs
-      this.backoffMs = Math.min(this.backoffMs * 2, 60_000)
+      let wait: number
+      if (code === 440) {
+        // 440 = another client took over this login. Baileys' own advice is never to reconnect: two copies of one login
+        // taking it from each other every few minutes is the worst thing for its keys. Waits 5, 10, 20, 40, then 60 min.
+        this.replaced = [...this.lastHour(this.replaced, 6 * 3600_000), this.now()]
+        wait = Math.min(REPLACED_WAIT_MS * 2 ** (this.replaced.length - 1), 3600_000)
+      } else {
+        wait = code === 515 ? 500 : this.backoffMs
+        this.backoffMs = Math.min(this.backoffMs * 2, 60_000)
+      }
       this.status = 'reconnecting'
-      log('disconnected', { code, retryInMs: wait })
+      log('disconnected', { code, retryInMs: wait, wasOpen })
       this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null
         this.connect().catch(e => {
           log('reconnect_failed', { error: String(e?.message ?? e) })
           this.onConnection(this.sock!, { connection: 'close', lastDisconnect: { error: { output: { statusCode: 0 } } } })
         })
       }, wait)
     }
+  }
+
+  /**
+   * WhatsApp can't carry this news any more (her phone unused for 14 days, this Mac removed under Linked devices, or its
+   * saved login lost): one notification on the Mac, once per logout, with the next step (noted only once it showed: a
+   * failed one is tried again when the bridge next meets the logout, at its restart).
+   */
+  private notifyLogout(text = loggedOutNote(PRODUCT.title)): void {
+    if (this.store.getMeta('logout_notified') || !this.d.notifyMac || this.notifyingLogout) return
+    this.notifyingLogout = true
+    void this.d.notifyMac(PRODUCT.title, text).then(ok => { log('logged_out_notified', { ok }); if (ok) this.store.setMeta('logout_notified', new Date(this.now()).toISOString()) }).finally(() => { this.notifyingLogout = false })
+  }
+
+  /** A 401: which kind, as a fixed word for the report (src/lib/logout-code.ts), with the details in bridge.log only. */
+  private noteLogout(wasOpen: boolean, err: any): void {
+    const now = this.now()
+    const linked = this.d.linkedAt ? this.d.linkedAt() : linkedAtFrom(this.d.stateDir)
+    const ctx = {
+      carriedOver: this.carriedLogout,
+      beforeOpen: !wasOpen,
+      linkAgeMs: linked == null ? null : now - linked,
+      processAgeMs: Date.now() - this.startedAt, // the process's own clock (startedAt is wall time)
+      prevRun: this.prevRun,
+      version: this.version,
+      replacedLastHour: this.lastHour(this.replaced).length,
+      attemptsLastHour: this.lastHour(this.attempts).length,
+      webVersionChanged: !!(this.tryVersion && this.store.getMeta('wa_version_open') && this.tryVersion !== this.store.getMeta('wa_version_open')),
+    }
+    let code = logoutCode(ctx)
+    // the same logout met again by a later bridge of this version keeps its first word (one report, not two)
+    const kept = this.store.getMeta('logout_code')
+    if (ctx.carriedOver && kept && this.store.getMeta('logout_version') === this.version) code = kept
+    this.logoutCode = code
+    if (!ctx.carriedOver) {
+      this.store.setMeta('logged_out_at', new Date(now).toISOString())
+      this.store.setMeta('logout_code', code)
+      this.store.setMeta('logout_version', this.version)
+    } else if (!this.store.getMeta('logged_out_at')) this.store.setMeta('logged_out_at', new Date(now).toISOString())
+    // what WhatsApp said, as Baileys passes it on: a stream error's tag and type (conflict/device_removed), or a failure
+    const data = err?.data
+    const said = data?.tag ? `${String(data.tag).slice(0, 20)}${data.attrs?.type ? `/${String(data.attrs.type).slice(0, 30)}` : ''}`
+      : data?.reason ? `failure/${String(data.reason).slice(0, 10)}` : String(err?.message ?? '').slice(0, 40)
+    log('logged_out', { code, said, linkAgeS: ctx.linkAgeMs == null ? null : Math.round(ctx.linkAgeMs / 1000), processAgeS: Math.round(ctx.processAgeMs / 1000),
+      prevRun: this.prevRun, attemptsLastHour: ctx.attemptsLastHour, replacedLastHour: ctx.replacedLastHour,
+      waVersion: this.tryVersion, waVersionOpened: this.store.getMeta('wa_version_open') || null })
   }
 
   // ---- inbound ------------------------------------------------------------
@@ -6954,6 +7128,11 @@ export class Bridge {
           loggedOutAt: this.store.getMeta('logged_out_at') || null,
           sendTimeoutsInARow: this.sendTimeoutsInARow, lastStall: this.lastStall,
           lastDisconnectCode: this.lastDisconnectCode, draftSending: this.store.stuckSending().length > 0,
+          // the link's own reconnecting (the watchdog leaves it alone while it tries), why it is logged out, and how
+          // often another client took this login (src/lib/logout-code.ts, src/lib/watchdog.ts)
+          logoutCode: this.status === 'logged_out' ? this.logoutCode : null,
+          lastAttemptAt: this.lastAttemptAt, attemptsLastHour: this.lastHour(this.attempts).length,
+          replacedLastHour: this.lastHour(this.replaced).length,
           sendRunningForMs: this.sendStartedAt == null ? 0 : Date.now() - this.sendStartedAt,
           ...lastActivity(this.store.db), // ms; the session keeper's idle rollover reads the same tables
           lastHisMessageAt: q.lastHisMessageAt, lastReplyAt: q.lastReplyAt, unanswered: q.unanswered.length,
@@ -6986,6 +7165,8 @@ export class Bridge {
         await this.sendSelf(`Claude Code on your Mac is showing a question I can't answer myself: "${q}". Messages may wait while it's up. At your Mac, open the Claude app and say: answer ${PRODUCT.title}'s Claude Code question.`, undefined, 'msg', true, 'notice')
         return json(res, 200, { told: true })
       }
+      case 'POST /reconnect': // the watchdog: a link that stopped trying is reconnected in place (src/lib/watchdog.ts)
+        return json(res, 200, this.reconnectNow(String(body.why ?? 'asked')))
       case 'POST /recovered':
         return json(res, 200, await this.recovered({
           upToSeq: body.upToSeq == null ? null : Number(body.upToSeq), reason: String(body.reason ?? 'restarted'),
@@ -7389,8 +7570,20 @@ export class Bridge {
     if (this.emailReportTimer) clearTimeout(this.emailReportTimer)
     this.stopBackstop()
     this.upkeep.stop()
-    await this.flushA2ALines().catch(() => {}) // what may go now goes; the rest stays on disk for the next start
-    await this.gateway?.close().catch(() => {})
+    // What may go now goes (the rest stays on disk for the next start), but never past a second: launchd kills the
+    // bridge 5 s after asking it to stop, and the WhatsApp link's ending below must fit in that.
+    await within(this.flushA2ALines().catch(() => []), STOP_LINK_MS)
+    // The WhatsApp link ends, then the saved login's last writes finish (src/lib/auth-state.ts), before anything else:
+    // a stop that cut them off could leave this Mac with keys that no longer match what WhatsApp holds for it (20 Dec
+    // 2026). Before, the link's end was not waited for and the process ended right after.
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
+    await within(Promise.resolve(this.sock?.end?.(undefined)).catch(() => {}), STOP_LINK_MS)
+    const written = this.d.flushAuth ? await this.d.flushAuth(STOP_AUTH_MS).catch(() => false) : true
+    if (!written) log('auth_not_flushed', {})
+    try {
+      this.store.setMeta('bridge_run', JSON.stringify({ version: this.version, stoppedAt: new Date(this.now()).toISOString(), clean: written }))
+    } catch { /* best effort */ }
+    await within(this.gateway?.close().catch(() => {}) ?? Promise.resolve(), STOP_LINK_MS)
     this.gateway = null
     if (this.pumpTimer) clearTimeout(this.pumpTimer)
     if (this.slowTimer) clearTimeout(this.slowTimer)
@@ -7398,12 +7591,18 @@ export class Bridge {
     try { this.d.dispose?.() } catch { /* best effort */ }
     for (const w of this.waiters) w.resolve()
     this.waiters = []
-    this.sock?.end?.(undefined)
     await new Promise<void>(r => (this.server ? this.server.close(() => r()) : r()))
     this.server?.closeAllConnections?.()
     this.d.history?.close()
     this.store.close()
   }
+}
+
+/** Waits for `p`, at most `ms` (a stop never hangs on one part). */
+async function within(p: Promise<unknown>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined
+  await Promise.race([p, new Promise(r => { timer = setTimeout(r, ms) })])
+  if (timer) clearTimeout(timer)
 }
 
 type Burst = { ids: number[]; keys: any[]; pieces: any[]; busy: boolean; unsent: boolean; wallAt: number; timer: NodeJS.Timeout | null }
@@ -7627,19 +7826,45 @@ export function loadOrCreateToken(stateDir: string, name = 'token'): string {
 
 // ---------------------------------------------------------------------------
 // Real Baileys wiring
-async function realSocketFactory(sessionDir: string, onQr?: (qr: string) => void) {
-  const baileys: any = await import('@whiskeysockets/baileys')
+
+/** The WhatsApp link's sockets and the one saved login they share (src/lib/auth-state.ts). */
+export type WaLink = {
+  make: () => Promise<SockLike>
+  /** waits for the login's writes started so far, at most `ms`: true when none is left */
+  flush: (ms?: number) => Promise<boolean>
+  /** ms of the login's last write (0 = none yet) */
+  lastWriteAt: () => number
+  /** forget the login read so far (the link step starting over with a fresh one) */
+  reset: () => void
+}
+
+/**
+ * One saved login per process, read once and kept across reconnects (Baileys' own advice: "create a new socket with the
+ * same auth state"): a reconnect never reads creds.json back while the last socket's write of it may still be going.
+ * `requireLinked`: the bridge never shows a code; a login that holds no linked account, or can't be read, is AuthLost
+ * (src/lib/auth-state.ts), never a brand-new identity. `lib`: Baileys itself, or a test's stand-in (no WhatsApp).
+ */
+export async function realWhatsApp(sessionDir: string, opts: { onQr?: (qr: string) => void; requireLinked?: boolean; lib?: any } = {}): Promise<WaLink> {
+  const baileys: any = opts.lib ?? await import('@whiskeysockets/baileys')
   const makeWASocket = baileys.default ?? baileys.makeWASocket
   const pino = (await import('pino')).default
   const logger = pino({ level: 'silent' })
-  return async (): Promise<SockLike> => {
-    const { state, saveCreds } = await baileys.useMultiFileAuthState(sessionDir)
+  const lib = { initAuthCreds: baileys.initAuthCreds, BufferJSON: baileys.BufferJSON, proto: baileys.proto }
+  let auth: AuthStore | null = null
+  let keys: any = null
+  const make = async (): Promise<SockLike> => {
+    if (!auth) {
+      auth = await openAuthState(sessionDir, lib, { allowFresh: !opts.requireLinked })
+      if (auth.fromBackup) log('auth_restored', { from: 'creds.json.bak' })
+      keys = baileys.makeCacheableSignalKeyStore(auth.state.keys, logger)
+    }
+    if (opts.requireLinked && !auth.state.creds?.me?.id) throw new AuthLost('not_linked')
     // WhatsApp refuses an out-of-date client version with code 405 (1 Dec 2026: the Baileys repo's
     // number fell behind and the owner's link stayed down for 4.5 hours). Ask WhatsApp Web itself first;
     // the Baileys repo is only the fallback, then the library default.
     const version = await pickWaVersion(baileys)
     const sock = makeWASocket({
-      auth: { creds: state.creds, keys: baileys.makeCacheableSignalKeyStore(state.keys, logger) },
+      auth: { creds: auth.state.creds, keys },
       ...(version ? { version } : {}), // an explicit undefined would wipe out the library default
       logger,
       browser: baileys.Browsers.macOS(PRODUCT.title),
@@ -7648,10 +7873,18 @@ async function realSocketFactory(sessionDir: string, onQr?: (qr: string) => void
       generateHighQualityLinkPreview: false,
       getMessage: async () => undefined,
     })
-    sock.ev.on('creds.update', saveCreds)
+    sock.ev.on('creds.update', auth.saveCreds)
+    // the WhatsApp Web build this connection says it is (a logout right after it changed is reported: logout-code.ts)
+    if (Array.isArray(version)) (sock as any).waVersion = version.join('.')
     keepAskingForWaiting(sock, log)
-    if (onQr) sock.ev.on('connection.update', (u: any) => { if (u.qr) onQr(u.qr) })
+    if (opts.onQr) sock.ev.on('connection.update', (u: any) => { if (u.qr) opts.onQr!(u.qr) })
     return sock as SockLike
+  }
+  return {
+    make,
+    flush: async (ms = 3000) => (auth ? auth.flush(ms) : true),
+    lastWriteAt: () => auth?.lastWriteAt() ?? 0,
+    reset: () => { auth = null; keys = null },
   }
 }
 
@@ -7801,47 +8034,149 @@ async function pair(stateDir: string, terminal = false): Promise<void> {
   const write = (s: Parameters<typeof pairPage>[0]) => writeFileSync(page, pairPage(s), { mode: 0o600 })
   write({})
   if (!terminal) process.stdout.write(`PAIR_PAGE ${page}\n`)
-  const make = await realSocketFactory(sessionDir, async qr => {
+  const link = await realWhatsApp(sessionDir, { onQr: async qr => {
     write({ qrDataUrl: await QR.toDataURL(qr, { width: 360, margin: 2 }) })
     if (terminal) { if (!await drawQr(qr, 'Link WhatsApp')) process.exit(3) }
     else process.stdout.write('QR_READY\n')
+  } })
+  const step = linkStep({
+    link, sessionDir,
+    linked: () => {
+      write({ linked: true })
+      writeFileSync(join(stateDir, WELCOME_DUE), new Date().toISOString() + '\n')
+      writeFileSync(join(stateDir, LINKED_AT), new Date().toISOString() + '\n', { mode: 0o600 })
+      if (!terminal) process.stdout.write('LINKED\n')
+      else process.stdout.write(`\n\n  Linked. Finishing the first sync with WhatsApp (a few seconds)…\n`)
+    },
+    failed: why => { write({ failed: why }); process.stdout.write('PAIR_FAILED logged out\n') },
+    exit: code => process.exit(code),
   })
+  // Ending, for any reason (settled, Ctrl-C, the setup's stop once LINKED shows): the link closed, then the new login's
+  // writes finished, never cut off (20 Dec 2026: a new link's first seconds write the most: its 812 pre-keys, the
+  // phone's first messages and keys). Before, this process ended 4 s after linking, or at once when the setup stopped it.
+  process.on('SIGTERM', () => void step.stop(step.isLinked() ? 0 : 143))
+  process.on('SIGINT', () => void step.stop(step.isLinked() ? 0 : 130))
+  await step.start()
+}
+
+/**
+ * The link step's connection, apart from the process around it (so it is tested with a stand-in WhatsApp).
+ *  - Before it opens: a saved login WhatsApp logged out (401) is started over once, in an empty folder, with a new code.
+ *  - Once it has opened (LINKED said), it never starts over: a 401 then is a failed link (PAIR_FAILED, exit 2), never a
+ *    wiped login behind a "linked" the setup believes. The login is kept: the bridge meets the same 401 and reports it as
+ *    a logout right after a link (fresh review, 21 Dec 2026: after LINKED the step now waits up to 30 s for its first
+ *    sync, and a logout in that window used to wipe the new login, start a new code, and still end with success).
+ *  - Once it is ending, nothing connects again: a retry still waiting is cancelled, and a socket made meanwhile is ended
+ *    at once, so no new connection opens on the login while the process finishes its writes and exits.
+ */
+export function linkStep(o: {
+  link: Pick<WaLink, 'make' | 'flush' | 'reset' | 'lastWriteAt'>
+  sessionDir: string
+  linked: () => void
+  failed: (why: string) => void
+  exit: (code: number) => void
+  settle?: (lastWriteAt: () => number) => Promise<unknown>
+  retryMs?: number
+}): { start: () => Promise<void>; stop: (code: number) => Promise<void>; isLinked: () => boolean } {
   let fresh = false // a saved login the phone logged out (401): start over once with a new code
+  let sock: any = null
+  let linked = false
+  let ending = false
+  let retry: NodeJS.Timeout | null = null
+  const finish = linkFinisher({
+    end: () => {
+      ending = true
+      if (retry) { clearTimeout(retry); retry = null }
+      return sock?.end?.(undefined)
+    },
+    flush: ms => o.link.flush(ms),
+    exit: o.exit,
+  })
   const run = async (): Promise<void> => {
-    const sock = await make()
-    sock.ev.on('connection.update', async (u: any) => {
+    if (ending) return
+    const s = await o.link.make()
+    if (ending) { void Promise.resolve(s?.end?.(undefined)).catch(() => {}); return } // the step ended while it was made
+    sock = s
+    s.ev.on('connection.update', async (u: any) => {
+      if (s !== sock || ending) return
       if (u.connection === 'open') {
-        write({ linked: true })
-        writeFileSync(join(stateDir, WELCOME_DUE), new Date().toISOString() + '\n')
-        if (!terminal) process.stdout.write('LINKED\n')
-        setTimeout(() => process.exit(0), 4000)
+        if (linked) return
+        linked = true
+        o.linked()
+        void (o.settle ?? settleLink)(o.link.lastWriteAt).then(() => finish(0))
       }
       if (u.connection === 'close') {
         const code = u.lastDisconnect?.error?.output?.statusCode
         if (code === 515) return void run() // normal right after linking
-        if (code === 401 && !fresh) {
+        if (code === 401 && !linked && !fresh) {
           fresh = true
-          rmSync(sessionDir, { recursive: true, force: true }); mkdirSync(sessionDir, { recursive: true })
+          await o.link.flush(2000) // the old login's last writes land before its folder goes, never in the new one
+          if (ending) return
+          rmSync(o.sessionDir, { recursive: true, force: true }); mkdirSync(o.sessionDir, { recursive: true })
+          o.link.reset() // a fresh login, not the one in memory
           return void run()
         }
-        if (code === 401) { write({ failed: 'WhatsApp logged this link out.' }); process.stdout.write('PAIR_FAILED logged out\n'); process.exit(2) }
-        setTimeout(() => void run(), 2000)
+        if (code === 401) {
+          linked = false
+          o.failed('WhatsApp logged this link out.')
+          return void finish(2)
+        }
+        retry = setTimeout(() => { retry = null; void run() }, o.retryMs ?? 2000)
       }
     })
   }
-  await run()
+  return { start: run, stop: code => finish(code), isLinked: () => linked }
+}
+
+/**
+ * The link step's one ending, whatever asks for it first (settled, a stop, Ctrl-C): the link closed (at most `endMs`),
+ * then the login's writes finished (at most `flushMs`), then the exit. Before, it ended without waiting for either.
+ */
+export function linkFinisher(o: { end: () => unknown; flush: (ms: number) => Promise<boolean>; exit: (code: number) => void; endMs?: number; flushMs?: number }): (code: number) => Promise<void> {
+  let started = false
+  return async (code: number) => {
+    if (started) return
+    started = true
+    try { await within(Promise.resolve(o.end()).catch(() => {}), o.endMs ?? 1500) } catch { /* ending anyway */ }
+    const written = await o.flush(o.flushMs ?? 3000).catch(() => false)
+    if (!written) process.stderr.write('link: the login was still being written when this ended\n')
+    o.exit(code)
+  }
+}
+
+/**
+ * After the link opens: wait for its first sync to be written (no write of the login for `quietMs`), at least `minMs`,
+ * at most `maxMs`. The bridge starts only once this process is gone, so the two never hold one login at the same time.
+ */
+export async function settleLink(lastWriteAt: () => number, o: { minMs?: number; quietMs?: number; maxMs?: number; now?: () => number; wait?: (ms: number) => Promise<unknown> } = {}): Promise<'quiet' | 'max'> {
+  const { minMs = 4000, quietMs = 3000, maxMs = 30_000, now = Date.now, wait = sleep } = o
+  const start = now()
+  while (now() - start < maxMs) {
+    if (now() - start >= minMs && now() - Math.max(lastWriteAt(), start) >= quietMs) return 'quiet'
+    await wait(250)
+  }
+  return 'max'
 }
 
 const sessionDirOf = (stateDir: string) => join(stateDir, 'session')
 /** Written when this Mac is linked: his next message gets the welcome (once). */
 export const WELCOME_DUE = 'welcome-due'
+/** When this Mac was last linked (the link step writes it): a logout soon after a link is reported as such. */
+export const LINKED_AT = 'linked-at'
+/** ms of the last link on this Mac, or null (none noted: linked by a version before 0.11.4) */
+export function linkedAtFrom(stateDir: string): number | null {
+  try {
+    const t = Date.parse(readFileSync(join(stateDir, LINKED_AT), 'utf8').trim())
+    return Number.isFinite(t) ? t : null
+  } catch { return null }
+}
 
 /** `<name> uninstall` with the bridge not running: connect with the saved login once, log this Mac out, exit. */
 async function unlinkOffline(sessionDir: string): Promise<void> {
   if (!existsSync(join(sessionDir, 'creds.json'))) { process.stdout.write('NOT_LINKED\n'); process.exit(0) }
   if (STANDIN) { process.stdout.write('UNLINKED\n'); process.exit(0) }
-  const make = await realSocketFactory(sessionDir)
-  const sock: any = await make()
+  const link = await realWhatsApp(sessionDir)
+  const sock: any = await link.make()
   const done = (word: string, code: number) => { process.stdout.write(word + '\n'); setTimeout(() => process.exit(code), 500) }
   setTimeout(() => done('UNLINK_TIMEOUT', 2), 30_000).unref()
   sock.ev.on('connection.update', async (u: any) => {
@@ -8011,11 +8346,14 @@ async function main(): Promise<void> {
   if (keepAwake) setInterval(() => keepAwake.sync(), 60_000).unref() // `<name> awake on|off` from a Claude chat on the Mac
   // old chats stay fresh: WhatsApp for Mac opened hidden once after each Mac start, on her yes (never with a stand-in)
   if (!standinSock && isOn(settings, 'history')) void openWhatsAppOnce(STATE_DIR).then(r => { if (r !== 'off') log('open_whatsapp', { result: r }) }).catch(() => {})
+  // the WhatsApp link: one saved login for this process, never a code shown here (src/lib/auth-state.ts)
+  const wa = standinSock ? null : await realWhatsApp(sessionDir, { requireLinked: true })
   const bridge = new Bridge({
     stateDir: STATE_DIR,
     port: DEFAULT_PORT,
     token: loadOrCreateToken(STATE_DIR),
-    makeSocket: standinSock ? async () => standinSock! : await realSocketFactory(sessionDir),
+    makeSocket: standinSock ? async () => standinSock! : wa!.make,
+    flushAuth: wa ? ms => wa.flush(ms) : undefined,
     afterSwitch: applySwitch,
     afterAddons: applyAddons,
     eaKeepAwake: keepAwakeMac,
@@ -8067,8 +8405,8 @@ async function main(): Promise<void> {
   })
   await bridge.listen()
   log('listening', { port: DEFAULT_PORT })
-  if (existsSync(join(sessionDir, 'creds.json'))) await bridge.connect()
-  else bridge.status = 'logged_out'
+  if (existsSync(join(sessionDir, 'creds.json')) || existsSync(join(sessionDir, 'creds.json.bak'))) await bridge.connect()
+  else bridge.noLogin()
   if (standinSock && existsSync(join(sessionDir, 'creds.json'))) {
     const { standinControl } = await import('./lib/standin.ts')
     standinSock.emit('connection.update', { connection: 'open' })
@@ -8079,7 +8417,9 @@ async function main(): Promise<void> {
   // version: the bridge, already the new one, loads it (28 Nov 2026: 0.1.5 -> 0.2.0 left it unloaded).
   // Two minutes on: a bridge that an update's health check rolls back is gone by then (and start/restart has loaded it).
   if (process.env.CLAUDE_WA_SERVICE === '1') setTimeout(() => { void ensurePeopleJob(); void ensureBrowser(settings) }, 120_000).unref()
-  const shutdown = () => { void bridge.stop().then(() => process.exit(0)) }
+  // launchd asks with SIGTERM and kills 5 s later: stop() ends the WhatsApp link and finishes the login's writes first
+  let stopping = false
+  const shutdown = () => { if (stopping) return; stopping = true; void bridge.stop().catch(e => log('stop_failed', { error: String((e as Error)?.message ?? e).slice(0, 200) })).finally(() => process.exit(0)) }
   process.on('SIGTERM', shutdown)
   process.on('SIGINT', shutdown)
   process.on('unhandledRejection', e => log('unhandled_rejection', { error: String((e as any)?.message ?? e) }))

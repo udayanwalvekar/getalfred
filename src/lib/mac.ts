@@ -115,6 +115,8 @@ export const AWAY_FOR_LOGINS = "Copying your Chrome logins needs your Mac passwo
 
 /** The Mac notification when WhatsApp logged this Mac out (FB-21). */
 export const loggedOutNote = (title: string) => `WhatsApp logged ${title} out, so it can't reach you there. Open the Claude app on this Mac and say: link ${title}'s WhatsApp again.`
+/** The saved login on this Mac can't be used (src/lib/auth-state.ts): not WhatsApp's doing, the same next step. */
+export const linkLostNote = (title: string) => `${title} lost its WhatsApp link on this Mac, so it can't reach you there. Open the Claude app on this Mac and say: link ${title}'s WhatsApp again.`
 
 export const AWAKE_ON = 'Done. Your Mac stays awake while it is plugged in, so I can answer any time. The screen can still turn off. With the lid shut it still sleeps. Say let my Mac sleep to stop this.'
 export const AWAKE_OFF = 'OK. Your Mac sleeps as usual again, and I answer only while it is awake.'

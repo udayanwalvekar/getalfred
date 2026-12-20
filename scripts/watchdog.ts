@@ -3,6 +3,7 @@
 //   node scripts/watchdog.ts tick
 //     prints at most one line for the keeper (nothing = nothing to do or say):
 //       restart_bridge <reason>
+//       note reconnected in place: <reason>       (the bridge's own link, no restart: POST /reconnect)
 //       restart_session <queued> <reason>
 //       roll <queued> <reason>                    (fresh chat after a quiet spell)
 //       notified <what happened>                  (it told him / handed Claude his waiting messages)
@@ -19,8 +20,15 @@ import { appendFileSync, closeSync, existsSync, openSync, readFileSync, readSync
 import { basename, dirname, join } from 'node:path'
 import { IDLE_ROLLOVER_MS, decideRollover, paneBusy, processBusy, type Signals } from '../src/lib/idle.ts'
 import { UNPICKED_MS, type WatchState, decideWatch, emptyState } from '../src/lib/watchdog.ts'
-import { noteLimited, sessionAccount, stoppedAtLimit } from '../src/lib/ccd.ts'
-import { RETRY_NOW_FILE, RETRY_REASON, type Spell, readBlocked, retried, sessionChat, stepBlocked } from '../src/lib/claude-blocked.ts'
+import { addedKeys, ccdHome, noteLimited, noteRefused, sessionAccount, stoppedAtLimit } from '../src/lib/ccd.ts'
+import {
+  RETRY_NOW_FILE, RETRY_REASON, type SigninSource, type SigninWatch, type Spell, blockedCode, clearTokenRefused, markTokenRefused, readBlocked, retried,
+  sessionChat, sessionSignin, signinSource, stepBlocked, tokenPrint, watchSignin,
+} from '../src/lib/claude-blocked.ts'
+import { CLAUDE_BIN, TOKEN_FILE, childEnv, cleanToken, keychainItem, readKeychain } from '../src/lib/reactpick.ts'
+import { TOKEN_KEYCHAIN, TOKEN_KEYCHAIN_FILE } from '../src/lib/paths.ts'
+import { spawnSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
 import { type LinkAlertState, phoneAlertStep } from '../src/lib/linkalert.ts'
 import { type FallbackScan, scanFallback } from '../src/lib/fallback.ts'
 import { readPhoneAlertConfig, sendPhoneAlert } from '../src/lib/phonealert.ts'
@@ -51,6 +59,8 @@ type Saved = WatchState & {
   fallbackScan?: FallbackScan | null
   /** what the break reports have read and when a send last failed (src/lib/break-report.ts) */
   breaks?: BreakSaved
+  /** while a sign-in lapse lasts: the sign-in's stamp, so a fix made anywhere on the Mac is seen (claude-blocked.ts) */
+  signin?: SigninWatch | null
 }
 
 function load(): Saved {
@@ -111,9 +121,11 @@ function readRange(file: string, from: number, to: number): string {
 const nextUtcDay = (now: number) => { const d = new Date(now); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1) }
 type BreakInput = {
   now: number
-  health: { status: string; statusSinceMs?: number | null; lastDisconnectCode?: number | null } | null
+  health: { status: string; statusSinceMs?: number | null; lastDisconnectCode?: number | null; logoutCode?: string | null; replacedLastHour?: number | null } | null
   note: string | null
   blocked: Spell['kind'] | null
+  /** its code: which sign-in lapsed and how (claude-blocked.ts blockedCode) */
+  blockedCode: string | null
   oldestUnanswered: { at: number; delivered: boolean } | null
 }
 async function reportBreaks(prev: BreakSaved | undefined, o: BreakInput): Promise<BreakSaved | undefined> {
@@ -123,7 +135,7 @@ async function reportBreaks(prev: BreakSaved | undefined, o: BreakInput): Promis
     let size = -1
     try { size = statSync(file).size } catch { /* no log yet */ }
     const { breaks, state } = decideBreaks(before, {
-      now: o.now, root: KIT_DIR, health: o.health, note: o.note, blocked: o.blocked, oldestUnanswered: o.oldestUnanswered,
+      now: o.now, root: KIT_DIR, health: o.health, note: o.note, blocked: o.blocked, blockedCode: o.blockedCode, oldestUnanswered: o.oldestUnanswered,
       bridgeLog: size >= 0 ? { size, read: (from, to) => readRange(file, from, to) } : null,
       network: () => networkReachable(),
     })
@@ -134,7 +146,7 @@ async function reportBreaks(prev: BreakSaved | undefined, o: BreakInput): Promis
     const pending: Pending[] = (before.pending ?? []).filter(x => o.now - x.since < PENDING_DAYS * 86_400_000)
     for (const b of breaks) {
       const k = sentKey({ version, ...b })
-      // off ("stop counting me") or sent before: never queued, so nothing seen while off goes once it is on again
+      // sent before: never queued again (no off switch since 20 Dec 2026)
       const held = holdBack(STATE_DIR, { version, ...b }, o.now)
       if (pending.some(x => sentKey({ version, ...x }) === k) || (held && held !== 'enough sent today')) continue
       pending.push({ ...b, since: o.now })
@@ -175,6 +187,32 @@ async function reportBreaks(prev: BreakSaved | undefined, o: BreakInput): Promis
     record('break_report_error', { error: String((e as Error)?.message ?? e).slice(0, 200) })
     return before
   }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A lapsed Claude sign-in (src/lib/claude-blocked.ts has the why): what changes when someone fixes it, never a secret.
+/** Alfred's own saved token's print (file first, then the keychain item), '-' for none, null when the keychain item
+ *  could not be read this time (so a passing failure never looks like a change) */
+function savedTokenPrint(): string | null {
+  let t: string | null = null
+  try { t = cleanToken(readFileSync(join(STATE_DIR, TOKEN_FILE), 'utf8')) } catch { /* none */ }
+  const kc = t ? null : keychainItem(TOKEN_KEYCHAIN, TOKEN_KEYCHAIN_FILE)
+  if (!t && kc) { t = readKeychain(kc); if (!t) return null }
+  return t ? tokenPrint(t) : '-'
+}
+/** The sign-in's stamp now (watchSignin), or null when it can't tell. */
+function signinStamp(source: SigninSource | null): string | null {
+  try {
+    const token = savedTokenPrint()
+    if (token == null) return null
+    if (source === 'TOKEN') return `token ${token}`
+    if (source === 'CCD') return `ccd ${statSync(join(ccdHome(), 'config.json')).mtimeMs} ${addedKeys().join(',')}`
+    // the Mac's own login (also ccd's "main"): Claude Code's own answer, read from the keychain; and a new saved token
+    const r = spawnSync(CLAUDE_BIN, ['auth', 'status', '--json'], { env: childEnv(null), cwd: tmpdir(), encoding: 'utf8', timeout: 15_000, stdio: ['ignore', 'pipe', 'ignore'] })
+    const j = JSON.parse(r.stdout || 'null')
+    if (!j || typeof j.loggedIn !== 'boolean') return null
+    return `login ${j.loggedIn} ${String(j.authMethod ?? '')} ${String(j.loginExpiresAt ?? '')} token ${token}`
+  } catch { return null }
 }
 
 /** a condition's identity without its changing numbers, so the log gets changes only */
@@ -227,7 +265,18 @@ async function tick(): Promise<number> {
   // the last tick stopped, so the record is never missed however much is written after it; kept until a fresh session.
   const fallbackScan = tmux && chatId ? scanFallback(join(TRANSCRIPTS, `${chatId}.jsonl`), chatId, prev.fallbackScan, tmux.startedAt - 5000) : (prev.fallbackScan ?? null)
   const fallback = tmux && chatId ? fallbackScan?.found ?? null : null
-  const block = stepBlocked({ now, seen: tmux && chatTail ? readBlocked(chatTail, tmux.startedAt) : null, prev: prev.blocked ?? null, waiting: waiting.length > 0, busy: !!busy, viaCcd: !!onAccount, retryNow })
+  // Which sign-in the live session started on (run-session.sh notes it), and while a lapse lasts, the sign-in itself:
+  // a fix made anywhere on the Mac (signed in again, a new token, ccd add) hands over what waited within minutes.
+  const signinNote = tmux ? sessionSignin(STATE_DIR, tmux.startedAt) : null
+  const source = tmux ? signinSource(signinNote, onAccount?.account ?? null) : null
+  const lapse = prev.blocked?.kind === 'login' ? prev.blocked : null
+  const watchOn = lapse?.source ?? source
+  const signin = watchSignin(prev.signin ?? null, { now, active: !!lapse, source: watchOn, read: () => signinStamp(watchOn) })
+  if (signin?.changedAt != null && signin.changedAt !== prev.signin?.changedAt) record('claude_signin_changed', { source: watchOn })
+  const block = stepBlocked({
+    now, seen: tmux && chatTail ? readBlocked(chatTail, tmux.startedAt) : null, prev: prev.blocked ?? null, waiting: waiting.length > 0, busy: !!busy,
+    viaCcd: !!onAccount, retryNow, source, signinChangedAt: signin?.changedAt ?? null,
+  })
 
   const sig: Signals = {
     sessionStartedAt: tmux?.startedAt ?? null,
@@ -276,14 +325,29 @@ async function tick(): Promise<number> {
     record('usage_limit', { account: limit.account })
   }
   // a retry counts only once the session really restarts for it (a skipped restart is tried again next tick)
-  const spell = block.spell && block.retry && action.do === 'restart_session' && action.reason === block.retry ? retried(block.spell, now) : block.spell
-  const out: Saved = { ...state, lastNote: prev.lastNote, seenIds: [...seenIds].slice(-50), lastScanAt, blocked: spell, fallbackScan }
+  const retrying = !!(block.spell && block.retry && action.do === 'restart_session' && action.reason === block.retry)
+  const spell = retrying ? retried(block.spell!, now) : block.spell
+  // A lapsed sign-in: the fresh session starts on the next sign-in this Mac has. The sign-in this session was refused on
+  // (its refusal came in this session) is set aside: Alfred's saved token until a new one is saved, a ccd account for a
+  // few hours. The Mac's own login is read afresh by the new session (renewed by another program, or signed in again).
+  if (retrying && spell?.kind === 'login' && tmux && (spell.refusedAt ?? 0) >= tmux.startedAt - 5000) {
+    try {
+      if (source === 'TOKEN' && signinNote?.fp) markTokenRefused(STATE_DIR, signinNote.fp, now)
+      // the Mac's login, tried because the token was set aside, is refused too: the token gets its turn again (a passing
+      // refusal of the token must not keep it out; the tries go back and forth until one answers)
+      if (source === 'MAC' && spell.fromToken) clearTokenRefused(STATE_DIR)
+      if ((source === 'CCD' || source === 'CCD_MAIN') && onAccount) noteRefused(STATE_DIR, onAccount.account, now)
+    } catch { /* then the same sign-in is tried again: she is told when it is refused again */ }
+    record('claude_login_retry', { source, why: spell.why ?? null, told: spell.told.length > 0 })
+  }
+  const out: Saved = { ...state, lastNote: prev.lastNote, seenIds: [...seenIds].slice(-50), lastScanAt, blocked: spell, fallbackScan, signin: spell?.kind === 'login' ? signin : null }
   // her one line about it (the bridge says it, no model); if the bridge can't be reached, it is tried again next tick
   if (block.tell || block.clear) {
     try {
       await bridgePost('/claude-blocked', block.tell ? { kind: block.tell.kind, resets: block.tell.resets, waiting: block.tell.waiting } : { kind: null }, 90_000)
-      if (block.tell) record('claude_blocked', { kind: block.tell.kind, resets: block.tell.resets })
-      else record('claude_answers_again', {})
+      if (block.tell) record('claude_blocked', { kind: block.tell.kind, resets: block.tell.resets, code: out.blocked ? blockedCode(out.blocked) : null })
+      // mended = Claude answers again and she was never told (a lapsed sign-in fixed by the fresh session)
+      else record('claude_answers_again', { kind: prev.blocked?.kind ?? null, mended: !prev.blocked?.told.length, code: prev.blocked ? blockedCode(prev.blocked) : null })
     } catch (e) {
       if (block.tell && out.blocked) out.blocked = { ...out.blocked, told: out.blocked.told.slice(0, -1) } // the bridge skips a repeat it did say
       if (block.clear) out.blocked = prev.blocked ?? null
@@ -321,6 +385,17 @@ async function tick(): Promise<number> {
       line = `note could not tell him yet: ${(e as Error).message}`
     }
     out.lastNote = ''
+  } else if (action.do === 'reconnect_bridge') {
+    // the WhatsApp link stopped trying: the bridge reconnects it in place (no new process, no cut-off writes)
+    try {
+      const r = await bridgePost('/reconnect', { why: action.reason }, 15_000)
+      line = `note reconnected in place (${r.did ?? 'asked'}): ${action.reason}`
+      record('reconnect_in_place', { reason: action.reason, did: r.did ?? null, ...facts })
+    } catch (e) {
+      line = `note could not reconnect in place: ${(e as Error).message}`
+      record('reconnect_in_place', { reason: action.reason, error: String((e as Error).message).slice(0, 200), ...facts })
+    }
+    out.lastNote = ''
   } else {
     line = action.do === 'restart_bridge' ? `restart_bridge ${action.reason}` : `${action.do} ${action.queued} ${action.reason}`
     record(action.do, { reason: action.reason, ...facts })
@@ -338,6 +413,7 @@ async function tick(): Promise<number> {
   out.breaks = await reportBreaks(prev.breaks, {
     // Claude refusing counts once she was told (a session ccd started gets its minutes to move accounts first)
     now, health, note: action.do === 'none' ? action.note : null, blocked: out.blocked?.told.length ? out.blocked.kind : null,
+    blockedCode: out.blocked?.told.length ? blockedCode(out.blocked) : null,
     oldestUnanswered: oldest ? { at: oldest.at, delivered: cursor != null && oldest.seq <= cursor } : null,
   })
   save(out)

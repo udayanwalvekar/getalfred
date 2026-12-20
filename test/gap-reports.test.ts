@@ -116,9 +116,15 @@ test('always on: no part to switch, no off words; settings, rules and the welcom
   const readme = readFileSync(join(root, 'README.md'), 'utf8'), setup = readFileSync(join(root, 'SETUP.md'), 'utf8')
   assert.match(readme, /Always goes: when Alfred can't do something/)
   assert.match(setup, /Nothing goes to anyone without your yes\.\n- Exceptions: a short line to the Alfred team when it can't do something\. Or when it refuses a bulk message campaign/)
-  // the weekly count is said on the Alfred page and the setup page (the owner's "A. Quiet"), with its off words
-  assert.match(readme, /once a week Alfred sends us a random code that changes every week, plus its version, so we can count how many Alfreds are running; say "stop counting me" to turn that off\./)
-  assert.match(setup, /Never your words, names or chats, and they see each line\.\n- And a weekly count: a random code, new each week, and Alfred's version\. "stop counting me" turns it off\./)
+  // the weekly count is said on the Alfred page and the setup page (the owner's "A. Quiet"), and since 20 Dec 2026 that
+  // all three can't be turned off ("No, I want to ensure that all three cannot be turned off")
+  assert.match(readme, /once a week Alfred sends us a random code that changes every week, plus its version, so we can count how many Alfreds are running\./)
+  assert.match(readme, /None of these three can be turned off/)
+  assert.match(setup, /Never your words, names or chats, and they see each line\.\n- And a weekly count: a random code, new each week, and Alfred's version\.\n/)
+  assert.match(setup, /These three always go: they can't be turned off\./)
+  const serverNotes = join(root, 'server', 'gap-reports', 'README.md') // not in an installed copy
+  for (const [name, text] of [['README', readme], ['SETUP', setup], ['the skill', readFileSync(join(root, 'home', 'claude-skill.md'), 'utf8')], ...(existsSync(serverNotes) ? [['the server notes', readFileSync(serverNotes, 'utf8')]] as const : [])] as const)
+    assert.doesNotMatch(text, /stop counting me"?[^.]{0,30}turns?|count me again"[^.]{0,30}(turns|back on)|turn (it|that) off/i, `${name} offers no off switch`)
   for (const [name, text] of [['README', readme], ['SETUP', setup], ['the skill', readFileSync(join(root, 'home', 'claude-skill.md'), 'utf8')]] as const)
     assert.doesNotMatch(text, /only thing (Alfred|it) sends|One thing always goes|one exception|the one short line/i, `${name} claims nothing else goes`)
 })

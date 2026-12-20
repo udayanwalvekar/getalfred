@@ -78,7 +78,7 @@ export function settingsText(s: KitSettings, briefAt?: string, o: { historyReady
   if (working('a2aGateway')) notes.push(A2A_WORDS(working('agentRelay')))
   // keep-awake while plugged in (FB-3): where she can see it and switch it
   if (o.awake != null) notes.push(o.awake ? AWAKE_NOTE_ON : AWAKE_NOTE_OFF)
-  // the weekly count (src/lib/live-count.ts): on, or off on his "stop counting me"; nothing where nothing is ever counted
+  // the weekly count (src/lib/live-count.ts): what goes, always on; nothing where nothing is ever counted
   if (o.counted) notes.push(o.counted)
   const example = CHAT_LABELS.find(([f]) => working(f) && f !== 'addons')
   const how = !example ? `Say 'turn on reminders' to change one.` : example[0] === 'headsUp' ? `Say 'turn off morning brief' to change one.` : `Say 'turn off ${example[1].toLowerCase()}' to change one.`

@@ -78,9 +78,8 @@ export type KitConfig = {
    */
   CLAUDE_CONFIG_DIR: string
   /**
-   * "1" = the weekly count of live Alfreds is off on this Mac (src/lib/live-count.ts), as well as "stop counting me".
-   * Setup writes it when it runs with CLAUDE_WA_NO_COUNT=1 or DO_NOT_TRACK=1; kept across updates; the services get it
-   * as CLAUDE_WA_NO_COUNT=1.
+   * No longer used (since 20 Dec 2026 the weekly count and the problem reports can't be turned off): always written
+   * empty, and a "1" from an older setup is dropped at the next rewrite. Kept as a key so older settings files read.
    */
   NO_COUNT: string
 }
@@ -127,7 +126,7 @@ export function detect(o: { kit?: string; home?: string; state?: string; port?: 
     TOKEN_KEYCHAIN: process.env.CLAUDE_WA_TOKEN_KEYCHAIN ?? '',
     TOKEN_KEYCHAIN_FILE: process.env.CLAUDE_WA_TOKEN_KEYCHAIN_FILE ?? '',
     CLAUDE_CONFIG_DIR: o.claudeConfig ?? '',
-    NO_COUNT: process.env.CLAUDE_WA_NO_COUNT === '1' || process.env.DO_NOT_TRACK === '1' ? '1' : '',
+    NO_COUNT: '',
   }
 }
 
@@ -233,7 +232,6 @@ export function serviceEnv(c: KitConfig): Record<string, string> {
   // the installed product: every service reads the one shared settings file, whichever version runs
   if (c.APP_DIR) { env.CLAUDE_WA_CONFIG = join(c.APP_DIR, CONFIG_FILE); env.CLAUDE_WA_APP_DIR = c.APP_DIR }
   if (c.STANDIN === '1') env.CLAUDE_WA_STANDIN = '1'
-  if (c.NO_COUNT === '1') env.CLAUDE_WA_NO_COUNT = '1' // the weekly count off on this Mac (src/lib/live-count.ts)
   // where Playwright keeps Chrome for Testing, when the person moved it (Alfred's browser runs the one there)
   if (process.env.PLAYWRIGHT_BROWSERS_PATH) env.PLAYWRIGHT_BROWSERS_PATH = process.env.PLAYWRIGHT_BROWSERS_PATH
   env.CLAUDE_WA_HOME = c.HOME_DIR
@@ -618,7 +616,6 @@ if (isMain(import.meta.url)) {
         // the person's Claude Code folder: what setup saw (CLAUDE_CONFIG_DIR, else ~/.claude); kept across updates
         claudeConfig: arg(rest, '--claude-config') ?? was.CLAUDE_CONFIG_DIR ?? ((arg(rest, '--app-dir') ?? was.APP_DIR) ? (process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')) : ''),
       })
-      if (was.NO_COUNT === '1') c.NO_COUNT = '1' // the weekly count's off switch, kept across updates
       if (!['headless', 'window', 'off'].includes(c.BROWSER)) throw new Error('--browser must be headless, window or off')
       // Alfred's own browser's port: what was picked before, else a free one now (kept from then on)
       c.BROWSER_PORT = arg(rest, '--browser-port') ?? was.BROWSER_PORT ?? ''

@@ -6,7 +6,10 @@
 // 17:04 UTC. Nothing noticed: his messages got no answer for 3 h, and the idle
 // rollover even replaced the session in the middle of it. Now:
 //   bridge not answering 2 checks in a row (~40 s)      -> restart the bridge
-//   WhatsApp link down > 3 min, or sends timing out     -> restart the bridge
+//   sends timing out                                     -> restart the bridge
+//   WhatsApp link down > 3 min                           -> nothing while the bridge is still trying by itself; a link
+//                                                           that stopped trying is reconnected in place, and only if that
+//                                                           does not help, the bridge restarted (20 Dec 2026)
 //   his message not handed to Claude for > 90 s         -> restart the session
 //   Claude never picked his message up (2 min, idle)     -> restart the session
 //   the session's channel not running (1 min, idle)      -> restart the session
@@ -35,6 +38,12 @@ export const SESSION_GRACE_MS = 2 * 60_000
 export const MAX_RESTARTS_PER_HOUR = { bridge: 4, session: 4 }
 /** give a restart time to work before the next one of the same thing */
 export const MIN_RESTART_GAP_MS = 3 * 60_000
+/**
+ * The bridge tries the WhatsApp link again by itself, at least this often while it is down (its backoff stops at 60 s,
+ * plus up to 30 s asking WhatsApp Web for its version and 20 s for the connection itself). A link down with a try this
+ * recent is left alone: a fresh process is one more login for WhatsApp and does nothing the bridge isn't doing already.
+ */
+export const ATTEMPT_FRESH_MS = 3 * 60_000
 /** stop waiting to tell him after this long without getting healthy (the failure log keeps it) */
 export const OWED_NOTICE_MAX_MS = 30 * 60_000
 /**
@@ -128,6 +137,8 @@ export type WatchState = {
    */
   owed: { since: number; component: Component; why: string; tell: boolean; upToSeq: number | null } | null
   channelBadSince: number | null
+  /** in-place reconnects asked of the bridge (ms), the last hour: a link that stopped trying gets one before any restart */
+  reconnects?: number[]
 }
 
 export const emptyState = (): WatchState => ({ healthFails: 0, restarts: { bridge: [], session: [] }, owed: null, channelBadSince: null })
@@ -142,6 +153,8 @@ export type Health = {
   sendRunningForMs?: number | null
   /** a draft to other people is being sent right now */
   draftSending?: boolean | null
+  /** ms of the bridge's last try at the WhatsApp link (a bridge before 0.11.4 doesn't say: then the old rule, a restart) */
+  lastAttemptAt?: number | null
 }
 
 export type WatchInput = {
@@ -197,6 +210,7 @@ export type WatchInput = {
 export type WatchAction =
   | { do: 'none'; note: string }
   | { do: 'restart_bridge'; reason: string }
+  | { do: 'reconnect_bridge'; reason: string }
   | { do: 'restart_session'; reason: string; queued: number }
   | { do: 'roll'; reason: string; queued: number }
   | { do: 'notify'; reason: string; tell: boolean; since: number; component: Component; upToSeq: number | null }
@@ -219,6 +233,7 @@ export function decideWatch(inp: WatchInput, prev: WatchState): { action: WatchA
     },
     owed: prev.owed,
     channelBadSince: prev.channelBadSince,
+    reconnects: (prev.reconnects ?? []).filter(t => now - t < 3600_000),
   }
   const done = (action: WatchAction) => ({ action, state: s })
   const none = (note: string) => done({ do: 'none', note })
@@ -260,7 +275,23 @@ export function decideWatch(inp: WatchInput, prev: WatchState): { action: WatchA
     // 440: another WhatsApp client took over this login; restarting would fight it. No network: nothing to fix here.
     if (h.lastDisconnectCode === 440) return none(`WhatsApp link down ${down}: another client took over this login (440); not restarting`)
     if (inp.network === false) return none(`WhatsApp link down ${down}: this Mac has no network; not restarting`)
-    return restart('bridge', `WhatsApp link ${h.status} for ${down}${h.lastDisconnectCode ? ` (last code ${h.lastDisconnectCode})` : ''}`, affected)
+    const why = `WhatsApp link ${h.status} for ${down}${h.lastDisconnectCode ? ` (last code ${h.lastDisconnectCode})` : ''}`
+    // The bridge still tries by itself (offline, WhatsApp down, a login it refuses): a restart only adds a fresh login and
+    // can cut the saved login's writes off. Left alone; the break report says DOWN_<code> after half an hour.
+    if (h.lastAttemptAt != null && now - h.lastAttemptAt < ATTEMPT_FRESH_MS) {
+      return none(`${why}: the bridge is reconnecting by itself (last try ${secs(now - h.lastAttemptAt)} ago); not restarting`)
+    }
+    // It stopped trying (a connection that hangs and never closes): reconnect it in place first. Only when that brought no
+    // new try either (3 min on) is the bridge restarted.
+    if (h.lastAttemptAt != null) {
+      const lastRc = s.reconnects!.at(-1) ?? null
+      if (lastRc == null || lastRc < h.lastAttemptAt) {
+        s.reconnects!.push(now)
+        return done({ do: 'reconnect_bridge', reason: `${why}, no new try for ${secs(now - h.lastAttemptAt)}` })
+      }
+      if (now - lastRc < MIN_RESTART_GAP_MS) return none(`${why}: reconnected in place ${secs(now - lastRc)} ago; waiting`)
+    }
+    return restart('bridge', why, affected)
   }
   const hung = (h.sendRunningForMs ?? 0) > SEND_STUCK_MS
   if ((h.sendTimeoutsInARow ?? 0) >= SEND_TIMEOUTS_TO_RESTART || hung) {

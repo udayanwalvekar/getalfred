@@ -49,8 +49,22 @@ kc_token() {
   [[ $TOKEN_KEYCHAIN =~ '^[A-Za-z0-9_.@-]+/[A-Za-z0-9_.@-]+$' ]] || return 1
   /usr/bin/security find-generic-password -s ${TOKEN_KEYCHAIN%%/*} -a ${TOKEN_KEYCHAIN#*/} -w ${TOKEN_KEYCHAIN_FILE:+$TOKEN_KEYCHAIN_FILE} 2>/dev/null
 }
+# A token's print (the first 16 hex of its SHA-256, no whitespace: src/lib/claude-blocked.ts tokenPrint), never the token;
+# and whether Claude refused that token in the session in the last 6 hours (the watchdog noted its print): then it is
+# set aside until a new one is saved (or those hours pass), and the session starts on this Mac's own login (or ccd)
+# instead of stopping on it.
+REFUSED_FILE=$CLAUDE_WA_STATE/claude-token-refused.json
+tok_print() { print -rn -- "${1//[[:space:]]/}" | /usr/bin/shasum -a 256 2>/dev/null | cut -c1-16 }
+tok_refused() {
+  [[ -n $1 && -r $REFUSED_FILE ]] || return 1
+  local j="$(cat $REFUSED_FILE 2>/dev/null)"
+  [[ $j == *"\"fp\":\"$1\""* && $j =~ '"at":([0-9]+)' ]] || return 1
+  (( $(date +%s) * 1000 - ${match[1]} < 21600000 ))
+}
 if [[ $1 == --print ]]; then
-  print -r -- "account: $([[ -s $TOKEN_FILE ]] && echo 'token file (claude setup-token)' || { [[ -n $TOKEN_KEYCHAIN ]] && echo 'keychain' || echo 'Claude Code login' })"
+  acct=$([[ -s $TOKEN_FILE ]] && echo 'token file (claude setup-token)' || { [[ -n $TOKEN_KEYCHAIN ]] && echo 'keychain' || echo 'Claude Code login' })
+  [[ -s $TOKEN_FILE ]] && tok_refused "$(tok_print "$(<$TOKEN_FILE)")" && acct='Claude Code login (the saved token was refused: set aside until a new one is saved)'
+  print -r -- "account: $acct"
   print -r -- "folder: $HOMEDIR"
   print -r -- "$(${NODE_BIN:-node} $ROOT/scripts/ccd.ts status 2>/dev/null)"
   print -r -- "$CLAUDE ${(j: :)args}"
@@ -68,6 +82,20 @@ elif [[ -n $TOKEN_KEYCHAIN ]]; then
   kc=$(kc_token) && [[ $kc == sk-ant-* ]] && export CLAUDE_CODE_OAUTH_TOKEN=$kc
   unset kc
 fi
+# Which sign-in this session starts on, for the watchdog (src/lib/claude-blocked.ts sessionSignin): when Claude refuses
+# it, the next start moves to the next sign-in this Mac has, and the problem report says which one lapsed.
+signin=login tok_fp=
+if [[ -n $CLAUDE_CODE_OAUTH_TOKEN ]]; then
+  [[ -s $TOKEN_FILE ]] && signin=token || signin=keychain
+  tok_fp=$(tok_print "$CLAUDE_CODE_OAUTH_TOKEN")
+  [[ $tok_fp =~ '^[0-9a-f]{16}$' ]] || tok_fp=
+  if tok_refused "$tok_fp"; then
+    echo "the saved Claude token was refused before: starting on this Mac's own Claude login instead (until a new one is saved)" >&2
+    unset CLAUDE_CODE_OAUTH_TOKEN
+    signin=login tok_fp=
+  fi
+fi
+note_signin() { [[ -n $CLAUDE_WA_STATE ]] && print -r -- "{\"source\":\"$1\",\"fp\":\"$2\",\"at\":$(( $(date +%s) * 1000 ))}" > $CLAUDE_WA_STATE/session-signin.json.tmp && mv -f $CLAUDE_WA_STATE/session-signin.json.tmp $CLAUDE_WA_STATE/session-signin.json }
 # the assistant's own session: `<name> message` (for his other Claude Code chats) refuses to run here
 export CLAUDE_WA_ASSISTANT=1
 # group intro: his own recent intros next to the rules (CLAUDE.md pulls in intros.md); never holds up the start
@@ -135,9 +163,11 @@ export DEVELOPER_DIR=$DEVELOPER_DIR" > $shims/env.sh
 fi
 if [[ ${#ccd_parts} == 3 && ${ccd_parts[1]} == /* && ${ccd_parts[3]} =~ '^[0-9a-f-]{36}$' ]]; then
   export CCD_SKIP=${ccd_parts[2]}
+  note_signin ccd ''
   note_chat ${ccd_parts[3]}
   exec ${ccd_parts[1]} $args --session-id ${ccd_parts[3]}
 fi
+note_signin $signin "$tok_fp"
 chat_id=${(L)$(/usr/bin/uuidgen 2>/dev/null)}
 if [[ $chat_id =~ '^[0-9a-f-]{36}$' ]]; then
   note_chat $chat_id

@@ -247,19 +247,20 @@ test('update --to while busy is refused, not handed to the update job (which wou
   } finally { await b.close() }
 })
 
-test('the weekly count\'s off setting (NO_COUNT in config.env) survives every rewrite of the settings and reaches the bridge\'s service', async () => {
+test('no off setting for the weekly count (20 Dec 2026): NO_COUNT is always written empty, an older "1" is dropped at the next rewrite, and no service gets CLAUDE_WA_NO_COUNT', async () => {
   const b = await busyBridge(0)
   try {
     const m = setUp('0.1.0', b.port)
     const kc = (env: NodeJS.ProcessEnv, ...args: string[]) => execFileSync(process.execPath, [join(m.app, 'current', 'scripts', 'kit-config.ts'), ...args], { env: { ...m.env, CLAUDE_WA_CONFIG: join(m.app, 'config.env'), ...env } })
     const conf = () => readFileSync(join(m.app, 'config.env'), 'utf8')
-    assert.match(conf(), /^NO_COUNT=""$/m, 'counted by default')
-    kc({ DO_NOT_TRACK: '1' }, 'write')
-    assert.match(conf(), /^NO_COUNT="1"$/m, 'setup run under DO_NOT_TRACK=1')
-    kc({}, 'write') // an update rewrites the settings, without that variable
-    assert.match(conf(), /^NO_COUNT="1"$/m, 'kept')
+    assert.match(conf(), /^NO_COUNT=""$/m, 'counted')
+    kc({ DO_NOT_TRACK: '1', CLAUDE_WA_NO_COUNT: '1' }, 'write')
+    assert.match(conf(), /^NO_COUNT=""$/m, 'setup run under DO_NOT_TRACK=1: still counted')
+    writeFileSync(join(m.app, 'config.env'), conf().replace(/^NO_COUNT=""$/m, 'NO_COUNT="1"')) // an older setup's off
+    kc({}, 'write') // an update rewrites the settings
+    assert.match(conf(), /^NO_COUNT=""$/m, 'an older "1" is dropped')
     kc({}, 'files')
     const plist = readFileSync(join(m.app, 'launchd', `${m.prefix}.bridge.plist`), 'utf8')
-    assert.match(plist, /<key>CLAUDE_WA_NO_COUNT<\/key><string>1<\/string>/)
+    assert.doesNotMatch(plist, /CLAUDE_WA_NO_COUNT/)
   } finally { await b.close() }
 })

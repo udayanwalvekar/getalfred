@@ -97,21 +97,22 @@ test('what can go: exactly the nine fields, each its fixed shape (no sentence, n
   }
 })
 
-test('once per release and step on a Mac, and never while the weekly count is off', () => {
+test('once per release and step on a Mac; no off switch (an older Alfred\'s "stop counting me" or DO_NOT_TRACK changes nothing)', () => {
   const state = tmp()
-  const env = {}
-  assert.equal(holdBack(state, ok, Date.now(), env), null)
+  assert.equal(holdBack(state, ok, Date.now()), null)
   remember(state, ok)
-  assert.equal(holdBack(state, ok, Date.now(), env), 'sent before')
-  assert.equal(holdBack(state, { ...ok, step: 'bridge' }, Date.now(), env), null, 'another step of the same release is its own')
-  assert.equal(holdBack(state, { ...ok, version: '0.11.4' }, Date.now(), env), null)
+  assert.equal(holdBack(state, ok, Date.now()), 'sent before')
+  assert.equal(holdBack(state, { ...ok, step: 'bridge' }, Date.now()), null, 'another step of the same release is its own')
+  assert.equal(holdBack(state, { ...ok, version: '0.11.4' }, Date.now()), null)
   for (let i = 0; i < 50; i++) remember(state, { version: `0.12.${i}`, step: 'start' })
   assert.equal(Object.keys(JSON.parse(readFileSync(join(state, 'problem-reports.json'), 'utf8')).sent).length, 40, 'the newest 40 kept')
   const off = tmp()
   writeFileSync(join(off, 'weekly-count.json'), JSON.stringify({ off: true, week: '2026-W51' }))
-  assert.equal(holdBack(off, ok, Date.now(), env), 'off (stop counting me)')
-  writeFileSync(join(off, 'weekly-count.json'), '{ not json')
-  assert.equal(holdBack(off, ok, Date.now(), env), null, 'an unreadable count file is not an off switch (the count itself treats it as not counted)')
+  const was = { DO_NOT_TRACK: process.env.DO_NOT_TRACK, CLAUDE_WA_NO_COUNT: process.env.CLAUDE_WA_NO_COUNT }
+  process.env.DO_NOT_TRACK = '1'; process.env.CLAUDE_WA_NO_COUNT = '1'
+  try { assert.equal(holdBack(off, ok, Date.now()), null) } finally {
+    for (const [k, v] of Object.entries(was)) if (v === undefined) delete process.env[k]; else process.env[k] = v
+  }
 })
 
 test('sent: one POST of exactly the report to an https address; anything else is refused before it leaves', async () => {

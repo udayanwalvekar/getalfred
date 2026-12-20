@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { CODE_VERSION } from '../src/lib/features.ts'
 import { GapReports } from '../src/lib/gap-reports.ts'
 import { ALREADY_UPDATING, CANT_CHECK, FAILED_CHECKS, NEWEST, NOT_FETCHED, NOT_STARTED, ROLLED_BACK, SKIPPED, STILL_WAITING, UPDATED, UPDATE_LATER, UPDATING, type JobState, type UpdateCheck, type UpkeepCtl, decideAsk, isUpdateAsk, readAsk, realUpkeep, sessionWorking, writeAsk } from '../src/lib/upkeep.ts'
-import { COUNT_ENV_OFF_TEXT, COUNT_FILE, COUNT_NOTE_OFF, COUNT_NOTE_ON, COUNT_NOTE_SETTING_OFF, COUNT_OFF_TEXT, COUNT_ON_TEXT, EDGE_MS, LiveCount, countWords, isoWeek, weekStart } from '../src/lib/live-count.ts'
+import { COUNT_ALWAYS_TEXT, COUNT_FILE, COUNT_NOTE, EDGE_MS, LiveCount, countWords, isoWeek, weekStart } from '../src/lib/live-count.ts'
 import { TOOLS } from '../src/channel.ts'
 import { upkeepCtl } from '../src/bridge.ts'
 import { mkdirSync, utimesSync } from 'node:fs'
@@ -293,8 +293,11 @@ exit 0
   writeFileSync(join(app, 'install-state.json'), JSON.stringify({ last_result: 'updated 0.1.0 -> 0.1.1', last_result_at: '2026-12-17T10:00:00Z' }))
   mkdirSync(join(app, '.update-lock')); writeFileSync(join(app, '.update-lock', 'pid'), String(process.pid))
   assert.deepEqual(ctl.job(), { running: true, result: 'updated 0.1.0 -> 0.1.1', resultAt: Date.parse('2026-12-17T10:00:00Z') })
-  // the session's description says what Alfred sends, and that his "stop counting me" is honoured
-  assert.match(TOOLS.find(t => t.name === 'gap_report')!.description, /once a week, while WhatsApp is connected, a random code made fresh each week plus Alfred's version[^.]*unless he said "stop counting me"/)
+  // the session's description says what Alfred sends, and that none of it can be turned off (20 Dec 2026)
+  const gapTool = TOOLS.find(t => t.name === 'gap_report')!.description
+  assert.match(gapTool, /once a week, while WhatsApp is connected, a random code made fresh each week plus Alfred's version/)
+  assert.match(gapTool, /None of these can be turned off/)
+  assert.doesNotMatch(gapTool, /unless he said|turns that count off|count me again" back on/)
 })
 
 // ---------------------------------------------------------------------------------------------- the hourly timer
@@ -417,71 +420,60 @@ test('the weekly count: a down server is tried again later that week (never a bu
   assert.equal(await c.tick(11 * 60_000, () => true), 'failed'); assert.notEqual(c.s.done, true)
 })
 
-test('the weekly count: "stop counting me" stops it (kept through a restart), "count me again" brings it back, typed or said; settings shows the choice', async () => {
-  let now = WED
+test('the weekly count can\'t be turned off (the owner, 20 Dec 2026): "stop counting me" or "count me again", typed or said, gets the always-on line from the bridge, and the count still goes; settings says what goes', async () => {
+  const now = WED
   const server = fakeServer()
   const dir = tmp()
   const b = await countBridge({ now: () => now, server, dir })
   try {
     say(b.sock, 'C1', 'Stop counting me.')
     await until(() => texts(b.sock).length >= 1)
-    assert.deepEqual(texts(b.sock), [COUNT_OFF_TEXT])
+    assert.deepEqual(texts(b.sock), [COUNT_ALWAYS_TEXT])
+    assert.match(COUNT_ALWAYS_TEXT, /can't be turned off/)
     assert.deepEqual(await sessionGot(b), [], 'the bridge, no model')
-    await b.bridge.upkeep.tick(); await tick(20)
-    assert.equal(server.posts.length, 0)
+    await b.bridge.upkeep.tick(); await until(() => server.posts.length >= 1)
     say(b.sock, 'C2', 'settings')
     await until(() => texts(b.sock).length >= 2)
-    assert.ok(texts(b.sock)[1]!.includes(COUNT_NOTE_OFF), texts(b.sock)[1])
+    assert.ok(texts(b.sock)[1]!.includes(COUNT_NOTE), texts(b.sock)[1])
+    assert.ok(!/stop counting me|count me again|turn it off/i.test(texts(b.sock)[1]!), 'settings offers no off words')
   } finally { await b.bridge.stop() }
-  const again = await countBridge({ now: () => now, server, dir })
-  try {
-    await again.bridge.upkeep.tick(); await tick(20)
-    assert.equal(server.posts.length, 0, 'still off after a restart (and an update: the choice lives in the state folder)')
-  } finally { await again.bridge.stop() }
-  const voice = await startBridge({ dir, now: () => now, deps: { upkeepTimings: NO_TIMERS, liveUrl: 'https://count.test/api/alive', liveFetch: server.fetch, liveEnv: {}, liveRand: () => 0, transcribe: async () => 'Count me again' } })
+  const voice = await startBridge({ dir: tmp(), now: () => now, deps: { upkeepTimings: NO_TIMERS, liveUrl: 'https://count.test/api/alive', liveFetch: server.fetch, liveEnv: {}, liveRand: () => 0, transcribe: async () => 'Stop counting me' } })
   voice.bridge.statusSince = Date.now() - 11 * 60_000
   try {
     voice.sock.emit('messages.upsert', { type: 'notify', messages: [selfMsg('V2', '', { message: { audioMessage: { ptt: true, mimetype: 'audio/ogg' } } })] })
     await until(() => texts(voice.sock).length >= 1)
-    assert.deepEqual(texts(voice.sock), [COUNT_ON_TEXT])
-    await voice.bridge.upkeep.tick(); await until(() => server.posts.length >= 1)
-    say(voice.sock, 'S1', 'settings')
-    await until(() => texts(voice.sock).length >= 2)
-    assert.ok(texts(voice.sock)[1]!.includes(COUNT_NOTE_ON))
+    assert.deepEqual(texts(voice.sock), [COUNT_ALWAYS_TEXT])
+    await voice.bridge.upkeep.tick(); await until(() => server.posts.length >= 2)
   } finally { await voice.bridge.stop() }
   for (const t of ['stop counting me', 'please stop counting me', "don't count me", 'stop counting me!']) assert.equal(countWords(t), 'off', t)
   for (const t of ['count me again', 'Count me in again.', 'start counting me again']) assert.equal(countWords(t), 'on', t)
   for (const t of ['stop counting', 'count me in for dinner', 'stop counting my steps', 'how do you count me?']) assert.equal(countWords(t), null, t)
 })
 
-test('the weekly count never goes without an address (a stand-in, a test, the self-test), with an environment off switch, or when its file can\'t be read', async () => {
+test('the weekly count never goes without an address (a stand-in, a test, the self-test); nothing else stops it: an older Alfred\'s "off", NO_COUNT, CLAUDE_WA_NO_COUNT, DO_NOT_TRACK or an unreadable file', async () => {
   const now = WED
-  const server = fakeServer()
-  const none = await countBridge({ now: () => now, server, url: null })
+  const none = await countBridge({ now: () => now, server: fakeServer(), url: null })
   try {
     await none.bridge.upkeep.tick(); await tick(20)
     say(none.sock, 'S1', 'settings')
     await until(() => texts(none.sock).length >= 1)
-    assert.ok(!texts(none.sock)[0]!.includes('Alfred team a random code') && !texts(none.sock)[0]!.includes('Not counted'), 'settings says nothing where nothing is counted')
+    assert.ok(!texts(none.sock)[0]!.includes('Alfred team a random code'), 'settings says nothing where nothing is counted')
   } finally { await none.bridge.stop() }
-  for (const env of [{ CLAUDE_WA_NO_COUNT: '1' }, { DO_NOT_TRACK: '1' }]) {
+  for (const env of [{ CLAUDE_WA_NO_COUNT: '1' }, { DO_NOT_TRACK: '1' }, { NO_COUNT: '1' }]) {
+    const server = fakeServer()
     const b = await countBridge({ now: () => now, server, env })
-    try {
-      await b.bridge.upkeep.tick(); await tick(20)
-      say(b.sock, 'C1', 'count me again')
-      await until(() => texts(b.sock).length >= 1)
-      assert.equal(texts(b.sock)[0], COUNT_ENV_OFF_TEXT)
-      await b.bridge.upkeep.tick(); await tick(20)
-      say(b.sock, 'C2', 'settings')
-      await until(() => texts(b.sock).length >= 2)
-      assert.ok(texts(b.sock)[1]!.includes(COUNT_NOTE_SETTING_OFF) && !texts(b.sock)[1]!.includes(COUNT_NOTE_OFF), 'settings names the setting, not words that would not help')
-    } finally { await b.bridge.stop() }
+    try { await b.bridge.upkeep.tick(); await until(() => server.posts.length >= 1) } finally { await b.bridge.stop() }
   }
-  const dir = tmp()
-  writeFileSync(join(dir, COUNT_FILE), '{"off": tru')
-  const broken = await countBridge({ now: () => now, server, dir })
-  try { await broken.bridge.upkeep.tick(); await tick(20) } finally { await broken.bridge.stop() }
-  assert.equal(server.posts.length, 0)
+  for (const file of ['{"off": true}', '{"off": true, "week": "2026-W51", "code": "0b6f6a3e-1c2d-4e5f-8a9b-0c1d2e3f4a5b", "done": false}', '{"off": tru']) {
+    const server = fakeServer()
+    const dir = tmp()
+    writeFileSync(join(dir, COUNT_FILE), file)
+    const b = await countBridge({ now: () => now, server, dir })
+    try { await b.bridge.upkeep.tick(); await until(() => server.posts.length >= 1) } finally { await b.bridge.stop() }
+    const saved = JSON.parse(readFileSync(join(dir, COUNT_FILE), 'utf8'))
+    assert.equal(saved.off, undefined, `an older "off" is not written back: ${file}`)
+    if (file.startsWith('{"off": true')) assert.equal(saved.hadOff, true, 'remembered, so a later release can tell exactly these people')
+  }
   // a test run that hands over no fetch of its own never reaches the real address
   const c = new LiveCount({ stateDir: tmp(), url: 'https://alfred-gaps.vercel.app/api/alive', version: '0.11.0', now: () => WED })
   assert.equal(c.active, false)

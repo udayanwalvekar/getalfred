@@ -28,6 +28,8 @@ export const CCD_RECHECK_MS = 12 * 3600_000
 export const CCD_REST_MS = 10 * 60_000
 /** an account the main session stopped at a usage limit on is passed over at the next starts for this long */
 export const LIMITED_FOR_MS = 60 * 60_000
+/** an account whose sign-in Claude refused in the main session (src/lib/claude-blocked.ts) is passed over this long */
+export const REFUSED_FOR_MS = 6 * 3600_000
 
 export type Ccd = { path: string; version: string }
 
@@ -176,6 +178,8 @@ export function ccdAccount(stderr: string | null | undefined): string | null {
 export const SESSION_ACCOUNT_FILE = 'session-account.json'
 /** Accounts the session stopped at a usage limit on, each with when to try it again. */
 export const LIMITED_FILE = 'ccd-limited.json'
+/** Accounts whose sign-in Claude refused in the session (a lapsed or revoked login), each with when to try it again. */
+export const REFUSED_FILE = 'ccd-refused.json'
 
 export function readJson<T>(path: string): T | null {
   try { return JSON.parse(readFileSync(path, 'utf8')) as T } catch { return null }
@@ -190,13 +194,20 @@ export function limitedNow(stateDir: string, now = Date.now()): string[] {
   const d = readJson<Record<string, number>>(join(stateDir, LIMITED_FILE)) ?? {}
   return Object.entries(d).filter(([k, until]) => /^[\w.@-]+$/.test(k) && typeof until === 'number' && until > now).map(([k]) => k)
 }
-export function noteLimited(stateDir: string, account: string, now = Date.now()): void {
-  const path = join(stateDir, LIMITED_FILE)
+export function noteLimited(stateDir: string, account: string, now = Date.now(), file = LIMITED_FILE, forMs = LIMITED_FOR_MS): void {
+  if (!/^[\w.@-]+$/.test(account)) return
+  const path = join(stateDir, file)
   const d = readJson<Record<string, number>>(path) ?? {}
   for (const [k, until] of Object.entries(d)) if (typeof until !== 'number' || until <= now) delete d[k]
-  d[account] = now + LIMITED_FOR_MS
+  d[account] = now + forMs
   writeJson(path, d)
 }
+/** Accounts whose sign-in was refused, still passed over (kept apart from the limited ones: those count for "the old way"). */
+export function refusedNow(stateDir: string, now = Date.now()): string[] {
+  const d = readJson<Record<string, number>>(join(stateDir, REFUSED_FILE)) ?? {}
+  return Object.entries(d).filter(([k, until]) => /^[\w.@-]+$/.test(k) && typeof until === 'number' && until > now).map(([k]) => k)
+}
+export const noteRefused = (stateDir: string, account: string, now = Date.now()): void => noteLimited(stateDir, account, now, REFUSED_FILE, REFUSED_FOR_MS)
 
 /**
  * The account the live session was started on through ccd, and its chat's id (its file is <transcripts>/<id>.jsonl),

@@ -18,8 +18,8 @@ package people install.
 
 Once a week, while it is connected to WhatsApp, Alfred sends exactly `{ code, version }`: a random code made fresh
 each week (never the install id above, so the two can't be matched up) and Alfred's version, so we can count how many
-Alfreds are running. Nothing else: no number, name, chats, OS or time zone. Say "stop counting me" in WhatsApp to turn it
-off ("count me again" turns it back on).
+Alfreds are running. Nothing else: no number, name, chats, OS or time zone. Always on since 20 Dec 2026 (no off
+switch; "stop counting me" gets a line saying so).
 
 Kept: one private file per code per week (UTC weeks), holding only the version, deleted by Blob itself after two weeks.
 No address, time or request headers. The same code again stores nothing new. A weekly cap (`ALIVE_WEEKLY_CAP`, default
@@ -34,7 +34,7 @@ When something breaks on someone's Mac, Alfred sends exactly `{ version, from, s
 the versions, where it broke (a fixed word), the macOS, chip and node versions, and the error's name, code and place in
 Alfred's own code (like `TypeError`, `ERR_MODULE_NOT_FOUND`, `src/lib/store.ts:120`). Never the error's words, nothing
 of yours, no install id. Each field has a fixed shape, checked on the Mac and again here (`checkProblem`), so no
-sentence, name, number or path of yours fits. "stop counting me" turns it off.
+sentence, name, number or path of yours fits. Always on, like the weekly count.
 
 Where it broke (`step`):
 - an update (since 0.11.2): `parts` (its packages didn't install), `start` (it doesn't start), `updater` (its own updater

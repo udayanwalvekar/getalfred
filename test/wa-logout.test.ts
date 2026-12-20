@@ -1,0 +1,518 @@
+// WhatsApp logging people's Alfreds out, and a dropped link getting stuck (20 Dec 2026). Reports from other Macs since
+// 0.11.3: three "whatsapp LOGGED_OUT" and one "stuck HELD_BRIDGE_LINK_DOWN" (the watchdog wanted a fifth bridge restart in
+// an hour for a link that was down). What changed, each with its story:
+//   - a stop ends the link and finishes the saved login's writes before the process ends (launchd kills 5 s after asking)
+//   - a link that opens and drops at once is not a fresh start: the reconnect backoff keeps growing
+//   - another client taking the login (440) is fought less and less, and reported
+//   - a link that is down while the bridge still tries is left alone; one that stopped trying is reconnected in place
+//   - every logout report says which kind (src/lib/logout-code.ts)
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { Bridge, REPLACED_WAIT_MS, STABLE_LINK_MS, linkFinisher, linkStep, realWhatsApp, settleLink } from '../src/bridge.ts'
+import { AuthLost } from '../src/lib/auth-state.ts'
+import { logoutCode, reportedLogout } from '../src/lib/logout-code.ts'
+import { ATTEMPT_FRESH_MS, LINK_DOWN_MS, MIN_RESTART_GAP_MS, type WatchInput, decideWatch, emptyState } from '../src/lib/watchdog.ts'
+import { decideBreaks, stuckCode, whyCode } from '../src/lib/break-report.ts'
+import { problemShape } from '../src/lib/problem-report.ts'
+import { FakeSock, tick, tmp } from './helpers.ts'
+
+const REPO = fileURLToPath(new URL('..', import.meta.url))
+const close = (s: FakeSock, statusCode?: number, data?: any) =>
+  s.emit('connection.update', { connection: 'close', lastDisconnect: { error: { output: { statusCode }, ...(data ? { data } : {}) } } })
+const open = (s: FakeSock) => s.emit('connection.update', { connection: 'open' })
+/** the wait (ms) of the reconnect the bridge has scheduled */
+const scheduled = (b: Bridge) => (b as any).reconnectTimer?._idleTimeout as number | undefined
+const cancel = (b: Bridge) => { clearTimeout((b as any).reconnectTimer); (b as any).reconnectTimer = null }
+
+function bridgeWith(o: { dir?: string; version?: string; now?: () => number; linkedAt?: () => number | null; flushAuth?: (ms: number) => Promise<boolean>; makeSocket?: () => Promise<any> } = {}) {
+  const socks: FakeSock[] = []
+  const b = new Bridge({
+    stateDir: o.dir ?? tmp(), port: 0, token: 't', history: null, version: o.version ?? '0.11.4', now: o.now,
+    linkedAt: o.linkedAt ?? (() => null), flushAuth: o.flushAuth,
+    makeSocket: o.makeSocket ?? (async () => { const s = new FakeSock(); socks.push(s); return s }),
+  })
+  return { b, socks }
+}
+
+// ---- reconnects ---------------------------------------------------------------------------------------------------
+
+test('a link WhatsApp drops right after each login is tried less and less often, not every second (no login storm)', async () => {
+  const { b, socks } = bridgeWith()
+  await b.connect()
+  open(socks[0]!); close(socks[0]!, 428)
+  assert.equal(scheduled(b), 1000)
+  cancel(b); await b.connect()
+  open(socks[1]!); close(socks[1]!, 428)
+  assert.equal(scheduled(b), 2000, 'before: every open put the wait back to 1 s, so this loop logged in every second or two')
+  cancel(b); await b.connect()
+  open(socks[2]!); close(socks[2]!, 428)
+  assert.equal(scheduled(b), 4000)
+  cancel(b); await b.stop()
+})
+
+test('a link that stayed up a minute starts again from 1 s', async () => {
+  let t = 1_000_000
+  const { b, socks } = bridgeWith({ now: () => t })
+  await b.connect()
+  open(socks[0]!); close(socks[0]!, 428)
+  cancel(b); await b.connect()
+  open(socks[1]!); t += STABLE_LINK_MS + 1000; close(socks[1]!, 408)
+  assert.equal(scheduled(b), 1000)
+  cancel(b); await b.stop()
+})
+
+test('another client took the login (440): 5 min, then 10, 20 ... at most an hour; twice in an hour is reported', async () => {
+  const { b, socks } = bridgeWith()
+  await b.connect()
+  open(socks[0]!); close(socks[0]!, 440)
+  assert.equal(scheduled(b), REPLACED_WAIT_MS)
+  cancel(b); await b.connect()
+  open(socks[1]!); close(socks[1]!, 440)
+  assert.equal(scheduled(b), 2 * REPLACED_WAIT_MS, 'before: every 5 min forever, two copies of one login taking it from each other')
+  const h = { status: b.status, statusSinceMs: Date.now(), lastDisconnectCode: 440, replacedLastHour: (b as any).lastHour((b as any).replaced).length }
+  assert.equal(h.replacedLastHour, 2)
+  const { breaks } = decideBreaks({}, { now: Date.now(), bridgeLog: null, root: REPO, health: h, network: () => true, note: null, blocked: null, oldestUnanswered: null })
+  assert.deepEqual(breaks.map(x => x.code), ['REPLACED'])
+  for (let i = 0; i < 6; i++) { cancel(b); await b.connect(); close(socks.at(-1)!, 440) }
+  assert.equal(scheduled(b), 3600_000, 'never more than an hour')
+  cancel(b); await b.stop()
+})
+
+test('the watchdog asks for an in-place reconnect: a waiting reconnect goes now, a connection that hangs is ended', async () => {
+  const { b, socks } = bridgeWith()
+  await b.connect()
+  open(socks[0]!); close(socks[0]!, 408)
+  ;(b as any).backoffMs = 60_000
+  cancel(b)
+  ;(b as any).reconnectTimer = setTimeout(() => {}, 60_000)
+  assert.deepEqual(b.reconnectNow('test'), { ok: true, did: 'connecting now' })
+  await tick(10)
+  assert.equal(socks.length, 2, 'connected again at once')
+  // the new connection hangs (no open, no close): ending it brings the bridge's own reconnect
+  let ended = 0
+  ;(socks[1] as any).end = () => { ended++; close(socks[1]!, undefined) }
+  assert.deepEqual(b.reconnectNow('test'), { ok: true, did: 'ended the stuck connection' })
+  assert.equal(ended, 1)
+  assert.equal(scheduled(b), 1000, 'and it comes back in a second')
+  cancel(b)
+  open(socks[1]!)
+  assert.equal(b.reconnectNow('test').ok, false, 'a connected link is left alone')
+  await b.stop()
+})
+
+// ---- stopping -----------------------------------------------------------------------------------------------------
+
+test('a stop ends the link, then waits for the login to be written, before anything closes; the next start knows', async () => {
+  const order: string[] = []
+  const dir = tmp()
+  const { b, socks } = bridgeWith({ dir, flushAuth: async ms => { order.push(`flush ${ms}`); await tick(30); order.push('flushed'); return true } })
+  await b.connect(); open(socks[0]!)
+  ;(socks[0] as any).end = async () => { order.push('end'); await tick(20); order.push('ended') }
+  const close0 = b.store.close.bind(b.store)
+  ;(b.store as any).close = () => { order.push('store closed'); close0() }
+  await b.stop()
+  assert.deepEqual(order, ['end', 'ended', 'flush 2000', 'flushed', 'store closed'], 'before: the link was ended without waiting, the login never flushed')
+  const next = new Bridge({ stateDir: dir, port: 0, token: 't', history: null, version: '0.11.4', makeSocket: async () => new FakeSock() })
+  assert.deepEqual((next as any).prevRun, { version: '0.11.4', clean: true })
+  next.store.close()
+})
+
+test('a stop never hangs on the link: a link that does not end and a login that does not finish still let it stop in time', async () => {
+  const { b, socks } = bridgeWith({ flushAuth: async () => false })
+  await b.connect(); open(socks[0]!)
+  ;(socks[0] as any).end = () => new Promise(() => {})
+  const t0 = Date.now()
+  await b.stop()
+  assert.ok(Date.now() - t0 < 4000, `stopped in ${Date.now() - t0} ms (launchd kills at 5 s)`)
+})
+
+// ---- which logout ----------------------------------------------------------------------------------------------------
+
+test('logout codes: each kind is a fixed word the report can carry', async () => {
+  // the server's own check, when the source has it (an installed copy has no server folder: the release runs the suite there too)
+  const lib = join(import.meta.dirname, '..', 'server', 'gap-reports', 'lib.mjs')
+  const server = existsSync(lib) ? await import(lib) : null
+  const base = { carriedOver: false, beforeOpen: true, linkAgeMs: null, processAgeMs: 30_000, prevRun: { version: '0.11.3', clean: false }, version: '0.11.4', replacedLastHour: 0, attemptsLastHour: 1 }
+  assert.equal(logoutCode(base), 'LOGGED_OUT_LOGIN_AFTER_UPDATE_KILLED')
+  assert.equal(logoutCode({ ...base, prevRun: { version: '0.11.4', clean: true } }), 'LOGGED_OUT_LOGIN_AFTER_RESTART')
+  assert.equal(logoutCode({ ...base, beforeOpen: false, processAgeMs: 3600_000 }), 'LOGGED_OUT_LIVE')
+  assert.equal(logoutCode({ ...base, linkAgeMs: 3 * 3600_000 }), 'LOGGED_OUT_LOGIN_NEW_LINK')
+  assert.equal(logoutCode({ ...base, linkAgeMs: 3 * 3600_000, replacedLastHour: 1 }), 'LOGGED_OUT_LOGIN_REPLACED')
+  assert.equal(logoutCode({ ...base, processAgeMs: 3600_000, attemptsLastHour: 12 }), 'LOGGED_OUT_LOGIN_FLAPPING')
+  assert.equal(logoutCode({ ...base, processAgeMs: 3600_000, attemptsLastHour: 12, webVersionChanged: true }), 'LOGGED_OUT_LOGIN_WEB_VERSION')
+  assert.equal(logoutCode({ ...base, carriedOver: true }), 'LOGGED_OUT_EARLIER')
+  assert.equal(reportedLogout(undefined), 'LOGGED_OUT', 'a bridge from before says nothing more')
+  for (const code of ['LOGGED_OUT_LOGIN_AFTER_UPDATE_KILLED', 'LOGGED_OUT_LOGIN_AFTER_RESTART_KILLED', 'NEVER_LINKED', 'AUTH_MISSING', 'AUTH_UNREADABLE', 'AUTH_NOT_LINKED', 'LOGGED_OUT_EARLIER', 'REPLACED']) {
+    const p = { version: '0.11.4', from: '0.11.4', step: 'whatsapp', macos: '15.6.1', chip: 'arm64', node: '24.22.3', error: '', code, at: '' }
+    assert.equal(problemShape(p), null, code)
+    if (server) assert.ok(server.checkProblem(JSON.stringify(p)).problem, `the server takes ${code}`)
+  }
+})
+
+test('a 401 right after an update whose bridge was killed says so; the same logout met again later keeps its word', async () => {
+  const dir = tmp()
+  const old = bridgeWith({ dir, version: '0.11.3', flushAuth: async () => false })
+  await old.b.stop() // its login's writes did not finish in time: as good as killed
+  const { b, socks } = bridgeWith({ dir, version: '0.11.4' })
+  await b.connect()
+  close(socks[0]!, 401, { tag: 'conflict', attrs: { type: 'device_removed' } })
+  assert.equal(b.status, 'logged_out')
+  assert.equal(b.logoutCode, 'LOGGED_OUT_LOGIN_AFTER_UPDATE_KILLED')
+  await b.stop()
+  // the next start of the same version meets the same logout: the same word, so one report, not two
+  const again = bridgeWith({ dir, version: '0.11.4' })
+  await again.b.connect(); close(again.socks[0]!, 401)
+  assert.equal(again.b.logoutCode, 'LOGGED_OUT_LOGIN_AFTER_UPDATE_KILLED')
+  await again.b.stop()
+  // a later version only finds it: an older logout, not its doing
+  const later = bridgeWith({ dir, version: '0.11.5' })
+  await later.b.connect(); close(later.socks[0]!, 401)
+  assert.equal(later.b.logoutCode, 'LOGGED_OUT_EARLIER')
+  // linking again clears it
+  await later.b.connect(); open(later.socks[1]!)
+  assert.equal(later.b.logoutCode, null)
+  assert.equal(later.b.store.getMeta('logout_code'), '')
+  cancel(later.b); await later.b.stop()
+})
+
+test('linked again after a logout: a 401 at the new link\'s first login is a new logout (NEW_LINK), told on the Mac', async () => {
+  const dir = tmp()
+  const told: string[] = []
+  const first = new Bridge({ stateDir: dir, port: 0, token: 't', history: null, version: '0.11.4', linkedAt: () => null, makeSocket: async () => new FakeSock(),
+    notifyMac: async (_t, text) => { told.push(text); return true } })
+  await first.connect(); close((first as any).sock, 401)
+  await tick(10)
+  await first.stop()
+  assert.equal(told.length, 1)
+  // `link` makes a new link (it writes linked-at); the bridge after it is refused at its first login
+  await tick(30)
+  const relinked = Date.now() - 10 // after the logout
+  const next = new Bridge({ stateDir: dir, port: 0, token: 't', history: null, version: '0.11.4', linkedAt: () => relinked, makeSocket: async () => new FakeSock(),
+    notifyMac: async (_t, text) => { told.push(text); return true } })
+  await next.connect(); close((next as any).sock, 401)
+  assert.equal(next.logoutCode, 'LOGGED_OUT_LOGIN_NEW_LINK', 'not LOGGED_OUT_EARLIER: that would hide the case this is for (fresh review)')
+  await tick(10)
+  assert.equal(told.length, 2, 'and she is told again')
+  await next.stop()
+})
+
+test('stopped while a socket was still being made: it is ended, never left holding the login after the stop', async () => {
+  let release!: () => void
+  const late = new FakeSock()
+  let ended = 0
+  ;(late as any).end = () => { ended++ }
+  const b = new Bridge({ stateDir: tmp(), port: 0, token: 't', history: null, makeSocket: () => new Promise(r => { release = () => r(late) }) })
+  const making = b.connect()
+  await b.stop()
+  release(); await making
+  assert.equal(ended, 1)
+  assert.equal(b.status, 'stopped')
+  open(late)
+  assert.equal(b.status, 'stopped', 'its open never brings a stopped bridge back')
+})
+
+test('a 401 while connected, a day after linking; one an hour after linking', async () => {
+  let t = Date.parse('2026-12-19T10:00:00Z')
+  const { b, socks } = bridgeWith({ now: () => t, linkedAt: () => Date.parse('2026-12-19T09:00:00Z') })
+  await b.connect(); open(socks[0]!)
+  close(socks[0]!, 401)
+  assert.equal(b.logoutCode, 'LOGGED_OUT_LIVE_NEW_LINK')
+  await b.stop()
+  const quiet = bridgeWith({ now: () => t, linkedAt: () => Date.parse('2026-12-10T09:00:00Z') })
+  await quiet.b.connect(); open(quiet.socks[0]!)
+  ;(quiet.b as any).startedAt = Date.now() - 3600_000 // an hour into its run
+  close(quiet.socks[0]!, 401)
+  assert.equal(quiet.b.logoutCode, 'LOGGED_OUT_LIVE')
+  await quiet.b.stop()
+})
+
+test('a reconnect on another WhatsApp Web build that WhatsApp answers with 401 is counted as such (Baileys #2110)', async () => {
+  let build = '2.3000.1'
+  const { b } = bridgeWith({ makeSocket: async () => { const s: any = new FakeSock(); s.waVersion = build; socksMade.push(s); return s } })
+  const socksMade: FakeSock[] = []
+  ;(b as any).startedAt = Date.now() - 3600_000 // an hour into its run: not just restarted
+  await b.connect(); open(socksMade[0]!)
+  close(socksMade[0]!, 428)
+  cancel(b)
+  build = '2.3000.2'
+  await b.connect()
+  close(socksMade[1]!, 401, { tag: 'conflict', attrs: { type: 'device_removed' } })
+  assert.equal(b.logoutCode, 'LOGGED_OUT_LOGIN_WEB_VERSION')
+  await b.stop()
+})
+
+test('never linked is not a logout; a login folder that is gone, or unreadable, says so (never a new identity, no loop)', async () => {
+  const never = bridgeWith()
+  never.b.noLogin()
+  assert.equal(never.b.status, 'logged_out')
+  assert.equal(never.b.logoutCode, 'NEVER_LINKED', 'before: reported as LOGGED_OUT, like a Mac WhatsApp removed')
+  await never.b.stop()
+  const gone = bridgeWith()
+  gone.b.store.setMeta('first_connected_at', '1765000000')
+  gone.b.noLogin()
+  assert.equal(gone.b.logoutCode, 'AUTH_MISSING')
+  await gone.b.stop()
+  let made = 0
+  const told: string[] = []
+  const torn = new Bridge({ stateDir: tmp(), port: 0, token: 't', history: null, notifyMac: async (_t, text) => { told.push(text); return true },
+    makeSocket: async () => { made++; throw new AuthLost('unreadable') } })
+  await torn.connect() // no throw: the bridge stays up and says why
+  await tick(1200)
+  assert.equal(made, 1, 'no reconnect loop on a login that can\'t be read')
+  assert.equal(torn.status, 'logged_out')
+  assert.equal(torn.logoutCode, 'AUTH_UNREADABLE')
+  assert.equal(told.length, 1, 'she is told on the Mac, once (before: a new identity, silently)')
+  assert.match(told[0]!, /lost its WhatsApp link on this Mac.*link .*WhatsApp again/)
+  await torn.stop()
+  const empty = bridgeWith({ makeSocket: async () => { throw new AuthLost('not_linked') } })
+  empty.b.store.setMeta('first_connected_at', '1765000000')
+  await empty.b.connect()
+  assert.equal(empty.b.logoutCode, 'AUTH_NOT_LINKED')
+  await empty.b.stop()
+  // the same on a Mac that never connected: a link started and never scanned (its login holds no account yet)
+  const unscanned = bridgeWith({ makeSocket: async () => { throw new AuthLost('not_linked') } })
+  await unscanned.b.connect()
+  assert.equal(unscanned.b.logoutCode, 'NEVER_LINKED')
+  await unscanned.b.stop()
+})
+
+test('the report carries the bridge\'s word', () => {
+  const report = (health: any) => decideBreaks({}, { now: Date.now(), bridgeLog: null, root: REPO, health, network: () => true, note: null, blocked: null, oldestUnanswered: null }).breaks
+  assert.deepEqual(report({ status: 'logged_out', logoutCode: 'NEVER_LINKED' }).map(b => b.code), ['NEVER_LINKED'])
+  assert.deepEqual(report({ status: 'logged_out', logoutCode: 'LOGGED_OUT_LOGIN_AFTER_UPDATE_KILLED' }).map(b => b.code), ['LOGGED_OUT_LOGIN_AFTER_UPDATE_KILLED'])
+  assert.deepEqual(report({ status: 'logged_out', logoutCode: 'not a word' }).map(b => b.code), ['LOGGED_OUT'])
+  assert.deepEqual(report({ status: 'logged_out' }).map(b => b.code), ['LOGGED_OUT'])
+})
+
+// ---- the watchdog and a dropped link -------------------------------------------------------------------------------
+
+const T0 = 1_800_000_000_000
+function linkDown(now: number, o: { lastAttemptAt?: number | null; code?: number; network?: boolean | null } = {}): WatchInput {
+  return {
+    now,
+    health: { status: 'reconnecting', statusSinceMs: T0, lastDisconnectCode: o.code ?? 408, ...(o.lastAttemptAt !== undefined ? { lastAttemptAt: o.lastAttemptAt } : {}) },
+    network: o.network ?? true,
+    queue: { queued: 0, lastHisMessageAt: null, lastReplyAt: null, unanswered: [], oldestUndeliveredAt: null },
+    channelCursor: 0,
+    session: { running: false, startedAt: null, busy: null, claudeArgs: null },
+    heartbeat: null, channelInSession: null, unansweredSeen: null, intended: null, rollover: null,
+  }
+}
+
+test('a link down while the bridge still tries by itself (offline, WhatsApp down): no restarts at all, so nothing is held back', () => {
+  let st = emptyState()
+  const actions: string[] = []
+  // an hour of a link down, the bridge trying every minute; the watchdog looks every 20 s
+  for (let t = T0 + LINK_DOWN_MS + 1000; t < T0 + 3600_000; t += 20_000) {
+    const r = decideWatch(linkDown(t, { lastAttemptAt: t - 50_000 }), st)
+    st = r.state
+    actions.push(r.action.do === 'none' ? (r.action.note.startsWith('HELD BACK') ? 'held' : 'none') : r.action.do)
+  }
+  assert.ok(actions.every(a => a === 'none'), `before: 4 bridge restarts, then HELD BACK: ${[...new Set(actions)]}`)
+  assert.equal(st.restarts.bridge.length, 0)
+  const last = decideWatch(linkDown(T0 + 20 * 60_000, { lastAttemptAt: T0 + 20 * 60_000 - 30_000 }), emptyState())
+  assert.match((last.action as any).note, /reconnecting by itself.*not restarting/)
+})
+
+test('a link that stopped trying: reconnected in place first, a restart only if that brought no new try', () => {
+  const stale = T0 + 60_000
+  let now = T0 + LINK_DOWN_MS + ATTEMPT_FRESH_MS
+  let r = decideWatch(linkDown(now, { lastAttemptAt: stale }), emptyState())
+  assert.equal(r.action.do, 'reconnect_bridge')
+  now += 60_000
+  r = decideWatch(linkDown(now, { lastAttemptAt: stale }), r.state)
+  assert.equal(r.action.do, 'none', 'given time to work')
+  // it worked: a new try, which then hung again: another in-place reconnect, still no restart
+  const tried = now + 10_000
+  now = tried + ATTEMPT_FRESH_MS + 1000
+  r = decideWatch(linkDown(now, { lastAttemptAt: tried }), r.state)
+  assert.equal(r.action.do, 'reconnect_bridge')
+  // this time no new try came of it: only now the bridge is restarted
+  now += MIN_RESTART_GAP_MS
+  r = decideWatch(linkDown(now, { lastAttemptAt: tried }), r.state)
+  assert.equal(r.action.do, 'restart_bridge')
+  assert.match((r.action as any).reason, /last code 408/)
+})
+
+test('a bridge from before (no last try in its health) is restarted as it always was', () => {
+  const r = decideWatch(linkDown(T0 + LINK_DOWN_MS + 1000), emptyState())
+  assert.equal(r.action.do, 'restart_bridge')
+})
+
+test('held back for a link down: the report carries the link\'s last code', () => {
+  assert.equal(whyCode('WhatsApp link reconnecting for 5 min (last code 408)'), 'LINK_DOWN_408')
+  assert.equal(whyCode('WhatsApp link connecting for 4 min'), 'LINK_DOWN')
+  assert.equal(stuckCode('HELD BACK: bridge restart needed (WhatsApp link reconnecting for 9 min (last code 428)) but 4 restarts in the last hour'), 'HELD_BRIDGE_LINK_DOWN_428')
+})
+
+// ---- the real wiring, with a stand-in Baileys (nothing reaches WhatsApp) ---------------------------------------------
+
+async function fakeBaileys() {
+  const real: any = await import('@whiskeysockets/baileys')
+  const made: any[] = []
+  const lib = {
+    initAuthCreds: real.initAuthCreds, BufferJSON: real.BufferJSON, proto: real.proto,
+    makeCacheableSignalKeyStore: (keys: any) => keys,
+    Browsers: { macOS: (n: string) => ['Mac OS', n, '14.0'] },
+    fetchLatestWaWebVersion: async () => ({ version: [2, 3000, 1], isLatest: true }),
+    makeWASocket: (cfg: any) => { const ev = new EventEmitter(); const s = { ev, cfg, ws: null }; made.push(s); return s },
+  }
+  return { lib, made, real }
+}
+
+test('one saved login per process: every reconnect uses the same one, never creds.json read back from disk', async () => {
+  const { lib, made, real } = await fakeBaileys()
+  const dir = tmp()
+  writeFileSync(join(dir, 'creds.json'), JSON.stringify({ ...real.initAuthCreds(), me: { id: '15550100001:7@s.whatsapp.net' } }, real.BufferJSON.replacer))
+  const wa = await realWhatsApp(dir, { requireLinked: true, lib })
+  await wa.make()
+  made[0].cfg.auth.creds.nextPreKeyId = 31 // the live socket moved on; its write is still to come
+  writeFileSync(join(dir, 'creds.json'), '{"torn":') // what a cut-off write by an older version leaves
+  await wa.make()
+  assert.equal(made[1].cfg.auth.creds, made[0].cfg.auth.creds, 'the same login object')
+  assert.equal(made[1].cfg.auth.creds.nextPreKeyId, 31)
+  made[1].ev.emit('creds.update', {})
+  assert.equal(await wa.flush(2000), true)
+  assert.equal(JSON.parse(readFileSync(join(dir, 'creds.json'), 'utf8')).nextPreKeyId, 31, 'saved whole')
+  // a login with no linked account: never a new identity behind a code nobody sees
+  const unlinked = tmp()
+  writeFileSync(join(unlinked, 'creds.json'), JSON.stringify(real.initAuthCreds(), real.BufferJSON.replacer))
+  await assert.rejects((await realWhatsApp(unlinked, { requireLinked: true, lib })).make(), (e: any) => e instanceof AuthLost && e.why === 'not_linked')
+  const tornDir = tmp()
+  writeFileSync(join(tornDir, 'creds.json'), '{"noise')
+  await assert.rejects((await realWhatsApp(tornDir, { requireLinked: true, lib })).make(), (e: any) => e instanceof AuthLost && e.why === 'unreadable')
+})
+
+// ---- the link step ----------------------------------------------------------------------------------------------------
+
+test('the link step ends once: the link closed, then the login written, then the exit (before: an exit 4 s in, or at once on a stop)', async () => {
+  const order: string[] = []
+  const finish = linkFinisher({
+    end: async () => { order.push('end'); await tick(10) },
+    flush: async ms => { order.push(`flush ${ms}`); await tick(10); return true },
+    exit: code => order.push(`exit ${code}`),
+  })
+  await Promise.all([finish(0), finish(143)])
+  assert.deepEqual(order, ['end', 'flush 3000', 'exit 0'])
+})
+
+test('the link step waits for the first sync to be written: quiet for 3 s, at least 4 s, at most 30 s', async () => {
+  let t = 0
+  const wait = async (ms: number) => { t += ms }
+  let lastWrite = 0
+  assert.equal(await settleLink(() => lastWrite, { now: () => t, wait }), 'quiet')
+  assert.ok(t >= 4000 && t < 4500, `nothing written: done after the minimum (${t} ms)`)
+  t = 0
+  // writes keep coming for 10 s (812 pre-keys, the phone's first messages), then stop
+  assert.equal(await settleLink(() => (t < 10_000 ? (lastWrite = t) : lastWrite), { now: () => t, wait }), 'quiet')
+  assert.ok(t >= 12_500 && t < 13_500, `3 s after the last write (${t} ms)`)
+  t = 0
+  assert.equal(await settleLink(() => t, { now: () => t, wait }), 'max')
+  assert.ok(t >= 30_000 && t < 30_500)
+})
+
+/** the link step with a stand-in WhatsApp: its sockets, what it said, how it exited */
+function linkRig(o: { holdMake?: boolean } = {}) {
+  const sessionDir = join(tmp(), 'session')
+  mkdirSync(sessionDir, { recursive: true })
+  writeFileSync(join(sessionDir, 'creds.json'), '{"new":"login"}')
+  const socks: any[] = []
+  const said: string[] = []
+  const exits: number[] = []
+  let resets = 0
+  let settled!: () => void
+  let made!: () => void
+  const sockOf = () => { const s: any = { ev: new EventEmitter(), ended: 0, end: () => { s.ended++ } }; socks.push(s); return s }
+  const step = linkStep({
+    sessionDir,
+    link: {
+      make: async () => { if (o.holdMake && socks.length) await new Promise<void>(r => { made = r }); return sockOf() },
+      flush: async () => true, reset: () => { resets++ }, lastWriteAt: () => 0,
+    },
+    linked: () => said.push('LINKED'), failed: () => said.push('PAIR_FAILED'), exit: c => exits.push(c),
+    settle: () => new Promise<void>(r => { settled = r }), retryMs: 30,
+  })
+  const ev = (i: number, u: any) => socks[i].ev.emit('connection.update', u)
+  return { step, socks, said, exits, sessionDir, ev, resets: () => resets, settle: () => settled(), make: () => made() }
+}
+const shut = (code?: number) => ({ connection: 'close', lastDisconnect: { error: { output: { statusCode: code } } } })
+
+test('the link step: logged out after LINKED is a failed link, never a wiped login started over behind a success', async () => {
+  const r = linkRig()
+  await r.step.start()
+  r.ev(0, { connection: 'open' })
+  r.ev(0, shut(401)) // WhatsApp logs the new link out while its first sync is still being written
+  await tick(20)
+  assert.deepEqual(r.said, ['LINKED', 'PAIR_FAILED'])
+  assert.deepEqual(r.exits, [2], 'before: it started over and still exited 0, so setup said "WhatsApp linked"')
+  assert.equal(r.resets(), 0)
+  assert.ok(existsSync(join(r.sessionDir, 'creds.json')), 'the login is kept: the bridge meets the same 401 and reports a logout right after a link')
+  assert.equal(r.socks.length, 1, 'no new code, no new connection')
+  r.settle(); await tick(10)
+  assert.deepEqual(r.exits, [2], 'one ending only')
+})
+
+test('the link step: once ending, a waiting retry is cancelled and a socket made meanwhile is ended at once', async () => {
+  const r = linkRig()
+  await r.step.start()
+  r.ev(0, { connection: 'open' })
+  r.ev(0, shut(428)) // dropped during the first sync: a retry waits 30 ms
+  await r.step.stop(0)
+  await tick(80)
+  assert.deepEqual(r.exits, [0])
+  assert.equal(r.socks.length, 1, 'before: the retry opened a new connection on the login while the process exited')
+  const h = linkRig({ holdMake: true })
+  await h.step.start()
+  h.ev(0, shut(515)) // the restart WhatsApp asks for right after a scan: a new socket is being made
+  await tick(5)
+  void h.step.stop(143)
+  await tick(10)
+  h.make(); await tick(10)
+  assert.equal(h.socks.length, 2)
+  assert.equal(h.socks[1].ended, 1, 'the socket that came after the end is ended, never used')
+  h.ev(1, { connection: 'open' })
+  assert.deepEqual(h.said, [], 'and it never says LINKED')
+})
+
+test('the link step: a saved login logged out before it opens still starts over once, with a new code', async () => {
+  const r = linkRig()
+  await r.step.start()
+  r.ev(0, shut(401))
+  await tick(20)
+  assert.equal(r.resets(), 1)
+  assert.ok(!existsSync(join(r.sessionDir, 'creds.json')), 'the old login is gone')
+  assert.equal(r.socks.length, 2)
+  assert.deepEqual(r.exits, [])
+  r.ev(1, shut(401)) // and again: a failed link
+  await tick(20)
+  assert.deepEqual(r.said, ['PAIR_FAILED'])
+  assert.deepEqual(r.exits, [2])
+})
+
+test('bin/cli: the link step is never cut off, and nothing goes on while it still holds the login', () => {
+  const cli = readFileSync(join(REPO, 'bin', 'cli'), 'utf8')
+  const fn = /^end_pair\(\) \{[\s\S]*?\n\}/m.exec(cli)?.[0]
+  assert.ok(fn, 'end_pair is in bin/cli')
+  const dir = tmp()
+  // a link step that is still writing when it is linked, and one that finishes its writes when asked to stop
+  const child = (exitAfterMs: number, onTerm: boolean) => `const fs=require('fs');const f=${JSON.stringify(join(dir, 'done'))};` +
+    `${onTerm ? `process.on('SIGTERM',()=>setTimeout(()=>{fs.writeFileSync(f,'term');process.exit(0)},800));` : ''}` +
+    `setTimeout(()=>{fs.writeFileSync(f,'settled');process.exit(0)},${exitAfterMs});setInterval(()=>{},1e6)`
+  const run = (linked: number, js: string) => {
+    rmSync(join(dir, 'done'), { force: true })
+    const script = `${fn}\n${JSON.stringify(process.execPath)} -e ${shq(js)} &\npid=$!\nsleep 0.3\nend_pair $pid ${linked}\nkill -0 $pid 2>/dev/null && echo ALIVE\ncat ${shq(join(dir, 'done'))} 2>/dev/null || echo NONE\n`
+    return spawnSync('/bin/zsh', ['-c', script], { encoding: 'utf8', timeout: 60_000 }).stdout.trim()
+  }
+  assert.equal(run(1, child(1500, false)), 'settled', 'linked: it ends by itself once its first sync is written (before: killed at once)')
+  assert.equal(run(0, child(60_000, true)), 'term', 'not linked: asked to stop, it finishes before anything goes on')
+  assert.match(cli, /launchctl bootout \$DOMAIN\/\$LABEL_PREFIX\.bridge 2>\/dev\/null\n\s+gone \$LABEL_PREFIX\.bridge/, 'link again: the bridge is gone before the old login is used to unlink')
+  assert.match(cli, /end_pair \$pid \$linked\n\s+grep -q '\^PAIR_FAILED' \$STATE\/pair\.log && linked=0/, 'a link logged out during its first sync is not "linked"')
+})
+
+const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`

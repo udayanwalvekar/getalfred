@@ -652,7 +652,7 @@ cmd_install() {
   sleep 0.6
 
   # 3. WhatsApp
-  if [[ -s $STATE/session/creds.json ]]; then
+  if wa_linked; then
     done_add "$(okline 'WhatsApp is linked' "to link again: $RUN link")"
   elif link_whatsapp; then done_add "$(okline 'WhatsApp linked' 'this laptop is under Linked devices on your phone')"
   else done_add "$(skipline 'WhatsApp not linked yet' "$RUN link when you have your phone")"; setup_report WHATSAPP_NOT_LINKED
@@ -848,6 +848,15 @@ claude_fallback() {
   (umask 077; print -rn -- $t > $STATE/claude-token.tmp && mv $STATE/claude-token.tmp $STATE/claude-token)
   print -r -- "$(date -u +%FT%TZ) a token from claude setup-token is in use: the login could not be used from the background" >> $STATE/account-note
   env -i HOME=$HOME USER=${USER:-$(id -un)} PATH=/usr/bin:/bin CLAUDE_WA_STATE=$STATE CLAUDE_WA_CONFIG=$CONF CLAUDE_WA_CLAUDE_BIN=$(find_claude) $NODE $APP/current/scripts/try-talker.ts >>$LOG 2>&1
+}
+
+# The saved WhatsApp login holds a linked account, read the way the bridge reads it (src/lib/auth-state.ts: creds.json,
+# else its copy creds.json.bak). A link started and never scanned leaves a creds.json with no account in it (saved when
+# WhatsApp first answers, before any scan): the bridge can't use it (NEVER_LINKED), so the setup shows the code again
+# (21 Dec 2026, a 0.11.4 report: before, a setup run again said "WhatsApp is linked" and Alfred stayed unlinked).
+wa_linked() {
+  $NODE -e 'const fs=require("fs");for(const f of process.argv.slice(1)){let j;try{j=JSON.parse(fs.readFileSync(f,"utf8"))}catch{continue};if(!j||typeof j!=="object"||Array.isArray(j))continue;process.exit(j.me&&j.me.id?0:1)}process.exit(1)' \
+    $STATE/session/creds.json $STATE/session/creds.json.bak 2>/dev/null
 }
 
 link_whatsapp() {

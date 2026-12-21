@@ -515,4 +515,53 @@ test('bin/cli: the link step is never cut off, and nothing goes on while it stil
   assert.match(cli, /end_pair \$pid \$linked\n\s+grep -q '\^PAIR_FAILED' \$STATE\/pair\.log && linked=0/, 'a link logged out during its first sync is not "linked"')
 })
 
+/** The setup's WhatsApp step (bin/cli cmd_install, "3. WhatsApp"), run alone: what it tells the person, "CODE SHOWN" when
+ *  it shows a code to scan (the code itself is a stand-in that nobody scans). */
+function setupWhatsAppStep(state: string): string {
+  const cli = readFileSync(join(REPO, 'bin', 'cli'), 'utf8')
+  const step = /^  # 3\. WhatsApp\n[\s\S]*?\n  fi\n/m.exec(cli)?.[0]
+  assert.ok(step, "the setup's WhatsApp step is in bin/cli")
+  const helper = /^wa_linked\(\) \{[\s\S]*?\n\}/m.exec(cli)?.[0] ?? ''
+  const script = `${helper}\nNODE=${shq(process.execPath)} STATE=${shq(state)} RUN=alfred\n` +
+    `link_whatsapp() { print 'CODE SHOWN'; return 1 }\nokline() { print -r -- "ok: $1 ($2)" }\nskipline() { print -r -- "skipped: $1 ($2)" }\n` +
+    `done_add() { print -r -- "$1" }\nsetup_report() { print -r -- "report: $1" }\n${step}`
+  const r = spawnSync('/bin/zsh', ['-c', script], { encoding: 'utf8', timeout: 60_000 })
+  return r.stdout + r.stderr
+}
+
+test('setup again after a link nobody scanned: the code is shown again, never "WhatsApp is linked" over a login the bridge calls NEVER_LINKED', async () => {
+  // a 0.11.4 report: whatsapp NEVER_LINKED. The link step saves its new login as soon as WhatsApp first answers, before
+  // any scan (Baileys: the edge routing it sends). Nobody scans (Ctrl-C, the page's minutes run out, the window closed):
+  // the folder keeps a login with no account in it.
+  const { lib, made } = await fakeBaileys()
+  const state = tmp(), dir = join(state, 'session')
+  const wa = await realWhatsApp(dir, { onQr: () => {}, lib })
+  await wa.make()
+  made[0].ev.emit('creds.update', {})
+  assert.equal(await wa.flush(2000), true)
+  assert.ok(readFileSync(join(dir, 'creds.json'), 'utf8').length > 0, 'a login file, not empty')
+  // the bridge can't use it: NEVER_LINKED, told to nobody (the setup is where she hears it)
+  await assert.rejects((await realWhatsApp(dir, { requireLinked: true, lib })).make(), (e: any) => e instanceof AuthLost && e.why === 'not_linked')
+  // so the setup, run again (a repair, npx with a newer version, the Claude app's "repair"), must show the code again
+  const again = setupWhatsAppStep(state)
+  assert.doesNotMatch(again, /WhatsApp is linked/, 'before: "WhatsApp is linked" and no code, so Alfred stayed unlinked and silent')
+  assert.match(again, /^CODE SHOWN$/m)
+  assert.match(again, /skipped: WhatsApp not linked yet \(alfred link when you have your phone\)/)
+  assert.match(again, /report: WHATSAPP_NOT_LINKED/)
+  // scanned: the same login now holds the account, and the setup leaves it as it is
+  made[0].cfg.auth.creds.me = { id: '15550100001:7@s.whatsapp.net', name: 'Sam' }
+  made[0].ev.emit('creds.update', {})
+  made[0].ev.emit('creds.update', {}) // a later save: the copy kept before it (creds.json.bak) holds the account too
+  assert.equal(await wa.flush(2000), true)
+  const linked = setupWhatsAppStep(state)
+  assert.match(linked, /ok: WhatsApp is linked/)
+  assert.doesNotMatch(linked, /CODE SHOWN/)
+  // a torn creds.json with that copy: the bridge reads the copy (src/lib/auth-state.ts), and so does the setup
+  writeFileSync(join(dir, 'creds.json'), '{"noise')
+  assert.match(setupWhatsAppStep(state), /ok: WhatsApp is linked/)
+  // no login at all: the code, as before
+  rmSync(dir, { recursive: true, force: true })
+  assert.match(setupWhatsAppStep(state), /^CODE SHOWN$/m)
+})
+
 const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`

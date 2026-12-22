@@ -9,12 +9,12 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { Bridge, REPLACED_WAIT_MS, STABLE_LINK_MS, linkFinisher, linkStep, realWhatsApp, settleLink } from '../src/bridge.ts'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { Bridge, REPLACED_WAIT_MS, STABLE_LINK_MS, linkFinisher, linkStep, pairPage, realWhatsApp, settleLink } from '../src/bridge.ts'
 import { AuthLost } from '../src/lib/auth-state.ts'
 import { logoutCode, reportedLogout } from '../src/lib/logout-code.ts'
 import { ATTEMPT_FRESH_MS, LINK_DOWN_MS, MIN_RESTART_GAP_MS, type WatchInput, decideWatch, emptyState } from '../src/lib/watchdog.ts'
@@ -563,6 +563,68 @@ test('setup again after a link nobody scanned: the code is shown again, never "W
   // no login at all: the code, as before
   rmSync(dir, { recursive: true, force: true })
   assert.match(setupWhatsAppStep(state), /^CODE SHOWN$/m)
+})
+
+/** NODE_OPTIONS that make a child `bridge.ts --pair` meet a stand-in WhatsApp: it gives a code to scan at once, and nobody
+ *  scans it. The rest is the real link step, its process and its page; nothing reaches the network. */
+function noScanWhatsApp(): string {
+  const dir = tmp()
+  writeFileSync(join(dir, 'baileys.mjs'), `import { EventEmitter } from 'node:events'
+export const initAuthCreds = () => ({}), BufferJSON = { replacer: (_k, v) => v, reviver: (_k, v) => v }, proto = {}
+export const makeCacheableSignalKeyStore = keys => keys, Browsers = { macOS: n => ['Mac OS', n, '14.0'] }
+export const fetchLatestWaWebVersion = async () => ({ version: [2, 3000, 1], isLatest: true })
+export default () => { const ev = new EventEmitter(); setTimeout(() => ev.emit('connection.update', { qr: '2@' + 'A'.repeat(200) }), 50); setInterval(() => {}, 1e6); return { ev, ws: null, end() {} } }
+`)
+  writeFileSync(join(dir, 'hook.mjs'), `import { registerHooks } from 'node:module'
+registerHooks({ resolve: (s, c, next) => s === '@whiskeysockets/baileys' ? { url: ${JSON.stringify(pathToFileURL(join(dir, 'baileys.mjs')).href)}, shortCircuit: true } : next(s, c) })
+`)
+  return `--import=${pathToFileURL(join(dir, 'hook.mjs')).href}`
+}
+const HAS_CODE = /alt="The code to scan"/, KEEPS_UP = /http-equiv="refresh"/
+/** a page without its pictures, so a failing check prints something readable */
+const readPage = (p: string) => readFileSync(p, 'utf8').replace(/data:image\/png;base64,[A-Za-z0-9+/=]+/g, '(picture)')
+
+test('the link step ended with nobody scanning: its page says so and how to get a new code, never a dead code that "keeps up by itself"', async () => {
+  // 0.11.4 to 0.11.6 reports: whatsapp NEVER_LINKED. The setup waits 5 or 10 minutes for the scan, then stops the link step;
+  // the page stays open in her browser. Whoever came back to it later scanned a code WhatsApp no longer knew.
+  const NODE_OPTIONS = noScanWhatsApp()
+  for (const [signal, code] of [['SIGTERM', 143], ['SIGINT', 130], ['SIGHUP', 129]] as const) { // time ran out, Ctrl-C, the window closed
+    const state = tmp(), page = join(state, 'pair.html')
+    const p = spawn(process.execPath, [join(REPO, 'src', 'bridge.ts'), '--pair'], { env: { ...process.env, CLAUDE_WA_NO_CONFIG: '1', CLAUDE_WA_STATE: state, NODE_OPTIONS }, stdio: ['ignore', 'pipe', 'pipe'] })
+    let out = '', err = ''
+    p.stdout.on('data', d => { out += d }); p.stderr.on('data', d => { err += d })
+    const ended = new Promise<number | null>(r => p.on('exit', r))
+    for (let i = 0; i < 200 && !out.includes('QR_READY'); i++) await tick(100)
+    assert.match(out, /QR_READY/, err)
+    assert.match(readPage(page), HAS_CODE, 'while it waits: the code')
+    p.kill(signal)
+    const exit = await ended
+    const after = readPage(page)
+    assert.doesNotMatch(after, HAS_CODE, `${signal}; before: the dead code stayed on the page, "This page keeps up by itself"`)
+    assert.match(after, /<h1>Not linked<\/h1>.*For a new code, ask Claude to link WhatsApp again, or run npx getalfred link in Terminal\./s, signal)
+    assert.match(after, KEEPS_UP, `${signal}: a tab still open shows the new code by itself once a link starts again`)
+    assert.equal(exit, code, signal)
+  }
+})
+
+test('a link started again opens its own page, never the last one\'s ("Linked ✓" or "Not linked" stays on the screen, with no code)', () => {
+  const cli = readFileSync(join(REPO, 'bin', 'cli'), 'utf8')
+  const fns = ['link_whatsapp', 'end_pair'].map(n => new RegExp(`^${n}\\(\\) \\{[\\s\\S]*?\\n\\}`, 'm').exec(cli)?.[0])
+  assert.ok(fns.every(Boolean), 'link_whatsapp and end_pair are in bin/cli')
+  const NODE_OPTIONS = noScanWhatsApp()
+  for (const [last, html] of [['linked before', pairPage({ linked: true })], ['failed before', pairPage({ failed: 'WhatsApp logged this link out.' })], ['the first link', null]] as const) {
+    const state = tmp(), app = tmp(), page = join(state, 'pair.html'), opened = join(app, 'opened.html')
+    symlinkSync(REPO, join(app, 'current'))
+    if (html) writeFileSync(page, html)
+    // the browser: it reads the page the moment it is opened. Then, once the code is there, the wait is over (nobody scans)
+    const script = `${fns.join('\n')}\nNODE=${shq(process.execPath)} STATE=${shq(state)} APP=${shq(app)} LOG=${shq(join(app, 'log'))} FANCY=0 STANDIN_VAR=NONE_SET\n` +
+      `clear_screen() { : }\nheader() { : }\nsay() { : }\nopen() { cp $1 ${shq(opened)}; local i; for i in {1..100}; do grep -q QR_READY $STATE/pair.log && break; sleep 0.1; done; kill $pid }\n` +
+      `link_whatsapp && print LINKED || print 'NOT LINKED'\n`
+    const r = spawnSync('/bin/zsh', ['-c', script], { encoding: 'utf8', timeout: 60_000, env: { ...process.env, CLAUDE_WA_NO_CONFIG: '1', CLAUDE_WA_STATE: state, NODE_OPTIONS } })
+    assert.equal(r.stdout.trim(), 'NOT LINKED', r.stderr)
+    assert.match(readPage(opened), KEEPS_UP, `${last}: the page opened goes on to show the code; before: the last link's page, which never changes`)
+    assert.doesNotMatch(readPage(page), HAS_CODE, `${last}: ended, no dead code`)
+  }
 })
 
 test('setup again on a Mac WhatsApp logged out: the code is shown, never "WhatsApp is linked" over a login WhatsApp refuses', async () => {

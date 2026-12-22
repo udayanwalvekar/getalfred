@@ -884,7 +884,9 @@ link_whatsapp() {
   : > $STATE/pair.log
   $NODE $APP/current/src/bridge.ts --pair > $STATE/pair.log 2>>$LOG &
   local pid=$! i
-  for i in {1..30}; do [[ -s $STATE/pair.html ]] && break; sleep 0.5; done
+  # opened once this link step has written it (PAIR_PAGE), never the last one's: a page that ended "Linked" or "Not linked"
+  # doesn't refresh, so it stayed on the screen and the code was never seen (22 Dec 2026)
+  for i in {1..30}; do grep -q '^PAIR_PAGE' $STATE/pair.log && break; kill -0 $pid 2>/dev/null || break; sleep 0.5; done
   [[ -z ${(P)STANDIN_VAR} ]] && open $STATE/pair.html 2>/dev/null
   # the same words as the page and SETUP.md: iPhone and Android, and the four-device limit before it bites (FR-4, SB-7)
   say "  Link WhatsApp: on your phone, open WhatsApp > Linked devices > Link a device."

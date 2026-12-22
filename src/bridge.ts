@@ -7945,8 +7945,10 @@ export async function realDownload(raw: any, sock: SockLike | null, download: Do
  * who set it up from a chat in the Claude app this page IS the welcome (28 Nov 2026: "the app is the one that I should
  * optimise for"): the owner's own picture on top (assets/alfred-page.png, inlined so the page is one file), the code,
  * three short steps. (Linking by an 8-character phone-number code was tried first and WhatsApp refused it: QR only.)
+ * `ended`: the link step stopped with nobody having scanned (the setup's 5 or 10 minutes ran out, Ctrl-C, the window
+ * closed). It keeps refreshing, so a tab still open shows the new code once a link starts again.
  */
-export function pairPage(state: { qrDataUrl?: string; linked?: boolean; failed?: string }): string {
+export function pairPage(state: { qrDataUrl?: string; linked?: boolean; failed?: string; ended?: boolean }): string {
   const t = PRODUCT.title
   let art = ''
   try { art = `data:image/png;base64,${readFileSync(join(KIT_DIR, 'assets', 'alfred-page.png')).toString('base64')}` } catch {}
@@ -7955,8 +7957,8 @@ export function pairPage(state: { qrDataUrl?: string; linked?: boolean; failed?:
     ? `<h1>Linked ✓</h1>
 <ol><li>On your phone, open WhatsApp and search your own name.</li><li>That chat is Message yourself. Pin it.</li><li>Say hi. ${t} answers there.</li></ol>
 <p class="dim">This Mac is now under Linked devices, as "${t}". You can close this tab.</p>`
-    : state.failed
-      ? `<h1>Not linked</h1><p>${state.failed.replace(/[<>&"]/g, '')}</p><p class="dim">For a new code, ask Claude to link WhatsApp again, or run ${RUN()} link in Terminal.</p>`
+    : state.failed || state.ended
+      ? `<h1>Not linked</h1>${state.failed ? `<p>${state.failed.replace(/[<>&"]/g, '')}</p>` : ''}<p class="dim">For a new code, ask Claude to link WhatsApp again, or run ${RUN()} link in Terminal.</p>`
       : state.qrDataUrl
         ? `<h1>Link WhatsApp to ${t}</h1>
 <div class="qr"><img alt="The code to scan" width="300" height="300" src="${state.qrDataUrl}"></div>
@@ -8072,13 +8074,20 @@ async function pair(stateDir: string, terminal = false): Promise<void> {
       else process.stdout.write(`\n\n  Linked. Finishing the first sync with WhatsApp (a few seconds)…\n`)
     },
     failed: why => { write({ failed: why }); process.stdout.write('PAIR_FAILED logged out\n') },
-    exit: code => process.exit(code),
+    exit: code => {
+      // stopped before any scan (the codes below): the page stays open in her browser, and its last code is dead now. The
+      // last thing done, so no late code is written over it (22 Dec 2026, NEVER_LINKED reports: before, the dead code
+      // stayed, under "This page keeps up by itself", for whoever came back to it with their phone)
+      if (code >= 128) try { write({ ended: true }) } catch { /* the page only */ }
+      process.exit(code)
+    },
   })
-  // Ending, for any reason (settled, Ctrl-C, the setup's stop once LINKED shows): the link closed, then the new login's
-  // writes finished, never cut off (20 Dec 2026: a new link's first seconds write the most: its 812 pre-keys, the
+  // Ending, for any reason (settled, Ctrl-C, the window closed, the setup's stop once LINKED shows): the link closed, then
+  // the new login's writes finished, never cut off (20 Dec 2026: a new link's first seconds write the most: its 812 pre-keys, the
   // phone's first messages and keys). Before, this process ended 4 s after linking, or at once when the setup stopped it.
   process.on('SIGTERM', () => void step.stop(step.isLinked() ? 0 : 143))
   process.on('SIGINT', () => void step.stop(step.isLinked() ? 0 : 130))
+  process.on('SIGHUP', () => void step.stop(step.isLinked() ? 0 : 129))
   await step.start()
 }
 

@@ -432,6 +432,8 @@ export type BridgeDeps = {
   appsTickMs?: number
   /** a notification on the Mac: WhatsApp logged this Mac out, so the chat can't carry the news. Left out = none. */
   notifyMac?: (title: string, text: string) => Promise<boolean>
+  /** while logged out and nobody was at the Mac to see that: how often the bridge looks whether she is back (ms) */
+  logoutTellMs?: number
   /** voice notes ready on this Mac (the model and tools are in)? Left out = ready. */
   voiceReady?: () => { ready: boolean; why?: string }
   /** is WhatsApp for Mac installed? (old chats come from it) Left out = not known (settings say less). */
@@ -649,6 +651,8 @@ export class Bridge {
   private staleSkipped = 0
   private staleTimer: NodeJS.Timeout | null = null
   private reconnectTimer: NodeJS.Timeout | null = null
+  /** logged out with nobody at the Mac: the next look whether she is back at it (notifyLogout) */
+  private logoutTimer: NodeJS.Timeout | null = null
   private startedAt = Date.now()
   private agentTimer: NodeJS.Timeout | null = null
   private appsTimer: NodeJS.Timeout | null = null
@@ -2745,7 +2749,7 @@ export class Bridge {
     const lo = this.store.getMeta('logged_out_at')
     const linked = this.d.linkedAt ? this.d.linkedAt() : linkedAtFrom(this.d.stateDir)
     if (lo && linked != null && linked > Date.parse(lo)) {
-      for (const k of ['logged_out_at', 'logout_code', 'logout_version', 'logout_notified']) this.store.setMeta(k, '')
+      for (const k of ['logged_out_at', 'logout_code', 'logout_version', 'logout_notified', 'logout_seen']) this.store.setMeta(k, '')
     }
     this.carriedLogout = !!this.store.getMeta('logged_out_at')
     this.store.setMeta('bridge_run', JSON.stringify({ version: this.version, startedAt: new Date(this.now()).toISOString(), clean: false }))
@@ -2835,6 +2839,7 @@ export class Bridge {
       if (!this.store.getMeta('first_connected_at')) this.store.setMeta('first_connected_at', String(Math.floor(this.now() / 1000)))
       this.store.setMeta('logged_out_at', '')
       this.store.setMeta('logout_notified', '')
+      this.store.setMeta('logout_seen', '')
       this.store.setMeta('logout_code', '')
       this.logoutCode = null
       this.carriedLogout = false
@@ -2887,13 +2892,30 @@ export class Bridge {
 
   /**
    * WhatsApp can't carry this news any more (her phone unused for 14 days, this Mac removed under Linked devices, or its
-   * saved login lost): one notification on the Mac, once per logout, with the next step (noted only once it showed: a
-   * failed one is tried again when the bridge next meets the logout, at its restart).
+   * saved login lost): one notification on the Mac at once, once per logout, with the next step (noted only once it
+   * showed: a failed one is tried again, at the latest when the bridge next meets the logout, at its restart). One that came while nobody
+   * was at the Mac (a locked screen, at night) is easily never seen, and nothing else tells her: it comes once more when
+   * she is back at it, then never again (meta logout_seen; 22 Dec 2026, a Mac still logged out after an update).
    */
   private notifyLogout(text = loggedOutNote(PRODUCT.title)): void {
-    if (this.store.getMeta('logout_notified') || !this.d.notifyMac || this.notifyingLogout) return
+    if (this.status !== 'logged_out' || !this.d.notifyMac || this.notifyingLogout || this.store.getMeta('logout_seen')) return
     this.notifyingLogout = true
-    void this.d.notifyMac(PRODUCT.title, text).then(ok => { log('logged_out_notified', { ok }); if (ok) this.store.setMeta('logout_notified', new Date(this.now()).toISOString()) }).finally(() => { this.notifyingLogout = false })
+    void this.tellLogout(text).catch(e => log('logged_out_notify_failed', { error: String((e as Error)?.message ?? e).slice(0, 200) })).finally(() => { this.notifyingLogout = false })
+  }
+
+  private async tellLogout(text: string): Promise<void> {
+    const here = await this.d.atMac?.().catch(() => ({ at: true, why: 'unknown' })) ?? { at: true, why: 'not checked' }
+    if (this.status !== 'logged_out') return // linked again, or stopped, meanwhile
+    if (here.at || !this.store.getMeta('logout_notified')) {
+      const ok = await this.d.notifyMac!(PRODUCT.title, text)
+      log('logged_out_notified', { ok, atMac: here.at })
+      if (this.status !== 'logged_out') return
+      if (ok) for (const k of here.at ? ['logout_notified', 'logout_seen'] : ['logout_notified']) this.store.setMeta(k, new Date(this.now()).toISOString())
+    }
+    if (here.at) return
+    if (this.logoutTimer) clearTimeout(this.logoutTimer)
+    this.logoutTimer = setTimeout(() => this.notifyLogout(text), this.d.logoutTellMs ?? 60_000)
+    this.logoutTimer.unref()
   }
 
   /** A 401: which kind, as a fixed word for the report (src/lib/logout-code.ts), with the details in bridge.log only. */
@@ -7554,6 +7576,7 @@ export class Bridge {
   async stop(): Promise<void> {
     this.status = 'stopped'
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
+    if (this.logoutTimer) clearTimeout(this.logoutTimer)
     if (this.stallTimer) clearInterval(this.stallTimer)
     if (this.boardTimer) clearInterval(this.boardTimer)
     if (this.remindTimer) clearInterval(this.remindTimer)

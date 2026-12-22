@@ -654,7 +654,9 @@ cmd_install() {
   # 3. WhatsApp
   if wa_linked; then
     done_add "$(okline 'WhatsApp is linked' "to link again: $RUN link")"
-  elif link_whatsapp; then done_add "$(okline 'WhatsApp linked' 'this laptop is under Linked devices on your phone')"
+  # a bridge still running (a repair) is gone before the code shows, as in cmd_link: never two holders of the new login
+  elif { launchctl bootout $DOMAIN/$LABEL_PREFIX.bridge 2>/dev/null; gone $LABEL_PREFIX.bridge; link_whatsapp }; then
+    done_add "$(okline 'WhatsApp linked' 'this laptop is under Linked devices on your phone')"
   else done_add "$(skipline 'WhatsApp not linked yet' "$RUN link when you have your phone")"; setup_report WHATSAPP_NOT_LINKED
   fi
 
@@ -854,9 +856,14 @@ claude_fallback() {
 # else its copy creds.json.bak). A link started and never scanned leaves a creds.json with no account in it (saved when
 # WhatsApp first answers, before any scan): the bridge can't use it (NEVER_LINKED), so the setup shows the code again
 # (21 Dec 2026, a 0.11.4 report: before, a setup run again said "WhatsApp is linked" and Alfred stayed unlinked).
+# A login WhatsApp logged out still holds its account: the bridge's note of the logout (logged_out_at), with no link made
+# since (linked-at), is not linked either (src/bridge.ts noteRun reads them the same way; 22 Dec 2026, a 0.11.5 report: a
+# repair called it linked, so it stayed logged out). A note that can't be read = the login alone decides.
 wa_linked() {
-  $NODE -e 'const fs=require("fs");for(const f of process.argv.slice(1)){let j;try{j=JSON.parse(fs.readFileSync(f,"utf8"))}catch{continue};if(!j||typeof j!=="object"||Array.isArray(j))continue;process.exit(j.me&&j.me.id?0:1)}process.exit(1)' \
-    $STATE/session/creds.json $STATE/session/creds.json.bak 2>/dev/null
+  $NODE -e 'const fs=require("fs"),d=process.argv[1];let me=false;for(const f of ["creds.json","creds.json.bak"]){let j;try{j=JSON.parse(fs.readFileSync(d+"/session/"+f,"utf8"))}catch{continue};if(!j||typeof j!=="object"||Array.isArray(j))continue;me=!!(j.me&&j.me.id);break}
+    if(!me)process.exit(1);let out="";try{const{DatabaseSync}=require("node:sqlite");const r=new DatabaseSync(d+"/bridge.sqlite3",{readOnly:true}).prepare("SELECT v FROM meta WHERE k=?").get("logged_out_at");out=r&&r.v||""}catch{}
+    if(!out)process.exit(0);let at=NaN;try{at=Date.parse(fs.readFileSync(d+"/linked-at","utf8").trim())}catch{};process.exit(at>Date.parse(out)?0:1)' \
+    $STATE 2>/dev/null
 }
 
 link_whatsapp() {

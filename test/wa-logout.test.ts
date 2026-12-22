@@ -523,6 +523,7 @@ function setupWhatsAppStep(state: string): string {
   assert.ok(step, "the setup's WhatsApp step is in bin/cli")
   const helper = /^wa_linked\(\) \{[\s\S]*?\n\}/m.exec(cli)?.[0] ?? ''
   const script = `${helper}\nNODE=${shq(process.execPath)} STATE=${shq(state)} RUN=alfred\n` +
+    `DOMAIN=gui/0 LABEL_PREFIX=test.alfred\nlaunchctl() { print -r -- "launchctl: $*" }\ngone() { print -r -- "gone: $1" }\n` +
     `link_whatsapp() { print 'CODE SHOWN'; return 1 }\nokline() { print -r -- "ok: $1 ($2)" }\nskipline() { print -r -- "skipped: $1 ($2)" }\n` +
     `done_add() { print -r -- "$1" }\nsetup_report() { print -r -- "report: $1" }\n${step}`
   const r = spawnSync('/bin/zsh', ['-c', script], { encoding: 'utf8', timeout: 60_000 })
@@ -562,6 +563,79 @@ test('setup again after a link nobody scanned: the code is shown again, never "W
   // no login at all: the code, as before
   rmSync(dir, { recursive: true, force: true })
   assert.match(setupWhatsAppStep(state), /^CODE SHOWN$/m)
+})
+
+test('setup again on a Mac WhatsApp logged out: the code is shown, never "WhatsApp is linked" over a login WhatsApp refuses', async () => {
+  // a 0.11.5 report: whatsapp LOGGED_OUT_EARLIER, a Mac still logged out after an update. The login WhatsApp refused stays
+  // on the Mac with its account in it, so a repair (what a person tries first when Alfred stops answering) called it linked.
+  const state = tmp(), dir = join(state, 'session')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'creds.json'), JSON.stringify({ me: { id: '15550100001:7@s.whatsapp.net', name: 'Sam' } }))
+  assert.match(setupWhatsAppStep(state), /ok: WhatsApp is linked/, 'no bridge has run yet: the login is all there is to go by')
+  const first = bridgeWith({ dir: state, version: '0.11.4' })
+  await first.b.connect(); open(first.socks[0]!)
+  assert.match(setupWhatsAppStep(state), /ok: WhatsApp is linked/, 'connected: left as it is')
+  close(first.socks[0]!, 401)
+  // asked while the bridge runs, and after an update has carried the logout over
+  for (const when of ['the bridge running', 'carried over by an update']) {
+    const out = setupWhatsAppStep(state)
+    assert.doesNotMatch(out, /WhatsApp is linked/, `${when}; before: "WhatsApp is linked" and no code, so a repair left it logged out`)
+    assert.match(out, /^gone: test\.alfred\.bridge\nCODE SHOWN$/m, `${when}: the old bridge is gone before the code shows`)
+    assert.match(out, /report: WHATSAPP_NOT_LINKED/, when)
+    if (when === 'the bridge running') {
+      await first.b.stop()
+      const next = bridgeWith({ dir: state, version: '0.11.5' })
+      await next.b.connect(); close(next.socks[0]!, 401)
+      assert.equal(next.b.logoutCode, 'LOGGED_OUT_EARLIER')
+      await next.b.stop()
+    }
+  }
+  // scanned: linked-at is newer than the logout, also before the bridge has opened the new link: no second code
+  writeFileSync(join(state, 'linked-at'), new Date(Date.now() + 1000).toISOString() + '\n')
+  assert.match(setupWhatsAppStep(state), /ok: WhatsApp is linked/)
+  // a link from before the logout changes nothing
+  writeFileSync(join(state, 'linked-at'), '2026-12-01T10:00:00.000Z\n')
+  assert.match(setupWhatsAppStep(state), /^CODE SHOWN$/m)
+})
+
+test('a logout nobody was at the Mac to see is told once more when she is back at it, also after an update; then never again', async () => {
+  const dir = tmp()
+  const told: string[] = []
+  let here = false
+  const start = (version: string) => {
+    const socks: FakeSock[] = []
+    const b = new Bridge({ stateDir: dir, port: 0, token: 't', history: null, version, linkedAt: () => null, logoutTellMs: 20,
+      atMac: async () => ({ at: here, why: here ? 'idle 3 s' : 'the screen is locked' }),
+      notifyMac: async (_t, text) => { told.push(text); return true },
+      makeSocket: async () => { const s = new FakeSock(); socks.push(s); return s } })
+    return { b, socks }
+  }
+  const first = start('0.11.4')
+  await first.b.connect(); close(first.socks[0]!, 401)
+  await tick(150)
+  assert.equal(told.length, 1, 'at once, as before (it waits in Notification Center), and not again while nobody is there')
+  await first.b.stop()
+  const next = start('0.11.5')
+  await next.b.connect(); close(next.socks[0]!, 401)
+  assert.equal(next.b.logoutCode, 'LOGGED_OUT_EARLIER')
+  await tick(150)
+  assert.equal(told.length, 1, 'still nobody there: no pile of notices')
+  here = true
+  await tick(150)
+  assert.equal(told.length, 2, 'before: noted as told the first time, on a locked screen, and never said again')
+  assert.equal(told[1], told[0], 'the same words, the same next step')
+  await tick(150)
+  await next.b.stop()
+  const later = start('0.11.6')
+  await later.b.connect(); close(later.socks[0]!, 401)
+  await tick(150)
+  assert.equal(told.length, 2, 'told while she was at it: that is all, whatever restarts or updates come')
+  // linked again, then logged out again: a new logout, told again
+  await later.b.connect(); open(later.socks[1]!)
+  close(later.socks[1]!, 401)
+  await tick(150)
+  assert.equal(told.length, 3)
+  await later.b.stop()
 })
 
 const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`

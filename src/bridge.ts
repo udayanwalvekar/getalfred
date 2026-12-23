@@ -73,6 +73,7 @@ import { keepAskingForWaiting } from './lib/offline-catchup.ts'
 import { pickWaVersion } from './lib/wa-version.ts'
 import { AuthLost, type AuthStore, openAuthState } from './lib/auth-state.ts'
 import { logoutCode } from './lib/logout-code.ts'
+import { CodeWatch, LINK_END, type LinkEnd, NO_CODE_EXIT } from './lib/link-watch.ts'
 import { ASK_ANSWER_MS, ASK_NO, BROWSER_OFF, type BrowserControl, COPYING, GETTING_READY, browserAskLine, browserWords, forgotText, importFrom, importedText, readAsk, saysNo, scriptBrowser, writeAsk } from './lib/browser-control.ts'
 import { signInUrl } from './lib/agent-chrome.ts'
 import { APPROVED_MS, EMAIL_MARK, EMAIL_NO, EMAIL_TAG, EmailError, REPORT_MS, SHOWN_MS, type ActionCheck, type Check, type EmailCheck, actionMismatch, approvedInput, buildAction, buildCheck, clean, doneText, isAction, isGmailSend, logEmail, mismatch, notDoneText, notSentText, readChecks, renderAction, renderEmail, sendArgs, sentText, summaryOfAction, summaryOfEmail, unknownText, writeChecks } from './lib/email.ts'
@@ -2767,9 +2768,10 @@ export class Bridge {
   /** No saved login at all: never linked on this Mac, or its login folder is gone. */
   noLogin(): void {
     this.status = 'logged_out'
-    this.logoutCode = this.store.getMeta('first_connected_at') ? 'AUTH_MISSING' : 'NEVER_LINKED'
+    const never = !this.store.getMeta('first_connected_at')
+    this.logoutCode = never ? neverLinkedCode(this.d.stateDir) : 'AUTH_MISSING'
     log('not_linked', { code: this.logoutCode })
-    if (this.logoutCode === 'NEVER_LINKED') this.tellNeverLinked()
+    if (never) this.tellNeverLinked()
   }
 
   async connect(): Promise<void> {
@@ -2788,7 +2790,7 @@ export class Bridge {
         this.status = 'logged_out'
         // a login with no account in it on a Mac that never connected is a link started and never scanned, not a loss
         const never = e.why === 'not_linked' && !this.store.getMeta('first_connected_at')
-        this.logoutCode = never ? 'NEVER_LINKED' : e.why === 'unreadable' ? 'AUTH_UNREADABLE' : 'AUTH_NOT_LINKED'
+        this.logoutCode = never ? neverLinkedCode(this.d.stateDir) : e.why === 'unreadable' ? 'AUTH_UNREADABLE' : 'AUTH_NOT_LINKED'
         log('auth_lost', { why: e.why, code: this.logoutCode })
         if (never) this.tellNeverLinked()
         else this.notifyLogout(linkLostNote(PRODUCT.title)) // the next step: link again (before: a silent new identity, nobody told)
@@ -7981,9 +7983,11 @@ export async function realDownload(raw: any, sock: SockLike | null, download: Do
  * optimise for"): the owner's own picture on top (assets/alfred-page.png, inlined so the page is one file), the code,
  * three short steps. (Linking by an 8-character phone-number code was tried first and WhatsApp refused it: QR only.)
  * `ended`: the link step stopped with nobody having scanned (the setup's 5 or 10 minutes ran out, Ctrl-C, the window
- * closed). It keeps refreshing, so a tab still open shows the new code once a link starts again.
+ * closed). `noCode`: WhatsApp gives no code: none yet, or none at all and the link step has stopped trying (23 Dec 2026).
+ * `scanned`: the phone took the code and the link is being finished. All but linked and failed keep refreshing, so a tab
+ * still open shows the new code once there is one.
  */
-export function pairPage(state: { qrDataUrl?: string; linked?: boolean; failed?: string; ended?: boolean }): string {
+export function pairPage(state: { qrDataUrl?: string; linked?: boolean; failed?: string; ended?: boolean; noCode?: 'yet' | 'ended'; scanned?: boolean | 'slow' }): string {
   const t = PRODUCT.title
   let art = ''
   try { art = `data:image/png;base64,${readFileSync(join(KIT_DIR, 'assets', 'alfred-page.png')).toString('base64')}` } catch {}
@@ -7992,6 +7996,12 @@ export function pairPage(state: { qrDataUrl?: string; linked?: boolean; failed?:
     ? `<h1>Linked ✓</h1>
 <ol><li>On your phone, open WhatsApp and search your own name.</li><li>That chat is Message yourself. Pin it.</li><li>Say hi. ${t} answers there.</li></ol>
 <p class="dim">This Mac is now under Linked devices, as "${t}". You can close this tab.</p>`
+    : state.noCode === 'ended'
+      ? `<h1>WhatsApp sent no code</h1><p>${NO_CODE_CHECK}</p><p class="dim">Then ask Claude to link WhatsApp again, or run ${RUN()} link in Terminal. The code shows here.</p>`
+    : state.noCode === 'yet'
+      ? `<h1>No code from WhatsApp yet</h1><p>Still trying. ${NO_CODE_CHECK}</p><p class="dim">This page refreshes by itself.</p>`
+    : state.scanned
+      ? (state.scanned === 'slow' ? `<h1>Scanned. Still finishing the link…</h1><p>${NO_CODE_CHECK}</p>` : '<h1>Scanned. Finishing the link…</h1>') + '<p class="dim">This page refreshes by itself.</p>'
     : state.failed || state.ended
       ? `<h1>Not linked</h1>${state.failed ? `<p>${state.failed.replace(/[<>&"]/g, '')}</p>` : ''}<p class="dim">For a new code, ask Claude to link WhatsApp again, or run ${RUN()} link in Terminal.</p>`
       : state.qrDataUrl
@@ -8031,6 +8041,9 @@ export function keepAwakeMac(ms: number): () => void {
   } catch { return () => {} }
 }
 
+/** What to check when WhatsApp gives no code: the page, the Terminal screen, and in the same words bin/cli's last screens. */
+const NO_CODE_CHECK = "Check this Mac's internet: a VPN or an office network can block WhatsApp."
+
 /** Rows a QR code takes in the terminal (two modules per character row, with its quiet zone). */
 async function terminalQr(qr: string): Promise<string[]> {
   const QR = (await import('qrcode')).default
@@ -8043,13 +8056,15 @@ async function terminalQr(qr: string): Promise<string[]> {
  * colours, so a phone reads it. If the window is too small for it, it asks the window to grow once; still too
  * small = exit 3, and setup shows the self-refreshing page instead.
  */
-async function drawQr(qr: string, title: string): Promise<boolean> {
+async function drawQr(qr: string, title: string, still: () => boolean = () => true): Promise<boolean> {
   const rows = await terminalQr(qr)
+  if (!still()) return true
   const need = rows.length + 6
   const out = process.stdout
   if ((out.rows ?? 0) < need || (out.columns ?? 0) < 60) {
     out.write(`\x1b[8;${need + 1};${Math.max(out.columns ?? 80, 80)}t`) // Terminal and iTerm2 grow the window on this
     await sleep(400)
+    if (!still()) return true
     if ((out.rows ?? 0) < need || (out.columns ?? 0) < 60) return false
   }
   const dim = (t: string) => process.env.NO_COLOR ? t : `\x1b[2m${t}\x1b[22m`
@@ -8060,6 +8075,20 @@ async function drawQr(qr: string, title: string): Promise<boolean> {
   for (const r of rows) out.write(`  ${r}\x1b[0m\n`)
   out.write(`  ${dim('Waiting for the scan… (Ctrl-C to skip; later: ' + RUN() + ' link)')}`)
   return true
+}
+
+/**
+ * The same screen with no code on it: one is on its way, none has come yet and what to check, or the phone has scanned it.
+ * Before 0.11.9 nothing was drawn until a code came, so a Mac WhatsApp gave none sat on an empty screen until Ctrl-C.
+ */
+function drawNoQr(what: 'waiting' | 'not yet' | 'scanned' | 'slow', title: string): void {
+  const dim = (t: string) => process.env.NO_COLOR ? t : `\x1b[2m${t}\x1b[22m`
+  const bold = (t: string) => process.env.NO_COLOR ? t : `\x1b[1m${t}\x1b[22m`
+  const lines = what === 'scanned' ? ['Scanned. Finishing the link with WhatsApp…']
+    : what === 'slow' ? ['Scanned. Still finishing the link with WhatsApp…', dim(NO_CODE_CHECK)]
+    : what === 'not yet' ? ['No code from WhatsApp yet. Still trying…', dim(NO_CODE_CHECK)]
+    : ['Getting a code from WhatsApp…', dim('Have your phone ready: WhatsApp > Linked devices > Link a device.'), dim('(iPhone: in Settings. Android: in the ⋮ menu.)')]
+  process.stdout.write(`\x1b[2J\x1b[H  ${bold(title)}\n\n${lines.map(l => `  ${l}\n`).join('')}\n  ${dim(`(Ctrl-C to skip; later: ${RUN()} link)`)}`)
 }
 
 /** A stand-in phone for sandbox runs (CLAUDE_WA_STANDIN=1): a made-up code, "scanned" when <state>/standin-scan appears. */
@@ -8093,16 +8122,46 @@ async function pair(stateDir: string, terminal = false): Promise<void> {
   const page = join(stateDir, 'pair.html')
   // swapped in whole: a browser that read it half-way through a write got an empty page, which never refreshes (no code; 23 Dec 2026)
   const write = (s: Parameters<typeof pairPage>[0]) => { writeFileSync(`${page}.tmp`, pairPage(s), { mode: 0o600 }); renameSync(`${page}.tmp`, page) }
+  const endFile = join(stateDir, LINK_END)
+  const forget = () => rmSync(endFile, { force: true })
+  const [yetS, endS] = (process.env.CLAUDE_WA_LINK_WAIT ?? '').split(' ').map(Number) // tests only: "YET END", in seconds
+  let turn = 0 // counts each change to a screen with no code: a code still being drawn then is not shown any more
+  const watch = new CodeWatch({
+    waiting: () => { turn++; write({}); if (terminal) drawNoQr('waiting', 'Link WhatsApp') },
+    notYet: () => { turn++; forget(); write({ noCode: 'yet' }); if (terminal) drawNoQr('not yet', 'Link WhatsApp'); else process.stdout.write('NO_CODE_YET\n') },
+    giveUp: () => void step?.stop(NO_CODE_EXIT),
+    slow: () => { turn++; write({ scanned: 'slow' }); if (terminal) drawNoQr('slow', 'Link WhatsApp') },
+  }, yetS || undefined, endS || undefined)
+  // Ending, for any reason (settled, Ctrl-C, the window closed, the setup's stop once LINKED shows): the link closed, then
+  // the new login's writes finished, never cut off (20 Dec 2026: a new link's first seconds write the most: its 812 pre-keys, the
+  // phone's first messages and keys). Before, this process ended 4 s after linking, or at once when the setup stopped it.
+  // Heard from the first moment: a Ctrl-C before the link step was there left its page on "Getting a code" for good.
+  let step: ReturnType<typeof linkStep> | undefined
+  for (const [signal, code] of [['SIGTERM', 143], ['SIGINT', 130], ['SIGHUP', 129]] as const) process.on(signal, () => {
+    if (step) return void step.stop(step.isLinked() ? 0 : code)
+    try { write({ ended: true }) } catch { /* the page only */ }
+    process.exit(code)
+  })
   write({})
-  if (!terminal) process.stdout.write(`PAIR_PAGE ${page}\n`)
+  if (terminal) drawNoQr('waiting', 'Link WhatsApp')
+  else process.stdout.write(`PAIR_PAGE ${page}\n`)
   const link = await realWhatsApp(sessionDir, { onQr: async qr => {
-    write({ qrDataUrl: await QR.toDataURL(qr, { width: 360, margin: 2 }) })
-    if (terminal) { if (!await drawQr(qr, 'Link WhatsApp')) process.exit(3) }
+    if (!watch.code()) return
+    const mine = turn, still = () => mine === turn
+    forget() // how an earlier link step here ended is history now
+    const qrDataUrl = await QR.toDataURL(qr, { width: 360, margin: 2 })
+    if (!still()) return
+    write({ qrDataUrl })
+    if (terminal) { if (!await drawQr(qr, 'Link WhatsApp', still)) process.exit(3) }
     else process.stdout.write('QR_READY\n')
   } })
-  const step = linkStep({
+  step = linkStep({
     link, sessionDir,
+    closed: status => watch.closed(status),
+    scanned: () => { turn++; watch.scanned(); write({ scanned: true }); if (terminal) drawNoQr('scanned', 'Link WhatsApp') },
+    startedOver: () => watch.startedOver(),
     linked: () => {
+      turn++; watch.linked(); forget()
       write({ linked: true })
       writeFileSync(join(stateDir, WELCOME_DUE), new Date().toISOString() + '\n')
       writeFileSync(join(stateDir, LINKED_AT), new Date().toISOString() + '\n', { mode: 0o600 })
@@ -8114,16 +8173,20 @@ async function pair(stateDir: string, terminal = false): Promise<void> {
       // stopped before any scan (the codes below): the page stays open in her browser, and its last code is dead now. The
       // last thing done, so no late code is written over it (22 Dec 2026, NEVER_LINKED reports: before, the dead code
       // stayed, under "This page keeps up by itself", for whoever came back to it with their phone)
-      if (code >= 128) try { write({ ended: true }) } catch { /* the page only */ }
-      process.exit(code)
+      // and how it ended is noted for the bridge's report, and for the setup's last screen: with no code to scan, neither
+      // may say there was one
+      const end = code === 0 ? null : watch.end(code === 2)
+      const noCode = end === 'NO_CODE'
+      try {
+        if (noCode) { write({ noCode: 'ended' }); if (!terminal) process.stdout.write('NO_CODE\n') }
+        else if (code >= 128) write({ ended: true })
+        if (end === 'UNKNOWN') forget()
+        else if (end) writeFileSync(endFile, end + '\n', { mode: 0o600 })
+      } catch { /* the page and the note only */ }
+      process.exit(noCode ? NO_CODE_EXIT : code)
     },
   })
-  // Ending, for any reason (settled, Ctrl-C, the window closed, the setup's stop once LINKED shows): the link closed, then
-  // the new login's writes finished, never cut off (20 Dec 2026: a new link's first seconds write the most: its 812 pre-keys, the
-  // phone's first messages and keys). Before, this process ended 4 s after linking, or at once when the setup stopped it.
-  process.on('SIGTERM', () => void step.stop(step.isLinked() ? 0 : 143))
-  process.on('SIGINT', () => void step.stop(step.isLinked() ? 0 : 130))
-  process.on('SIGHUP', () => void step.stop(step.isLinked() ? 0 : 129))
+  setInterval(() => watch.tick(), 1000) // also keeps this process until it has said how it ended
   await step.start()
 }
 
@@ -8142,6 +8205,10 @@ export function linkStep(o: {
   sessionDir: string
   linked: () => void
   failed: (why: string) => void
+  /** before it is linked: the connection closed (WhatsApp's code), the phone scanned, a refused login was started over */
+  closed?: (status: number | undefined) => void
+  scanned?: () => void
+  startedOver?: () => void
   exit: (code: number) => void
   settle?: (lastWriteAt: () => number) => Promise<unknown>
   retryMs?: number
@@ -8167,6 +8234,7 @@ export function linkStep(o: {
     sock = s
     s.ev.on('connection.update', async (u: any) => {
       if (s !== sock || ending) return
+      if (u.isNewLogin && !linked) o.scanned?.()
       if (u.connection === 'open') {
         if (linked) return
         linked = true
@@ -8175,6 +8243,7 @@ export function linkStep(o: {
       }
       if (u.connection === 'close') {
         const code = u.lastDisconnect?.error?.output?.statusCode
+        if (!linked) o.closed?.(code)
         if (code === 515) return void run() // normal right after linking
         if (code === 401 && !linked && !fresh) {
           fresh = true
@@ -8182,6 +8251,7 @@ export function linkStep(o: {
           if (ending) return
           rmSync(o.sessionDir, { recursive: true, force: true }); mkdirSync(o.sessionDir, { recursive: true })
           o.link.reset() // a fresh login, not the one in memory
+          o.startedOver?.()
           return void run()
         }
         if (code === 401) {
@@ -8237,6 +8307,17 @@ export function linkedAtFrom(stateDir: string): number | null {
     const t = Date.parse(readFileSync(join(stateDir, LINKED_AT), 'utf8').trim())
     return Number.isFinite(t) ? t : null
   } catch { return null }
+}
+
+/**
+ * The report's word for a Mac never linked (src/lib/logout-code.ts), with how its last link step ended when that is known
+ * (LINK_END, written by the link step since 0.11.9): whether there was a code to scan. The owner's yes, 23 Dec 2026.
+ */
+export function neverLinkedCode(stateDir: string): string {
+  let end = ''
+  try { end = readFileSync(join(stateDir, LINK_END), 'utf8').trim() } catch { /* not known */ }
+  const known: LinkEnd[] = ['NO_CODE', 'NOT_SCANNED']
+  return known.includes(end as LinkEnd) ? `NEVER_LINKED_${end}` : 'NEVER_LINKED'
 }
 
 /** How long after a setup, or a link code shown, a Mac never linked is left alone (Bridge.tellNeverLinked). */

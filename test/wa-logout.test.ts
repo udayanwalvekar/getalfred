@@ -20,7 +20,7 @@ import { logoutCode, reportedLogout } from '../src/lib/logout-code.ts'
 import { ATTEMPT_FRESH_MS, LINK_DOWN_MS, MIN_RESTART_GAP_MS, type WatchInput, decideWatch, emptyState } from '../src/lib/watchdog.ts'
 import { decideBreaks, stuckCode, whyCode } from '../src/lib/break-report.ts'
 import { problemShape } from '../src/lib/problem-report.ts'
-import { FakeSock, tick, tmp } from './helpers.ts'
+import { FakeSock, shq, tick, tmp } from './helpers.ts'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url))
 const close = (s: FakeSock, statusCode?: number, data?: any) =>
@@ -963,5 +963,3 @@ test('the setup ends without WhatsApp linked: its last screen says so and what t
   assert.match(setupEnds(true, false), /^Done\. Now: open WhatsApp on your phone/m)
   for (const fancy of [true, false]) assert.doesNotMatch(setupEnds(true, fancy), /isn't linked|Almost there|once it's linked/i)
 })
-
-const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`

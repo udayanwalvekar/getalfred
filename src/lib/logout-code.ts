@@ -3,7 +3,11 @@
 // from one weeks old, from a Mac that was never linked, or from login files Alfred itself lost. The bridge works out
 // which, and the report carries it (src/lib/break-report.ts). Only fixed words: never a number, a name or a time.
 //
-//   NEVER_LINKED         no saved login, and this Mac has never been connected (the setup's link was skipped or failed)
+//   NEVER_LINKED[_<HOW>]   this Mac has never been connected. HOW its last link step ended (src/lib/link-watch.ts; the
+//                        owner's yes to this fact, 23 Dec 2026):
+//           NO_CODE      WhatsApp gave it no code to scan, or none it still took: ours to look at
+//           NOT_SCANNED  a code was there and nobody scanned it: the person's step, nothing broken
+//           none         not known: skipped at once, a scan that didn't hold, or last linked by a version before 0.11.9
 //   AUTH_MISSING         no saved login, though this Mac was connected before (the login folder is gone: a link
 //                        started again and not finished, or the files were removed)
 //   AUTH_UNREADABLE      the saved login can't be read and there is no copy of it (a write cut off, src/lib/auth-state.ts)

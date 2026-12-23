@@ -432,6 +432,101 @@ test('SB-2: not an administrator and no tmux: said before anything installs, wit
   assert.ok(!existsSync(join(s.app, 'node')) && !existsSync(join(s.app, 'current')), 'nothing installed')
 })
 
+/** The setup in a real terminal on a Mac with no Homebrew, whose installer is `installer` (a script; null = it can't be
+ *  fetched). `tools`: its Homebrew folder's bin. What she sees from the Homebrew line on, and what was reported. */
+function homebrewStep(installer: string | null, o: { appleTools?: boolean; press?: string; after?: RegExp; s?: ReturnType<typeof sandbox> } = {}) {
+  const s = o.s ?? sandbox({ [`${UP}_MACOS`]: '26.1', [`${UP}_ADMIN`]: '1', TERM: 'xterm-256color' })
+  delete s.env[`${UP}_PLAIN`]
+  const from = join(s.sb, 'install.sh'), bin = join(s.sb, 'bin'), sent = join(s.sb, 'reports.jsonl')
+  rmSync(from, { force: true })
+  if (installer != null) writeFileSync(from, installer.replaceAll('BREW_BIN', s.tools))
+  mkdirSync(bin, { recursive: true })
+  writeFileSync(join(bin, 'xcode-select'), `#!/bin/sh\nexit ${o.appleTools === false ? 2 : 0}\n`, { mode: 0o755 })
+  const env = { ...s.env, PATH: `${bin}:${s.env.PATH}`, [`${UP}_BREW_INSTALLER`]: `file://${from}`, [`${UP}_PROBLEM_URL`]: `file:${sent}`, NO_COLOR: '1' }
+  // Enter at the welcome, then the person's key once `after` shows
+  const keys = `expect -re {Press Enter to set it up}\nsend "\\r"\n${o.after ? `expect -re {${o.after.source}}\nsend -- "${o.press}"\n` : ''}`
+  const run = join(s.sb, 'run.exp')
+  writeFileSync(run, `set timeout 50\nset stty_init "rows 50 columns 80"\nspawn -noecho /bin/zsh ${join(REPO, 'bin', 'cli')} install\n${keys}expect {\n  timeout { exec kill -9 [exp_pid]; exit 124 }\n  eof\n}\nexit [lindex [wait] 3]\n`)
+  const r = spawnSync('/usr/bin/expect', ['-f', run], { env, encoding: 'utf8', timeout: 60_000, killSignal: 'SIGKILL' })
+  const out = r.stdout.replace(/\r/g, '').replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
+  assert.deepEqual(out.split('\n').filter(l => l.length > 80), [], 'each line fits an 80-column window')
+  const codes = existsSync(sent) ? readFileSync(sent, 'utf8').trim().split('\n').map(l => JSON.parse(l).code as string) : []
+  return { s, code: r.status, said: out.slice(out.indexOf('Homebrew is missing')), codes, sent }
+}
+const FOLDERS = 'mkdir -p BREW_BIN/../Cellar\n' // the first thing Homebrew's installer puts on the Mac
+
+test('Homebrew\'s installer did not download: said as that, with what to do; never taken for an install that went well', () => {
+  // a report, 22 Dec 2026: setup HOMEBREW. `bash -c "$(curl ...)"` ran the empty download as a script that ends well
+  const page = '<!doctype html><title>Sign in to this Wi-Fi</title>'
+  for (const [what, installer] of [['no internet', null], ['an empty file', ''], ["a Wi-Fi's sign-in page", page]] as const) {
+    const r = homebrewStep(installer)
+    assert.equal(r.code, 1, what)
+    assert.match(r.said, /✗  Homebrew's installer did not download\n     Check the internet connection, then run npx getalfred again\.\n     Nothing was installed\.\n$/, `${what}; before: "Homebrew did not install" and nothing else`)
+    assert.deepEqual(r.codes, ['HOMEBREW_DOWNLOAD'], what)
+  }
+})
+
+test('each way Homebrew can stop has its own next step on the screen and its own word in the report', () => {
+  const stops: [string, string, { appleTools?: boolean }, RegExp, string][] = [
+    ['stopped at the password or at "press Return"', '#!/bin/bash\necho "==> Checking for sudo access"\nexit 1\n', { appleTools: false },
+      /✗  Homebrew stopped before it installed anything\n     Its last lines above say why\. Nothing shows while you type a password\.\n     Run npx getalfred to try again\.\n$/, 'HOMEBREW_NOT_STARTED'],
+    ["Apple's tools did not go in", `#!/bin/bash\n${FOLDERS}echo "Command Line Tools installation failed"\nexit 1\n`, { appleTools: false },
+      /✗  Homebrew stopped: Apple's command line tools aren't on this Mac\n     Run xcode-select --install and click Install in Apple's window\. It needs\n     about 19 GB free\. When it's done, run npx getalfred again\.\n$/, 'HOMEBREW_APPLE_TOOLS'],
+    ['stopped halfway', `#!/bin/bash\n${FOLDERS}echo "Failed during: git fetch"\nexit 1\n`, {},
+      /Failed during: git fetch\n\n  ✗  Homebrew stopped partway\n     Its last lines above say why\.\n     Run npx getalfred again: it goes on from there\.\n$/, 'HOMEBREW_UNFINISHED'],
+    ['ended well with no brew', '#!/bin/bash\nexit 0\n', {},
+      /✗  Homebrew's installer finished, but Homebrew isn't on this Mac\n     Install it from https:\/\/brew\.sh, then run npx getalfred again\.\n$/, 'HOMEBREW_NOT_FOUND'],
+  ]
+  for (const [what, installer, o, said, code] of stops) {
+    const r = homebrewStep(installer, o)
+    assert.equal(r.code, 1, what)
+    assert.match(r.said, said, what)
+    assert.deepEqual(r.codes, [code], `${what}; before: HOMEBREW, one word for all of them`)
+    assert.match(readFileSync(r.sent, 'utf8'), /^\{"version":"[\d.]+","from":"[\d.]+","step":"setup","macos":"26\.1","chip":"(arm64|x64)","node":"","error":"","code":"[A-Z_]+","at":""\}\n$/, 'nothing else in the report')
+  }
+  // no terminal (an agent runs it): the words as before
+  const plain = sandbox({ [`${UP}_MACOS`]: '26.1', [`${UP}_ADMIN`]: '1' })
+  plain.env[`${UP}_PROBLEM_URL`] = `file:${join(plain.sb, 'reports.jsonl')}`
+  assert.match(plain.cli('install').stdout, /error: Homebrew is missing\n     Install it from https:\/\/brew\.sh \(it asks for the Mac password\), then run this again\./)
+  assert.equal(JSON.parse(readFileSync(join(plain.sb, 'reports.jsonl'), 'utf8')).code, 'HOMEBREW_NO_TERMINAL')
+})
+
+test('Homebrew stopped by Ctrl-C: the next step on the screen, nothing reported; tried again and stopped another way: one report a version', () => {
+  const r = homebrewStep('#!/bin/bash\necho ready; sleep 30\n', { after: /ready/, press: '\\x03' })
+  assert.equal(r.code, 1)
+  assert.match(r.said, /✗  You stopped Homebrew's installer\n     Alfred needs Homebrew\. Run npx getalfred again when you're ready\.\n$/, 'before: the setup just ended, with no word')
+  assert.deepEqual(r.codes, [])
+  assert.deepEqual(homebrewStep(null, { s: r.s }).codes, ['HOMEBREW_DOWNLOAD'])
+  assert.deepEqual(homebrewStep('#!/bin/bash\nexit 0\n', { s: r.s }).codes, ['HOMEBREW_DOWNLOAD'], 'someone trying again and again must not use up the few reports a day the team takes from everyone')
+})
+
+test('Homebrew installed: the setup goes on with it', () => {
+  const brew = 'printf "%s\\n" "#!/bin/sh" "[ \\"\\$1\\" = install ] && exit 1" "exit 0" > BREW_BIN/brew; chmod +x BREW_BIN/brew'
+  const r = homebrewStep(`#!/bin/bash\n${FOLDERS}${brew}\n`)
+  assert.match(r.said, /for Homebrew only\.\n     Nothing else needs it, and nothing shows while you type it\.\n     When Homebrew asks, press Return\.\n/)
+  assert.match(r.said, /✓  Homebrew\n/)
+  assert.doesNotMatch(r.said, /Homebrew (stopped|'s installer)/)
+  assert.ok(!r.codes.some(c => c.startsWith('HOMEBREW')), r.codes.join())
+})
+
+test('SETUP.md, run: its Homebrew window says a download that failed, and what Homebrew did not finish, instead of closing on nothing', () => {
+  const page = readFileSync(join(REPO, 'SETUP.md'), 'utf8')
+  const i = page.indexOf('f="${TMPDIR:-/tmp}/alfred-homebrew.command"')
+  const block = page.slice(i, page.indexOf('\n```', i))
+  const t = realpathSync(tmp())
+  writeFileSync(join(t, 'open'), '#!/bin/sh\nexec "$1"\n', { mode: 0o755 }) // Terminal runs the file
+  const run = (curl: string) => {
+    writeFileSync(join(t, 'curl'), `#!/bin/bash\nwhile [ $# -gt 1 ]; do [ "$1" = -o ] && o=$2; shift; done\n${curl}\n`, { mode: 0o755 })
+    return spawnSync('/bin/bash', ['-c', block], { env: { TMPDIR: t, PATH: `${t}:/usr/bin:/bin` }, encoding: 'utf8' }).stdout
+  }
+  const NOT_DOWNLOADED = "Homebrew's installer did not download. Check the internet connection, then ask Claude to try again.\n"
+  assert.equal(run('exit 6'), NOT_DOWNLOADED, 'before: nothing at all, as if it had gone well')
+  assert.equal(run(': > "$o"'), NOT_DOWNLOADED)
+  assert.equal(run('echo "<html>" > "$o"'), NOT_DOWNLOADED)
+  assert.equal(run(`printf '#!/bin/bash\\necho asks; exit 1\\n' > "$o"`), 'asks\n\nHomebrew stopped. Its last lines above say why. Tell Claude what they say.\n')
+  assert.equal(run(`printf '#!/bin/bash\\necho installed\\n' > "$o"`), 'installed\n')
+})
+
 /** A stand-in for nodejs.org/dist/latest-v24.x: SHASUMS256.txt and one build per chip, as file:// */
 function nodeDist(o: { bad?: boolean } = {}) {
   const dist = realpathSync(tmp())
@@ -646,10 +741,17 @@ test('SETUP.md, run: the scan wait shows a missed scan even when the setup went 
     writeFileSync(join(t, 'alfred-setup.log'), `  skipped: WhatsApp not linked yet (npx getalfred link when you have your phone)\n${last}\nmore\nlines\nhere\n`)
     return { out: spawnSync('/bin/bash', ['-c', block], { env: { TMPDIR: t, PATH: `${t}:/usr/bin:/bin` }, encoding: 'utf8' }).stdout, waited: existsSync(join(t, 'waited')) }
   }
-  const said = /^ +say "(Done, except WhatsApp isn't linked yet.*)"$/m.exec(readFileSync(join(REPO, 'bin', 'cli'), 'utf8'))![1]!.replaceAll('$TITLE', 'Alfred')
-  const ended = wait(said)
-  assert.equal(ended.waited, false, 'the wait is over')
-  assert.ok(ended.out.includes(said), 'and the chat reads that line')
+  const cli = readFileSync(join(REPO, 'bin', 'cli'), 'utf8')
+  const lasts = [...cli.matchAll(/say "(Done, except WhatsApp isn't linked[^"]*)"/g)].map(m => m[1]!.replaceAll('$TITLE', 'Alfred').replace('$NO_CODE_CHECK', /^NO_CODE_CHECK="(.*)"/m.exec(cli)![1]!))
+  assert.equal(lasts.length, 3, 'nobody scanned it, no code came, WhatsApp turned it down')
+  for (const l of lasts) {
+    const ended = wait(l)
+    assert.equal(ended.waited, false, 'the wait is over')
+    assert.ok(ended.out.includes(l), 'and the chat reads that line')
+    assert.ok(page.replace(/\s+/g, ' ').includes(l.slice(0, /[,:] (?=so Alfred|it )/.exec(l)!.index)), 'and has what to do about it')
+  }
+  assert.ok(page.includes('it sent no code to scan"') && page.includes('it turned the link down"'))
+  const said = lasts.find(l => l.includes('linked yet'))!
   assert.equal(wait('  ok: Alfred is running (in the background)').waited, true, 'not done yet: it waits')
   assert.equal(wait('Done. Now: open WhatsApp on your phone').waited, false)
   // what the chat tells them when the second code runs out too: the same words

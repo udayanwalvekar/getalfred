@@ -305,6 +305,42 @@ brew_has_bottles() { [[ $(uname -m) == arm64 ]] && ! vcmp 15.0 ${(P)MACOS_VAR:-$
 NODEDIST_VAR=${UPNAME}_NODE_DIST                            # tests only: where Node's builds are fetched from (a file:// folder)
 # Node 24 from nodejs.org into $APP/node (no password, no Homebrew; Intel too): the newest 24.x, its SHA-256 checked
 # against nodejs.org's own list before it is unpacked. $APP/node/current -> the one in use.
+BREWURL_VAR=${UPNAME}_BREW_INSTALLER                        # tests only: where Homebrew's installer is fetched from (a file:// path)
+# Homebrew's own installer: fetched whole first, then run at her keyboard. Before 0.11.9 it was `bash -c "$(curl ...)"`, where
+# a download that failed is an empty script that ends well: the setup then said "Homebrew did not install" and nothing more.
+# Each way it can stop has its own next step on screen, and its own word in the report (SETUP_AT; the owner's yes, 23 Dec
+# 2026). Ctrl-C is her own choice: said, not reported.
+install_homebrew() {
+  local f rc stopped=0 had=0
+  brew_begun && had=1
+  SETUP_AT=HOMEBREW_DOWNLOAD
+  f=$(mktemp) && /usr/bin/curl -fsSL --retry 2 -m 60 -o $f ${(P)BREWURL_VAR:-https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh} 2>>$LOG && [[ $(head -c 2 $f) == '#!' ]] || {
+    rm -f $f
+    fail "Homebrew's installer did not download" "Check the internet connection, then run $RUN again."$'\n'"     Nothing was installed."
+  }
+  trap 'stopped=1' INT
+  /bin/bash $f </dev/tty; rc=$?
+  trap - INT
+  rm -f $f; say ""
+  if (( stopped )); then
+    SETUP_AT=
+    fail "You stopped Homebrew's installer" "$TITLE needs Homebrew. Run $RUN again when you're ready."
+  fi
+  if (( rc != 0 )); then
+    if (( ! had )) && ! brew_begun; then
+      SETUP_AT=HOMEBREW_NOT_STARTED
+      fail "Homebrew stopped before it installed anything" "Its last lines above say why. Nothing shows while you type a password."$'\n'"     Run $RUN to try again."
+    elif ! xcode-select -p >/dev/null 2>&1; then
+      SETUP_AT=HOMEBREW_APPLE_TOOLS
+      fail "Homebrew stopped: Apple's command line tools aren't on this Mac" "Run xcode-select --install and click Install in Apple's window. It needs"$'\n'"     about 19 GB free. When it's done, run $RUN again."
+    fi
+    SETUP_AT=HOMEBREW_UNFINISHED
+    fail "Homebrew stopped partway" "Its last lines above say why."$'\n'"     Run $RUN again: it goes on from there."
+  fi
+  SETUP_AT=HOMEBREW_NOT_FOUND
+  find_brew >/dev/null || fail "Homebrew's installer finished, but Homebrew isn't on this Mac" "Install it from https://brew.sh, then run $RUN again."
+}
+brew_begun() { local d; for d in $TOOL_DIRS; do [[ -d ${d:h}/Cellar ]] && return 0; done; return 1 }   # Homebrew has put its folders here
 get_node() {
   local base=${(P)NODEDIST_VAR:-https://nodejs.org/dist/latest-v24.x} arch=${$(uname -m):s/x86_64/x64} sums f want got tmpd dir
   sums=$(/usr/bin/curl -fsSL --retry 2 -m 60 $base/SHASUMS256.txt) || return 1
@@ -570,13 +606,15 @@ cmd_install() {
     SETUP_AT=HOMEBREW
     if [[ -z $brew ]]; then
       warn "Homebrew is missing" "it installs tmux, which $TITLE runs in"
-      say "     macOS asks for your Mac password once, for Homebrew only. ${D}(Nothing else needs it.)${R}"
-      if (( FANCY )); then
-        /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" </dev/tty || fail "Homebrew did not install" "See https://brew.sh, then run $RUN again."
-      else
+      say "     macOS asks for your Mac password once, for Homebrew only."
+      if (( ! FANCY )); then
+        SETUP_AT=HOMEBREW_NO_TERMINAL
         fail "Homebrew is missing" "Install it from https://brew.sh (it asks for the Mac password), then run this again."
       fi
-      brew=$(find_brew) || fail "Homebrew did not install"
+      say "     Nothing else needs it, and nothing shows while you type it."
+      say "     When Homebrew asks, press Return."; say ""
+      install_homebrew
+      brew=$(find_brew)
       eval "$($brew shellenv)" 2>/dev/null
     fi
   fi
@@ -658,7 +696,14 @@ cmd_install() {
   # a bridge still running (a repair) is gone before the code shows, as in cmd_link: never two holders of the new login
   elif { launchctl bootout $DOMAIN/$LABEL_PREFIX.bridge 2>/dev/null; gone $LABEL_PREFIX.bridge; link_whatsapp }; then
     done_add "$(okline 'WhatsApp linked' 'this laptop is under Linked devices on your phone')"
-  else linked=0; done_add "$(skipline 'WhatsApp not linked yet' "$RUN link when you have your phone")"; setup_report WHATSAPP_NOT_LINKED
+  else
+    linked=0
+    case $LINK_WHY in
+      no_code) done_add "$(skipline 'WhatsApp not linked: it sent no code' "$RUN link tries again")" ;;
+      refused) done_add "$(skipline 'WhatsApp turned the link down' "$RUN link tries again")" ;;
+      *) done_add "$(skipline 'WhatsApp not linked yet' "$RUN link when you have your phone")" ;;
+    esac
+    setup_report WHATSAPP_NOT_LINKED
   fi
 
   # 4. Old chats: one Full Disk Access switch, set up for them (skippable)
@@ -867,9 +912,11 @@ wa_linked() {
     $STATE 2>/dev/null
 }
 
+LINK_WHY=   # why the link step ended without a link: no_code (WhatsApp gave none), refused (scanned, then turned down), else nothing
 link_whatsapp() {
   clear_screen
   local rc
+  LINK_WHY=
   if (( FANCY )); then
     trap 'print -n ""' INT          # Ctrl-C at the code = skip this step, not end the whole setup
     $NODE $APP/current/src/bridge.ts --pair --terminal </dev/tty >/dev/tty 2>>$LOG
@@ -878,6 +925,7 @@ link_whatsapp() {
     print -n "\e[0m"
     clear_screen; header
     if (( rc == 0 )); then return 0; fi
+    case $rc in 4) LINK_WHY=no_code ;; 2) LINK_WHY=refused ;; esac   # 4 = NO_CODE_EXIT (src/lib/link-watch.ts)
     if (( rc != 3 )); then return 1; fi
     say "  ${D}This window is too small for the code: showing it in your browser instead.${R}"
   fi
@@ -894,10 +942,11 @@ link_whatsapp() {
   say "  (iPhone: Linked devices is in Settings. Android: in the ⋮ menu.)"
   say "  Point the phone at the code on the page that just opened ($STATE/pair.html)."
   say "  If WhatsApp says it can't link more devices, log out an old one there, then scan."
-  local wait=300; (( FANCY )) || wait=600   # no terminal (Claude runs it from a chat): ten minutes for the scan
+  local wait=300 told=0; (( FANCY )) || wait=600   # no terminal (Claude runs it from a chat): ten minutes for the scan
   for (( i = 1; i <= wait; i++ )); do
     grep -q '^LINKED' $STATE/pair.log && break
     kill -0 $pid 2>/dev/null || break
+    (( ! told )) && grep -q '^NO_CODE_YET' $STATE/pair.log && { told=1; say "  No code from WhatsApp yet. Still trying."; say "  $NO_CODE_CHECK" }
     sleep 1
   done
   local linked=0; grep -q '^LINKED' $STATE/pair.log && linked=1
@@ -905,8 +954,11 @@ link_whatsapp() {
   end_pair $pid $linked
   grep -q '^PAIR_FAILED' $STATE/pair.log && linked=0   # logged out again before its first sync was done: not linked
   (( linked )) && return 0   # the caller says it
+  grep -q '^PAIR_FAILED' $STATE/pair.log && LINK_WHY=refused
+  grep -q '^NO_CODE$' $STATE/pair.log && LINK_WHY=no_code
   return 1
 }
+NO_CODE_CHECK="Check this Mac's internet: a VPN or an office network can block WhatsApp."   # the words of the link screen (src/bridge.ts)
 
 # The link step ends by itself once the new link's first sync is written (src/bridge.ts settleLink: ~35 s at most). It is
 # never cut off in the middle of writing the login, and nothing goes on (the bridge never starts) while it still holds
@@ -1058,7 +1110,11 @@ finish_screen() {  # finish_screen LINKED(1|0): with WhatsApp not linked, never 
     say ""
     if (( ! linked )); then
       # "Done" stays the line's first word: the chat's wait (SETUP.md step 7) looks for it
-      say "Done, except WhatsApp isn't linked yet, so $TITLE can't answer. When you have your phone, ask Claude to link $TITLE's WhatsApp."
+      case $LINK_WHY in
+        no_code) say "Done, except WhatsApp isn't linked: it sent no code to scan, so $TITLE can't answer. $NO_CODE_CHECK Then ask Claude to link $TITLE's WhatsApp." ;;
+        refused) say "Done, except WhatsApp isn't linked: it turned the link down, so $TITLE can't answer. Ask Claude to link $TITLE's WhatsApp: that shows a new code." ;;
+        *) say "Done, except WhatsApp isn't linked yet, so $TITLE can't answer. When you have your phone, ask Claude to link $TITLE's WhatsApp." ;;
+      esac
       (( hk )) && say "Once it's linked, any Claude chat on this Mac can WhatsApp someone after the person's yes (typed in a Claude Code chat in Terminal; on WhatsApp from the Claude app): it added two small hooks to their Claude Code settings."
       (( sk )) && say "Every Claude Code chat on this Mac now knows $TITLE: it added a small skill to their Claude Code."
       say "It starts by itself at login and updates itself."
@@ -1078,8 +1134,18 @@ finish_screen() {  # finish_screen LINKED(1|0): with WhatsApp not linked, never 
   rule
   say ""
   if (( ! linked )); then
-    say "  ${AMBER}!${R}  ${B}Almost there.${R} WhatsApp isn't linked yet, so $TITLE can't answer you."
-    say "     When you have your phone, run ${SKY}$RUN link${R} and scan the code."
+    case $LINK_WHY in
+      no_code)
+        say "  ${AMBER}!${R}  ${B}Almost there.${R} WhatsApp sent no code to scan, so $TITLE can't answer you."
+        say "     $NO_CODE_CHECK"
+        say "     Then run ${SKY}$RUN link${R} and scan the code." ;;
+      refused)
+        say "  ${AMBER}!${R}  ${B}Almost there.${R} WhatsApp turned the link down, so $TITLE can't answer you."
+        say "     Run ${SKY}$RUN link${R} and scan the new code." ;;
+      *)
+        say "  ${AMBER}!${R}  ${B}Almost there.${R} WhatsApp isn't linked yet, so $TITLE can't answer you."
+        say "     When you have your phone, run ${SKY}$RUN link${R} and scan the code." ;;
+    esac
     say ""
     if hooked; then
       say "  ${D}Once it's linked, any Claude Code chat here can WhatsApp someone after your${R}"
@@ -1316,7 +1382,8 @@ setup_report() {  # setup_report CODE
   elif [[ $ROOT == $APP/versions/* ]]; then url=$(jval problemReports $ROOT/product.json)
   else return 0; fi
   [[ -n $url ]] || return 0
-  [[ -d $STATE ]] && mark=$STATE/.setup-report-$VERSION-$code   # once per version and step
+  # once per version and step (Homebrew's stops count as one step: someone trying again must not use up the day's reports)
+  [[ -d $STATE ]] && mark=$STATE/.setup-report-$VERSION-${code/#HOMEBREW_*/HOMEBREW}
   [[ -n $mark && -e $mark ]] && return 0
   local macos=${(P)MACOS_VAR:-$(sw_vers -productVersion 2>/dev/null)} chip=$(uname -m) nv=
   [[ $macos == <->(.<->)(#c0,2) ]] || macos=
@@ -1662,7 +1729,14 @@ cmd_link() {
     CLAUDE_WA_CONFIG=$CONF CLAUDE_WA_STATE=$STATE $NODE $APP/current/src/bridge.ts --unlink >>$LOG 2>&1
     rm -rf $STATE/session
   fi
-  if link_whatsapp; then ok "WhatsApp linked" "say hi in Message yourself"; else warn "WhatsApp is not linked" "$RUN link again when you have your phone"; fi
+  if link_whatsapp; then ok "WhatsApp linked" "say hi in Message yourself"
+  else
+    case $LINK_WHY in
+      no_code) warn "WhatsApp is not linked: it sent no code to scan"; say "     $NO_CODE_CHECK"; say "     Then: $RUN link" ;;
+      refused) warn "WhatsApp is not linked: it turned the link down" "$RUN link shows a new code" ;;
+      *) warn "WhatsApp is not linked" "$RUN link again when you have your phone" ;;
+    esac
+  fi
   load_service $LABEL_PREFIX.bridge
 }
 

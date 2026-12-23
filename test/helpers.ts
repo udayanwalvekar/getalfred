@@ -1,5 +1,6 @@
+import { spawnSync } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
-import { chmodSync, lstatSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { chmodSync, lstatSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { Bridge, type BridgeDeps, type SockLike } from '../src/bridge.ts'
@@ -324,4 +325,16 @@ export const tick = (ms = 0) => new Promise(r => setTimeout(r, ms))
 export async function until(cond: () => boolean, ms = 3000): Promise<void> {
   const end = Date.now() + ms
   while (!cond() && Date.now() < end) await tick(20)
+}
+
+export const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
+/** A zsh script in a real terminal of 80 columns (macOS's own expect), with everything it put on the screen. `press` is
+ *  typed once `after` has shown. Nothing opens on this Mac's screen. */
+export function onTerminal(script: string, env: NodeJS.ProcessEnv, o: { after?: RegExp; press?: string; rows?: number } = {}): { out: string; code: number | null } {
+  const dir = tmp(), file = join(dir, 'script.zsh'), run = join(dir, 'run.exp')
+  writeFileSync(file, script)
+  const type = o.after ? `expect -re {${o.after.source.replace(/\[\\s\\S\]/g, '.')}}\nsend -- "${[...o.press!].map(c => `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`).join('')}"\n` : ''
+  writeFileSync(run, `set timeout 50\nset stty_init "rows ${o.rows ?? 50} columns 80"\nspawn -noecho /bin/zsh -f ${file}\n${type}expect {\n  timeout { exec kill -9 [exp_pid]; exit 124 }\n  eof\n}\nexit [lindex [wait] 3]\n`)
+  const r = spawnSync('/usr/bin/expect', ['-f', run], { env, encoding: 'utf8', timeout: 60_000, killSignal: 'SIGKILL', maxBuffer: 1 << 26 })
+  return { out: r.stdout, code: r.status }
 }

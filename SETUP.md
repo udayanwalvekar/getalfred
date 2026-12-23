@@ -94,8 +94,8 @@ Tell them what will happen, in short lines. Only the parts that apply:
 - "I'll set up Alfred here. It takes a few minutes."
 - Homebrew missing, Apple silicon (`chip=arm64`) and macOS 15 or newer: "Then Homebrew, the usual installer for Mac
   tools. Your Mac asks for your password once, for that."
-- Homebrew missing, any other Mac: "Then Homebrew, the usual installer for Mac tools. A Terminal window opens: press
-  Return, then type your Mac password. Nothing shows while you type."
+- Homebrew missing, any other Mac: "Then Homebrew, the usual installer for Mac tools. A Terminal window opens: type
+  your Mac password (nothing shows while you type), then press Return when it asks."
 - Node missing or older than 24: "I add Node, which Alfred runs on. No password."
 - Claude Code for Terminal missing: "I add Claude Code for Terminal, which Alfred's background session runs on. It's a
   separate copy from this app, so it signs in once on its own: one click in your browser."
@@ -132,17 +132,26 @@ On any other Mac (Intel, or macOS 13.5 to 14), open Homebrew's own installer in 
 they type the password. Write it to a file and open that (never osascript):
 ```
 f="${TMPDIR:-/tmp}/alfred-homebrew.command"
-printf '#!/bin/bash\n/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"\n' > "$f"
+cat > "$f" <<'END'
+#!/bin/bash
+i=$(mktemp) && curl -fsSL --retry 2 -m 60 -o "$i" https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh &&
+  head -n 1 "$i" | grep -q '^#!' || {
+  echo "Homebrew's installer did not download. Check the internet connection, then ask Claude to try again."; exit 1; }
+/bin/bash "$i" || { echo; echo "Homebrew stopped. Its last lines above say why. Tell Claude what they say."; }
+END
 chmod +x "$f" && open "$f"
 ```
-Say: "A Terminal window opened with the Homebrew installer. Press Return, then type your Mac password. Nothing shows
-while you type. It may also add Apple's command line tools: if a window from Apple asks, click Install, and when it's
+Say: "A Terminal window opened with the Homebrew installer. Type your Mac password (nothing shows while you type), then
+press Return when it asks. It may also add Apple's command line tools: if a window from Apple asks, click Install, and when it's
 done press any key in the Terminal window." On these Macs it builds tmux itself too.
 Then wait for it, one command at a time (each waits up to about 2 minutes; run it again until it says ready, up to
 15 minutes in all, or 30 on these Macs):
 ```
 for i in $(seq 1 22); do PATH="$PATH:/opt/homebrew/bin:/usr/local/bin" brew --version >/dev/null 2>&1 && { echo ready; break; }; sleep 5; done
 ```
+Not ready, and they say the window shows Homebrew's installer did not download: ask them to check the internet, then open
+it again the same way. Not ready, and it says Homebrew stopped: read what its last lines say, help with that, then open
+it again: it goes on from there.
 Not ready, and Apple said there isn't enough disk space: say "Homebrew needs Apple's command line tools on this Mac, and
 they need about 19 GB free. Free up space, then paste the line here again." Then stop.
 
@@ -208,6 +217,13 @@ shows "WhatsApp linked", say "Linked ✓. Finishing the setup." and keep waiting
   Scan it when you have your phone." Wait the same way. If it times out again, say: "Done, except WhatsApp isn't linked
   yet, so Alfred can't answer. When you have your phone, ask Claude to link Alfred's WhatsApp." (You, or any Claude chat on
   this Mac.) Then go on with the questions at the end of step 8: Alfred uses their answers once it is linked.
+- The setup ended with "Done, except WhatsApp isn't linked: it sent no code to scan" (no code ever came, so there is
+  nothing to scan): say "WhatsApp isn't sending this Mac a code. Check its internet. A VPN or an office network can block
+  WhatsApp: turn the VPN off, or try another Wi-Fi or your phone's hotspot. Tell me when to try again." When they say so,
+  start the link as above. Still no code: say the setup's "Done, except ..." line, then go on with the questions at the end
+  of step 8.
+- The setup ended with "Done, except WhatsApp isn't linked: it turned the link down": start the link once more as above,
+  and say "WhatsApp turned that link down. Here is a new code: scan it again."
 - "error: Claude could not be reached from the background": do "Claude can't be reached from the background" below.
 - "error: This Mac account isn't an administrator…" or "error: This Mac has macOS…": say that line in plain words.
 - Any other error: say what the log says in one plain line, and offer to try again.

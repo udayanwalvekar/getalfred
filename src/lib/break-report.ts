@@ -8,7 +8,7 @@
 //
 //   crash       the bridge stopped with an error: a "fatal" line, or node's own report of an uncaught error (it ends
 //               with "Node.js v24..."), in bridge.log since the last tick
-//   whatsapp    why it is logged out, as the bridge's fixed word (src/lib/logout-code.ts: NEVER_LINKED, AUTH_*,
+//   whatsapp    why it is logged out, as the bridge's fixed word (src/lib/logout-code.ts: NEVER_LINKED*, AUTH_*,
 //               LOGGED_OUT_EARLIER, LOGGED_OUT_<LOGIN|LIVE>[_<hint>]; plain LOGGED_OUT from a bridge before 0.11.4), or
 //               DOWN_<WhatsApp's code> after half an hour of reconnecting while the Mac is online (DOWN when there was no
 //               code), or REPLACED when another client took this login twice in an hour (two copies of one login)

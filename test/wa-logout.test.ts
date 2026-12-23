@@ -11,10 +11,10 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { Bridge, REPLACED_WAIT_MS, STABLE_LINK_MS, linkFinisher, linkStep, pairPage, realWhatsApp, settleLink } from '../src/bridge.ts'
+import { Bridge, NEVER_LINKED_QUIET_MS, REPLACED_WAIT_MS, STABLE_LINK_MS, linkFinisher, linkStep, pairPage, realWhatsApp, settleLink, setupAtFrom } from '../src/bridge.ts'
 import { AuthLost } from '../src/lib/auth-state.ts'
 import { logoutCode, reportedLogout } from '../src/lib/logout-code.ts'
 import { ATTEMPT_FRESH_MS, LINK_DOWN_MS, MIN_RESTART_GAP_MS, type WatchInput, decideWatch, emptyState } from '../src/lib/watchdog.ts'
@@ -503,10 +503,11 @@ test('bin/cli: the link step is never cut off, and nothing goes on while it stil
   // a link step that is still writing when it is linked, and one that finishes its writes when asked to stop
   const child = (exitAfterMs: number, onTerm: boolean) => `const fs=require('fs');const f=${JSON.stringify(join(dir, 'done'))};` +
     `${onTerm ? `process.on('SIGTERM',()=>setTimeout(()=>{fs.writeFileSync(f,'term');process.exit(0)},800));` : ''}` +
-    `setTimeout(()=>{fs.writeFileSync(f,'settled');process.exit(0)},${exitAfterMs});setInterval(()=>{},1e6)`
+    `setTimeout(()=>{fs.writeFileSync(f,'settled');process.exit(0)},${exitAfterMs});setInterval(()=>{},1e6);fs.writeFileSync(f+'.up','')`
   const run = (linked: number, js: string) => {
-    rmSync(join(dir, 'done'), { force: true })
-    const script = `${fn}\n${JSON.stringify(process.execPath)} -e ${shq(js)} &\npid=$!\nsleep 0.3\nend_pair $pid ${linked}\nkill -0 $pid 2>/dev/null && echo ALIVE\ncat ${shq(join(dir, 'done'))} 2>/dev/null || echo NONE\n`
+    rmSync(join(dir, 'done'), { force: true }); rmSync(join(dir, 'done.up'), { force: true })
+    // once it is up (a set 0.3 s was too short on a busy Mac: SIGTERM came before the step could hear it)
+    const script = `${fn}\n${JSON.stringify(process.execPath)} -e ${shq(js)} &\npid=$!\nfor i in {1..400}; do [[ -e ${shq(join(dir, 'done.up'))} ]] && break; sleep 0.05; done\nend_pair $pid ${linked}\nkill -0 $pid 2>/dev/null && echo ALIVE\ncat ${shq(join(dir, 'done'))} 2>/dev/null || echo NONE\n`
     return spawnSync('/bin/zsh', ['-c', script], { encoding: 'utf8', timeout: 60_000 }).stdout.trim()
   }
   assert.equal(run(1, child(1500, false)), 'settled', 'linked: it ends by itself once its first sync is written (before: killed at once)')
@@ -541,7 +542,7 @@ test('setup again after a link nobody scanned: the code is shown again, never "W
   made[0].ev.emit('creds.update', {})
   assert.equal(await wa.flush(2000), true)
   assert.ok(readFileSync(join(dir, 'creds.json'), 'utf8').length > 0, 'a login file, not empty')
-  // the bridge can't use it: NEVER_LINKED, told to nobody (the setup is where she hears it)
+  // the bridge can't use it: NEVER_LINKED (the setup's last screen says so, and one Mac notice later: below)
   await assert.rejects((await realWhatsApp(dir, { requireLinked: true, lib })).make(), (e: any) => e instanceof AuthLost && e.why === 'not_linked')
   // so the setup, run again (a repair, npx with a newer version, the Claude app's "repair"), must show the code again
   const again = setupWhatsAppStep(state)
@@ -565,15 +566,30 @@ test('setup again after a link nobody scanned: the code is shown again, never "W
   assert.match(setupWhatsAppStep(state), /^CODE SHOWN$/m)
 })
 
-/** NODE_OPTIONS that make a child `bridge.ts --pair` meet a stand-in WhatsApp: it gives a code to scan at once, and nobody
- *  scans it. The rest is the real link step, its process and its page; nothing reaches the network. */
-function noScanWhatsApp(): string {
+/** NODE_OPTIONS that make a child `bridge.ts` meet a stand-in WhatsApp: it gives a code to scan at once, and nobody scans
+ *  it. The rest is the real link step, its process and its page; nothing reaches the network. Like the real one, it has the
+ *  login saved when it first answers, before any scan, and a login that holds an account opens. `seen`: a file that gets a
+ *  line for each connection made and each log out. `newCodeMs`: a new code that often (WhatsApp: every 20 s or so). */
+function noScanWhatsApp(seen = '', newCodeMs = 0): string {
   const dir = tmp()
   writeFileSync(join(dir, 'baileys.mjs'), `import { EventEmitter } from 'node:events'
 export const initAuthCreds = () => ({}), BufferJSON = { replacer: (_k, v) => v, reviver: (_k, v) => v }, proto = {}
 export const makeCacheableSignalKeyStore = keys => keys, Browsers = { macOS: n => ['Mac OS', n, '14.0'] }
 export const fetchLatestWaWebVersion = async () => ({ version: [2, 3000, 1], isLatest: true })
-export default () => { const ev = new EventEmitter(); setTimeout(() => ev.emit('connection.update', { qr: '2@' + 'A'.repeat(200) }), 50); setInterval(() => {}, 1e6); return { ev, ws: null, end() {} } }
+import { appendFileSync } from 'node:fs'
+const seen = line => { if (${JSON.stringify(seen)}) appendFileSync(${JSON.stringify(seen)}, line + '\\n') }
+export default cfg => {
+  const ev = new EventEmitter(), linked = !!cfg.auth.creds.me?.id
+  seen(linked ? 'connected, linked' : 'connected, no account')
+  setInterval(() => {}, 1e6)
+  setTimeout(() => {
+    if (linked) return ev.emit('connection.update', { connection: 'open' })
+    ev.emit('creds.update', {})
+    ev.emit('connection.update', { qr: '2@' + 'A'.repeat(200) })
+    if (${newCodeMs}) setInterval(() => ev.emit('connection.update', { qr: '2@' + 'B'.repeat(200) }), ${newCodeMs})
+  }, 50)
+  return { ev, ws: null, end() {}, async logout() { seen('logged out') } }
+}
 `)
   writeFileSync(join(dir, 'hook.mjs'), `import { registerHooks } from 'node:module'
 registerHooks({ resolve: (s, c, next) => s === '@whiskeysockets/baileys' ? { url: ${JSON.stringify(pathToFileURL(join(dir, 'baileys.mjs')).href)}, shortCircuit: true } : next(s, c) })
@@ -624,6 +640,78 @@ test('a link started again opens its own page, never the last one\'s ("Linked âœ
     assert.equal(r.stdout.trim(), 'NOT LINKED', r.stderr)
     assert.match(readPage(opened), KEEPS_UP, `${last}: the page opened goes on to show the code; before: the last link's page, which never changes`)
     assert.doesNotMatch(readPage(page), HAS_CODE, `${last}: ended, no dead code`)
+  }
+})
+
+test('the code page is never seen half written: a browser opening it while a new code goes in would show an empty page that never refreshes', async () => {
+  const state = tmp(), page = join(state, 'pair.html')
+  const p = spawn(process.execPath, [join(REPO, 'src', 'bridge.ts'), '--pair'], {
+    env: { ...process.env, CLAUDE_WA_NO_CONFIG: '1', CLAUDE_WA_STATE: state, NODE_OPTIONS: noScanWhatsApp('', 5) }, stdio: ['ignore', 'pipe', 'inherit'] })
+  let codes = 0
+  p.stdout.on('data', d => { codes += String(d).split('QR_READY').length - 1 })
+  const ended = new Promise(r => p.on('exit', r))
+  try {
+    for (let i = 0; i < 600 && codes < 2; i++) await tick(50)
+    const end = Date.now() + 1500
+    let reads = 0, cut = 0
+    while (Date.now() < end) { for (let i = 0; i < 200; i++) { reads++; if (!readFileSync(page, 'utf8').endsWith('</html>\n')) cut++ } await tick(0) }
+    assert.ok(codes > 10, `new codes kept going in (${codes})`)
+    assert.equal(cut, 0, `${cut} of ${reads} reads were cut short`)
+  } finally { p.kill('SIGTERM'); await ended }
+})
+
+test('link again after a link nobody scanned: the code comes at once, with no half minute spent logging out a login that was never linked', async () => {
+  // a 0.11.6 report: whatsapp NEVER_LINKED. The setup ended with "WhatsApp not linked yet ... link when you have your phone",
+  // and that `link` first logged the saved login out of WhatsApp. An unscanned login has no account to log out: WhatsApp only
+  // offered new codes, shown to nobody, until 30 s were up, with nothing on her screen.
+  const cli = readFileSync(join(REPO, 'bin', 'cli'), 'utf8')
+  const fn = /^cmd_link\(\) \{[\s\S]*?\n\}/m.exec(cli)?.[0]
+  assert.ok(fn, 'cmd_link is in bin/cli')
+  const state = tmp(), app = tmp(), seen = join(app, 'seen'), log = join(app, 'log'), creds = join(state, 'session', 'creds.json')
+  symlinkSync(REPO, join(app, 'current'))
+  const env = { ...process.env, CLAUDE_WA_NO_CONFIG: '1', CLAUDE_WA_STATE: state, NODE_OPTIONS: noScanWhatsApp(seen) }
+  const linkAgain = () => {
+    writeFileSync(seen, ''); writeFileSync(log, '')
+    const script = `${fn}\nNODE=${shq(process.execPath)} STATE=${shq(state)} APP=${shq(app)} LOG=${shq(log)} CONF=/dev/null RUN=alfred DOMAIN=gui/0 LABEL_PREFIX=test.alfred\n` +
+      `load_conf() { : }\nlaunchctl() { : }\ngone() { : }\nload_service() { : }\nok() { print -r -- "ok: $1" }\nwarn() { print -r -- "warn: $1" }\n` +
+      `link_whatsapp() { print 'CODE SHOWN'; [[ -e $STATE/session/creds.json ]] && print 'OLD LOGIN STILL THERE'; return 1 }\ncmd_link\n`
+    const r = spawnSync('/bin/zsh', ['-c', script], { encoding: 'utf8', timeout: 60_000, env })
+    return { said: r.stdout.trim().split('\n'), log: readFileSync(log, 'utf8'), seen: readFileSync(seen, 'utf8').trim() }
+  }
+  // the real link step, its wait for the scan run out
+  const p = spawn(process.execPath, [join(REPO, 'src', 'bridge.ts'), '--pair'], { env, stdio: ['ignore', 'pipe', 'pipe'] })
+  let out = ''
+  p.stdout.on('data', d => { out += d })
+  const ended = new Promise(r => p.on('exit', r))
+  for (let i = 0; i < 200 && !(out.includes('QR_READY') && existsSync(creds)); i++) await tick(100)
+  p.kill('SIGTERM')
+  await ended
+  assert.ok(existsSync(creds), 'the unscanned login is on the Mac')
+  const again = linkAgain()
+  assert.equal(again.seen, '', 'before: a connection to WhatsApp on a login with no account, and 30 s of waiting (UNLINK_TIMEOUT)')
+  assert.match(again.log, /^NOT_LINKED$/m)
+  assert.deepEqual(again.said, ['CODE SHOWN', 'warn: WhatsApp is not linked'], 'and the code, on a login started afresh')
+  // the other one who logs out first, uninstall (its own WhatsApp step): nothing to do on the phone when it was never linked
+  const step = /^  # 1\. WhatsApp: this laptop leaves[^\n]*\n([\s\S]*?)^  # 2\. /m.exec(cli)?.[1]
+  assert.ok(step, "uninstall's WhatsApp step is in bin/cli")
+  const uninstall = (login: object) => {
+    mkdirSync(join(state, 'session'), { recursive: true }); writeFileSync(creds, JSON.stringify(login))
+    return spawnSync('/bin/zsh', ['-c', `un() {\n${step}\n}\nNODE=${shq(process.execPath)} STATE=${shq(state)} APP=${shq(app)} LOG=${shq(log)} CONF=/dev/null TITLE=Alfred DOMAIN=gui/0 LABEL_PREFIX=test.alfred\n` +
+      `launchctl() { : }\ngone() { : }\nok() { print -r -- "ok: $1" }\nwarn() { print -r -- "warn: $1" }\nun\n`], { encoding: 'utf8', timeout: 60_000, env }).stdout.trim()
+  }
+  assert.equal(uninstall({ noiseKey: 1 }), '', 'before: "WhatsApp did not confirm the unlink (on the phone: Settings > Linked devices > Alfred > Log out)"')
+  assert.equal(uninstall({ me: { id: '15550100001:7@s.whatsapp.net', name: 'Sam' } }), 'ok: WhatsApp unlinked')
+  rmSync(join(state, 'session'), { recursive: true, force: true })
+  // a linked login is still logged out first, so the phone keeps no stale entry; also one read from its copy
+  for (const torn of [false, true]) {
+    mkdirSync(join(state, 'session'), { recursive: true })
+    const login = JSON.stringify({ me: { id: '15550100001:7@s.whatsapp.net', name: 'Sam' } })
+    writeFileSync(creds, torn ? '{"noise' : login)
+    if (torn) writeFileSync(creds + '.bak', login)
+    const linked = linkAgain()
+    assert.equal(linked.seen, 'connected, linked\nlogged out', torn ? 'read from its copy' : 'linked')
+    assert.match(linked.log, /^UNLINKED$/m)
+    assert.deepEqual(linked.said, ['CODE SHOWN', 'warn: WhatsApp is not linked'])
   }
 })
 
@@ -698,6 +786,182 @@ test('a logout nobody was at the Mac to see is told once more when she is back a
   await tick(150)
   assert.equal(told.length, 3)
   await later.b.stop()
+})
+
+// ---- never linked: told on the Mac, once ------------------------------------------------------------------------------
+
+/** One Mac over its restarts and updates: the same state folder, a clock, whether she is at it, and every notice shown. */
+function neverLinkedMac() {
+  const dir = tmp(), T = Date.parse('2026-12-23T10:00:00Z')
+  const mac = { dir, now: T, setupAt: T as number | null, here: true, shows: true, takes: 0, told: [] as string[], looked: 0 }
+  const start = (version: string, login: 'none' | 'not scanned' | 'linked' = 'none') => {
+    const socks: FakeSock[] = []
+    const b = new Bridge({ stateDir: dir, port: 0, token: 't', history: null, version, linkedAt: () => null, logoutTellMs: 10,
+      now: () => mac.now, setupAt: () => mac.setupAt,
+      atMac: async () => { mac.looked++; return { at: mac.here, why: '' } },
+      notifyMac: async (title, text) => { mac.told.push(`${title}: ${text}`); if (mac.takes) await tick(mac.takes); return mac.shows },
+      makeSocket: async () => { if (login === 'not scanned') throw new AuthLost('not_linked'); const s = new FakeSock(); socks.push(s); return s } })
+    return { b, socks, up: async () => { if (login === 'none') b.noLogin(); else await b.connect(); await tick(60) } } // as main() does
+  }
+  return { mac, start }
+}
+const NEVER_LINKED_NOTICE = "Alfred: Alfred isn't linked to WhatsApp yet, so it can't answer you there. Open the Claude app on this Mac and say: link Alfred's WhatsApp."
+
+test('never linked: she is told on the Mac, once, when she is at it and not in the first hour after the setup; never again, whatever updates come', async () => {
+  // one Mac's report from 0.11.3 to 0.11.7: whatsapp NEVER_LINKED, and nothing on that Mac ever said so
+  for (const login of ['none', 'not scanned'] as const) { // the link skipped before any code came, or a code nobody scanned
+    const { mac, start } = neverLinkedMac()
+    const first = start('0.11.8', login)
+    await first.up()
+    assert.equal(first.b.logoutCode, 'NEVER_LINKED')
+    mac.now += NEVER_LINKED_QUIET_MS - 1000
+    await tick(60)
+    assert.deepEqual(mac.told, [], `${login}: the first hour, the setup's last screen has just said it`)
+    assert.equal(mac.looked, 0, 'and the Mac is not even looked at')
+    mac.here = false
+    mac.now += 2000
+    await tick(60)
+    assert.deepEqual(mac.told, [], `${login}: nobody at the Mac: it waits for her (a logout is told at once and again)`)
+    await first.b.stop()
+    const next = start('0.11.9', login) // an update while it waits
+    await next.up()
+    assert.deepEqual(mac.told, [])
+    mac.here = true
+    await tick(60)
+    assert.deepEqual(mac.told, [NEVER_LINKED_NOTICE], `${login}; before: nothing, ever`)
+    await tick(60)
+    await next.b.stop()
+    for (const version of ['0.11.9', '0.11.10', '0.12.0']) { // a restart, two updates, days later
+      mac.now += 86_400_000
+      const later = start(version, login)
+      await later.up()
+      assert.equal(later.b.logoutCode, 'NEVER_LINKED', 'our report still goes, once per release')
+      await later.b.stop()
+    }
+    assert.equal(mac.told.length, 1, `${login}: once`)
+  }
+})
+
+test('never linked, set up again or a code shown again without a scan: another hour of quiet from there; a notice that did not show is tried again at the next start', async () => {
+  const { mac, start } = neverLinkedMac()
+  mac.now += 5 * 3600_000
+  mac.setupAt = mac.now - 60_000 // `link` a minute ago: "WhatsApp is not linked", then the bridge starts
+  mac.shows = false
+  const first = start('0.11.8', 'not scanned')
+  await first.up()
+  assert.deepEqual(mac.told, [], 'she has just been told on that screen')
+  mac.now += NEVER_LINKED_QUIET_MS
+  await tick(60)
+  assert.equal(mac.told.length, 1, 'tried once in this run')
+  await first.b.stop()
+  mac.shows = true
+  const next = start('0.11.8', 'not scanned')
+  await next.up(); await next.b.stop()
+  const later = start('0.11.8', 'not scanned')
+  await later.up(); await later.b.stop()
+  assert.deepEqual(mac.told, [NEVER_LINKED_NOTICE, NEVER_LINKED_NOTICE], 'shown the second time, then never again')
+  // the bridge restarted (an update) in the very second it is on its way to her screen
+  const slow = neverLinkedMac()
+  slow.mac.now += 2 * NEVER_LINKED_QUIET_MS
+  slow.mac.takes = 80
+  const cut = slow.start('0.11.8')
+  cut.b.noLogin()
+  for (let i = 0; i < 200 && !slow.mac.told.length; i++) await tick(1)
+  await cut.b.stop()
+  await tick(120)
+  const after = slow.start('0.11.9')
+  await after.up(); await tick(120); await after.b.stop()
+  assert.deepEqual(slow.mac.told, [NEVER_LINKED_NOTICE], 'once')
+})
+
+test('a linked Mac never hears "isn\'t linked yet"; linked after that notice and then logged out, it hears the logout as before', async () => {
+  const { mac, start } = neverLinkedMac()
+  mac.now += 2 * NEVER_LINKED_QUIET_MS
+  const unlinked = start('0.11.8')
+  await unlinked.up(); await unlinked.b.stop()
+  assert.deepEqual(mac.told, [NEVER_LINKED_NOTICE])
+  const linked = start('0.11.8', 'linked')
+  await linked.up()
+  // refused at its first login, before it ever opened: that is a logout, and the notice she had says nothing about it
+  close(linked.socks[0]!, 401)
+  await tick(60)
+  assert.equal(mac.told.length, 2)
+  assert.match(mac.told[1]!, /^Alfred: WhatsApp logged Alfred out, .*link Alfred's WhatsApp again\.$/)
+  await linked.b.stop()
+  const fine = neverLinkedMac()
+  fine.mac.now += 2 * NEVER_LINKED_QUIET_MS
+  const b = fine.start('0.11.8', 'linked')
+  await b.up(); open(b.socks[0]!); await tick(60)
+  close(b.socks[0]!, 428); cancel(b.b); await tick(60) // the internet drops
+  assert.deepEqual(fine.mac.told, [])
+  await b.b.stop()
+  // its login folder gone (a link started again and not finished): not "never linked"
+  const gone = fine.start('0.11.8')
+  await gone.up()
+  assert.equal(gone.b.logoutCode, 'AUTH_MISSING')
+  assert.deepEqual(fine.mac.told, [])
+  await gone.b.stop()
+})
+
+test('the hour starts at the end of the last setup or at the last code shown, whichever is later; an update does not start it again', async () => {
+  const state = tmp(), app = tmp()
+  assert.equal(setupAtFrom(state, app), null)
+  assert.equal(setupAtFrom(state, ''), null, 'no install folder known (a checkout): nothing is read from wherever it runs')
+  writeFileSync(join(app, 'install-state.json'), JSON.stringify({ installed: '0.11.8', installed_at: '2026-12-01T09:00:00Z', last_result: 'updated 0.11.7 -> 0.11.8', last_result_at: '2026-12-23T09:00:00Z' }))
+  assert.equal(setupAtFrom(state, app), Date.parse('2026-12-01T09:00:00Z'))
+  writeFileSync(join(state, 'pair.html'), '')
+  utimesSync(join(state, 'pair.html'), new Date('2026-12-05T18:30:00Z'), new Date('2026-12-05T18:30:00Z'))
+  assert.equal(setupAtFrom(state, app), Date.parse('2026-12-05T18:30:00Z'), 'a link tried later, not scanned')
+  assert.equal(setupAtFrom(state, app, Date.parse('2026-12-04T00:00:00Z')), Date.parse('2026-12-01T09:00:00Z'), 'a time still to come (a wrong clock) is left out')
+  writeFileSync(join(app, 'install-state.json'), '{"torn')
+  assert.equal(setupAtFrom(state, app), Date.parse('2026-12-05T18:30:00Z'))
+  // the bridge reads it itself (no setupAt given): a code shown just now holds the notice back, one from yesterday does not
+  const told: string[] = []
+  const run = async () => {
+    const b = new Bridge({ stateDir: state, port: 0, token: 't', history: null, logoutTellMs: 10, atMac: async () => ({ at: true, why: '' }),
+      notifyMac: async (_t, text) => { told.push(text); return true }, makeSocket: async () => new FakeSock() })
+    b.noLogin(); await tick(60); await b.stop()
+  }
+  utimesSync(join(state, 'pair.html'), new Date(), new Date())
+  await run()
+  assert.deepEqual(told, [])
+  utimesSync(join(state, 'pair.html'), new Date(Date.now() - 86_400_000), new Date(Date.now() - 86_400_000))
+  await run()
+  assert.equal(told.length, 1)
+})
+
+// ---- the setup's last screen ------------------------------------------------------------------------------------------
+
+/** bin/cli finish_screen, run as it is, after the setup's own WhatsApp step: `linked` = the code was scanned. */
+function setupEnds(linked: boolean, fancy: boolean): string {
+  const cli = readFileSync(join(REPO, 'bin', 'cli'), 'utf8')
+  const step = /^  # 3\. WhatsApp\n[\s\S]*?\n  fi\n/m.exec(cli)?.[0]
+  const last = /^  # 7\. What to do now\n(  finish_screen.*\n)/m.exec(cli)?.[1]
+  const fin = /^finish_screen\(\) \{[\s\S]*?\n\}/m.exec(cli)?.[0]
+  assert.ok(step && last && fin)
+  const script = `RUN='npx getalfred' TITLE=Alfred FANCY=${fancy ? 1 : 0} DOMAIN=gui/0 LABEL_PREFIX=test.alfred\n` +
+    `wa_linked() { return 1 }\nlaunchctl() { : }\ngone() { : }\nlink_whatsapp() { return ${linked ? 0 : 1} }\nokline() { : }\nskipline() { : }\ndone_add() { : }\nsetup_report() { : }\n` +
+    `clear_screen() { : }\nheader() { : }\nrule() { : }\nsay() { print -r -- "$*" }\nhooked() { return 0 }\nskilled() { return 0 }\nsetup_asks() { print 'Next, for the chat' }\n` +
+    `${fin}\nsetup() {\n${step}${last}}\nsetup\n`
+  const r = spawnSync('/bin/zsh', ['-c', script], { encoding: 'utf8', timeout: 60_000 })
+  assert.equal(r.stderr, '')
+  return r.stdout
+}
+
+test('the setup ends without WhatsApp linked: its last screen says so and what to do, never "You\'re set up" or "Say hi"', () => {
+  const screen = setupEnds(false, true)
+  assert.match(screen.replace(/\s+/g, ' '), /Almost there\. WhatsApp isn't linked yet, so Alfred can't answer you\. When you have your phone, run npx getalfred link and scan the code\./)
+  assert.doesNotMatch(screen, /You're set up|Say hi|can now WhatsApp/, 'before: "You\'re set up. Now, on your phone: ... Say hi."')
+  assert.match(screen, /Once it's linked, any Claude Code chat here can WhatsApp someone/)
+  assert.deepEqual(screen.split('\n').filter(l => l.length > 80), [], 'each line fits an 80-column window')
+  const log = setupEnds(false, false)
+  assert.match(log, /^Done, except WhatsApp isn't linked yet, so Alfred can't answer\. When you have your phone, ask Claude to link Alfred's WhatsApp\.$/m)
+  assert.doesNotMatch(log, /^Done\.|Say hi|can now WhatsApp/m)
+  assert.match(log, /Next, for the chat\n$/, 'last, so the chat\'s tail of the log shows it')
+  // linked: as before
+  assert.match(setupEnds(true, true), /You're set up\.[\s\S]*3\. Say hi\./)
+  assert.match(setupEnds(true, false), /^Done\. Now: open WhatsApp on your phone/m)
+  for (const fancy of [true, false]) assert.doesNotMatch(setupEnds(true, fancy), /isn't linked|Almost there|once it's linked/i)
 })
 
 const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`

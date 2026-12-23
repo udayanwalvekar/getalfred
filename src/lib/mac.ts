@@ -3,7 +3,7 @@
 //     for her Chrome logins, a sign-in window) waits on a screen nobody sees. So those run only when she is at the
 //     Mac: her login is the one on the screen, the screen is unlocked, and the keyboard or mouse moved in the last
 //     two minutes. ioreg reads all three; nothing is shown and nothing asks.
-//   - a notification when WhatsApp has logged Alfred out (FB-21): WhatsApp can't carry that news any more.
+//   - a notification when WhatsApp has logged Alfred out (FB-21), or was never linked: WhatsApp can't carry that news.
 //   - keep-awake while plugged in (FB-3): `caffeinate -s` (no password; only on AC power; the lid shut still sleeps),
 //     held for as long as the bridge runs.
 //   - WhatsApp for Mac opened hidden once after each Mac start, so old chats stay fresh (FR-17), on her yes.
@@ -117,6 +117,8 @@ export const AWAY_FOR_LOGINS = "Copying your Chrome logins needs your Mac passwo
 export const loggedOutNote = (title: string) => `WhatsApp logged ${title} out, so it can't reach you there. Open the Claude app on this Mac and say: link ${title}'s WhatsApp again.`
 /** The saved login on this Mac can't be used (src/lib/auth-state.ts): not WhatsApp's doing, the same next step. */
 export const linkLostNote = (title: string) => `${title} lost its WhatsApp link on this Mac, so it can't reach you there. Open the Claude app on this Mac and say: link ${title}'s WhatsApp again.`
+/** WhatsApp was never linked on this Mac (the setup's code was skipped, or nobody scanned it in time): the owner's words, 23 Dec 2026. */
+export const neverLinkedNote = (title: string) => `${title} isn't linked to WhatsApp yet, so it can't answer you there. Open the Claude app on this Mac and say: link ${title}'s WhatsApp.`
 
 export const AWAKE_ON = 'Done. Your Mac stays awake while it is plugged in, so I can answer any time. The screen can still turn off. With the lid shut it still sleeps. Say let my Mac sleep to stop this.'
 export const AWAKE_OFF = 'OK. Your Mac sleeps as usual again, and I answer only while it is awake.'

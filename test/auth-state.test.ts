@@ -113,6 +113,7 @@ const a = await openAuthState(process.argv[2], LIB, { allowFresh: true })
 a.state.creds.me = { id: '15550100001:7@s.whatsapp.net', name: 'Sam' }
 // big enough that a write takes a while (history ids pile up in creds.json in real use)
 a.state.creds.processedHistoryMessages = Array.from({ length: 20000 }, (_, i) => ({ key: { id: 'H' + i, remoteJid: '15550100001@s.whatsapp.net' }, messageTimestamp: i }))
+await a.saveCreds() // on the disk once, so a kill after "ready" always comes after a first login (a busy disk took longer than the wait below)
 process.stdout.write('ready\\n')
 for (let n = 1; ; n++) { a.state.creds.accountSyncCounter = n; await a.saveCreds() }
 `

@@ -194,19 +194,20 @@ Their yes from step 4 is what `ALFRED_ACCEPT_PROMPTS_OFF=1` stands for. Never se
 
 ## 7. Wait for the scan
 Wait inside one command (each waits up to about 2 minutes; run it again until it prints its last lines, up to
-12 minutes in all):
+15 minutes in all):
 ```
-l="${TMPDIR:-/tmp}/alfred-setup.log"; for i in $(seq 1 22); do grep -qE '^Done\.|error:' "$l" 2>/dev/null && break; pgrep -f '[g]etalfred|bin/cl[i] (link|repair)' >/dev/null || break; sleep 5; done
-grep -E 'WhatsApp (is )?(not )?linked|error:' "$l"; tail -n 3 "$l"
+l="${TMPDIR:-/tmp}/alfred-setup.log"; for i in $(seq 1 22); do grep -qE '^Done[.,]|error:' "$l" 2>/dev/null && break; pgrep -f '[g]etalfred|bin/cl[i] (link|repair)' >/dev/null || break; sleep 5; done
+grep -E 'WhatsApp (is )?(not )?linked|^Done,|error:' "$l"; tail -n 3 "$l"
 ```
-It is finished when the log says "Done.", a line has "error:", or the setup has ended. When the log first shows
-"WhatsApp linked", say "Linked ✓. Finishing the setup." and keep waiting for "Done."
+It is finished when a line of the log starts with "Done", a line has "error:", or the setup has ended. When the log first
+shows "WhatsApp linked", say "Linked ✓. Finishing the setup." and keep waiting for "Done".
 - They can't find the page with the code: `open ~/.alfred/state/pair.html`.
 - WhatsApp on the phone says it can't link more devices: they log out an old one under Linked devices, then scan again.
-- The setup ended with "WhatsApp not linked yet" (nobody scanned in time): start the link once more by yourself,
+- The setup ended with "Done, except WhatsApp isn't linked yet" (nobody scanned in time): start the link once more by yourself,
   `nohup ~/.alfred/current/bin/cli link > "${TMPDIR:-/tmp}/alfred-setup.log" 2>&1 &`, and say "The code page is back.
-  Scan it when you have your phone." Wait the same way. If it times out again, say they can ask you or any Claude chat on
-  this Mac to "link Alfred's WhatsApp" any time.
+  Scan it when you have your phone." Wait the same way. If it times out again, say: "Done, except WhatsApp isn't linked
+  yet, so Alfred can't answer. When you have your phone, ask Claude to link Alfred's WhatsApp." (You, or any Claude chat on
+  this Mac.) Then go on with the questions at the end of step 8: Alfred uses their answers once it is linked.
 - "error: Claude could not be reached from the background": do "Claude can't be reached from the background" below.
 - "error: This Mac account isn't an administrator…" or "error: This Mac has macOS…": say that line in plain words.
 - Any other error: say what the log says in one plain line, and offer to try again.

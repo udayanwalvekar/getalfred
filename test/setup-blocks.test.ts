@@ -2,7 +2,7 @@
 // ~/Handbooks/claude-whatsapp/alfred-sync/stories.md section 3). Each test fails without its fix.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { stableNode } from '../scripts/kit-config.ts'
@@ -639,6 +639,21 @@ test('SETUP.md, run: the scan wait shows a missed scan even when the setup went 
   writeFileSync(join(t, 'alfred-setup.log'), ['Setting up alfred 0.7.0...', '  skipped: WhatsApp not linked yet (npx getalfred link when you have your phone)', '  ok: Alfred is running (in the background)', 'Done. Now: open WhatsApp on your phone…', 'more', 'lines', 'here'].join('\n') + '\n')
   const r = spawnSync('/bin/bash', ['-c', block], { env: { TMPDIR: t, PATH: '/usr/bin:/bin' }, encoding: 'utf8' })
   assert.match(r.stdout, /WhatsApp not linked yet/)
+  // and the line a setup without a scan ends on ends the wait at once: it is "Done, except ...", not "Done."
+  writeFileSync(join(t, 'pgrep'), `#!/bin/sh\necho asked >> ${join(t, 'waited')}\n`, { mode: 0o755 }) // the setup "still runs"
+  const wait = (last: string) => {
+    rmSync(join(t, 'waited'), { force: true })
+    writeFileSync(join(t, 'alfred-setup.log'), `  skipped: WhatsApp not linked yet (npx getalfred link when you have your phone)\n${last}\nmore\nlines\nhere\n`)
+    return { out: spawnSync('/bin/bash', ['-c', block], { env: { TMPDIR: t, PATH: `${t}:/usr/bin:/bin` }, encoding: 'utf8' }).stdout, waited: existsSync(join(t, 'waited')) }
+  }
+  const said = /^ +say "(Done, except WhatsApp isn't linked yet.*)"$/m.exec(readFileSync(join(REPO, 'bin', 'cli'), 'utf8'))![1]!.replaceAll('$TITLE', 'Alfred')
+  const ended = wait(said)
+  assert.equal(ended.waited, false, 'the wait is over')
+  assert.ok(ended.out.includes(said), 'and the chat reads that line')
+  assert.equal(wait('  ok: Alfred is running (in the background)').waited, true, 'not done yet: it waits')
+  assert.equal(wait('Done. Now: open WhatsApp on your phone').waited, false)
+  // what the chat tells them when the second code runs out too: the same words
+  assert.ok(page.replace(/\s+/g, ' ').includes(`say: "${said}"`))
 })
 
 test('SETUP.md, run: its Node block leaves another program\'s ~/.alfred alone', () => {

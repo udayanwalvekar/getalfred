@@ -13,7 +13,7 @@ import { spawn } from 'node:child_process'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { randomBytes } from 'node:crypto'
 import { createInterface } from 'node:readline'
-import { chmodSync, closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { readFile, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path'
@@ -52,7 +52,7 @@ import { BIG_TAIL_BYTES, type LostAction, type LostTarget, MAX_TODO, REPLY_SLACK
 import { transcriptTail } from './lib/claude-blocked.ts'
 import { CLAUDE_BIN, ClaudeAuth, TOKEN_FILE, makePicker, type Picker } from './lib/reactpick.ts'
 import { ccdState } from './lib/ccd.ts'
-import { CLAUDE_CONFIG_DIR, CONFIG_FILE_PATH, HOME_DIR, isMain, KIT_DIR, PORT, SESSION_TRANSCRIPTS, STANDIN, STATE_DIR, TMUX_NAME } from './lib/paths.ts'
+import { APP_DIR, CLAUDE_CONFIG_DIR, CONFIG_FILE_PATH, HOME_DIR, isMain, KIT_DIR, PORT, SESSION_TRANSCRIPTS, STANDIN, STATE_DIR, TMUX_NAME } from './lib/paths.ts'
 import { type AllOn, CHAT_LABELS, CODE_VERSION, DEFAULTS, type Feature, FEATURE_NAMES, HEADS_UP_LABEL, type KitSettings, allOnDue, allOnLine, commitAllOn, isEaTask, isOn, isSettingsAsk, markAllOnTold, parseSwitch, readAllOn, readSettings, ruleOn, writeSettings } from './lib/features.ts'
 import { RULE_NAMES, type Rule, isRulesAsk, parseRule, ruleAskText, ruleChangedText, ruleLabel, ruleNamed, rulesText } from './lib/rules.ts'
 import { type How, type Offer, afterUpdate, keptText, labelOfKey, openOffers, parseTakeNew, readLedger, recordChoice, tookNew, withValue } from './lib/your-changes.ts'
@@ -79,7 +79,7 @@ import { APPROVED_MS, EMAIL_MARK, EMAIL_NO, EMAIL_TAG, EmailError, REPORT_MS, SH
 import { type ConnectControl, OTHER_MAIL, OUTLOOK_NOTE, type Service, SERVICES, bumpConnectStamp, connectedText, connectorName, linkText, loginKind, notConnectedText, notKeptText, pageText, realConnect, serviceNamed, tokenText } from './lib/connect.ts'
 import { ALREADY as VAULT_ALREADY, BUSY as VAULT_BUSY, INSTALL_CALLED_OFF as VAULT_INSTALL_CALLED_OFF, LOCK_FAILED as VAULT_LOCK_FAILED, NONE as VAULT_NONE, LOCKED_TEXT as VAULT_LOCKED, NOT_ADMIN as VAULT_NOT_ADMIN, NOT_FINISHED as VAULT_NOT_FINISHED, NOT_INSTALLED as VAULT_NOT_INSTALLED, OFFER_CODE_LINE, OPEN_NOW as VAULT_OPEN_NOW, OPENING as VAULT_OPENING, REMOVED as VAULT_REMOVED, REMOVE_WHEN_BACK as VAULT_REMOVE_WHEN_BACK, REMOVING as VAULT_REMOVING, VAULT_OFF, VAULT_TAG, WHEN_BACK as VAULT_WHEN_BACK, type VaultControl, type VaultOffer, VaultRefused, declinedText, installedText, isMailSite, isMoneySite, logUse, moneyRefusal, notFitText, offerLine, offeredLately, readVaultOffer, realVault, replyText as vaultReplyText, siteOf, useVault, vaultWords, writeVaultOffer } from './lib/vault.ts'
 import { NO_APPS_ON_SIGNIN, appOffText, appOnText, appUnknownText, appsListText, appsWords, choose as chooseApp, findApp, firstAppsText, newAppsText, personal as personalApp, readLast as readAppsLast, readTold, shownRows as appRows, writeTold } from './lib/apps.ts'
-import { AWAKE_OFF, AWAKE_ON, AWAY_FOR_LOGINS, KEEP_AWAKE_FILE, KeepAwake, WHATSAPP_APP, atMac, awakeWords, linkLostNote, loggedOutNote, notifyMac, openWhatsAppOnce, readSwitch, writeSwitch } from './lib/mac.ts'
+import { AWAKE_OFF, AWAKE_ON, AWAY_FOR_LOGINS, KEEP_AWAKE_FILE, KeepAwake, WHATSAPP_APP, atMac, awakeWords, linkLostNote, loggedOutNote, neverLinkedNote, notifyMac, openWhatsAppOnce, readSwitch, writeSwitch } from './lib/mac.ts'
 import { VOICE_NOT_READY, VOICE_READY, transcribe, voiceReady } from './lib/transcribe.ts'
 import { type BlockedKind, type BridgeSpell, blockedLine, readSpell, stillLine, writeSpell } from './lib/claude-blocked.ts'
 import { LAPTOP_TAG, LaptopAsks, askAnswer, closedText, laptopWords, notNowText, openText } from './lib/laptop-asks.ts'
@@ -430,10 +430,12 @@ export type BridgeDeps = {
   clocks?: { wall(): number; mono(): number }
   /** how often apps.json is looked at for apps she hasn't heard about yet (ms; 0 = never, tests call tellApps) */
   appsTickMs?: number
-  /** a notification on the Mac: WhatsApp logged this Mac out, so the chat can't carry the news. Left out = none. */
+  /** a notification on the Mac: WhatsApp logged this Mac out, or was never linked, so the chat can't carry the news. Left out = none. */
   notifyMac?: (title: string, text: string) => Promise<boolean>
   /** while logged out and nobody was at the Mac to see that: how often the bridge looks whether she is back (ms) */
   logoutTellMs?: number
+  /** ms; when this Mac was last set up, or last showed a link code (null = not known). Default: setupAtFrom. */
+  setupAt?: () => number | null
   /** voice notes ready on this Mac (the model and tools are in)? Left out = ready. */
   voiceReady?: () => { ready: boolean; why?: string }
   /** is WhatsApp for Mac installed? (old chats come from it) Left out = not known (settings say less). */
@@ -651,7 +653,7 @@ export class Bridge {
   private staleSkipped = 0
   private staleTimer: NodeJS.Timeout | null = null
   private reconnectTimer: NodeJS.Timeout | null = null
-  /** logged out with nobody at the Mac: the next look whether she is back at it (notifyLogout) */
+  /** logged out with nobody at the Mac: the next look whether she is back at it (notifyLogout, tellNeverLinked) */
   private logoutTimer: NodeJS.Timeout | null = null
   private startedAt = Date.now()
   private agentTimer: NodeJS.Timeout | null = null
@@ -2767,6 +2769,7 @@ export class Bridge {
     this.status = 'logged_out'
     this.logoutCode = this.store.getMeta('first_connected_at') ? 'AUTH_MISSING' : 'NEVER_LINKED'
     log('not_linked', { code: this.logoutCode })
+    if (this.logoutCode === 'NEVER_LINKED') this.tellNeverLinked()
   }
 
   async connect(): Promise<void> {
@@ -2787,7 +2790,8 @@ export class Bridge {
         const never = e.why === 'not_linked' && !this.store.getMeta('first_connected_at')
         this.logoutCode = never ? 'NEVER_LINKED' : e.why === 'unreadable' ? 'AUTH_UNREADABLE' : 'AUTH_NOT_LINKED'
         log('auth_lost', { why: e.why, code: this.logoutCode })
-        if (!never) this.notifyLogout(linkLostNote(PRODUCT.title)) // the next step: link again (before: a silent new identity, nobody told)
+        if (never) this.tellNeverLinked()
+        else this.notifyLogout(linkLostNote(PRODUCT.title)) // the next step: link again (before: a silent new identity, nobody told)
         return
       }
       throw e
@@ -2915,6 +2919,37 @@ export class Bridge {
     if (here.at) return
     if (this.logoutTimer) clearTimeout(this.logoutTimer)
     this.logoutTimer = setTimeout(() => this.notifyLogout(text), this.d.logoutTellMs ?? 60_000)
+    this.logoutTimer.unref()
+  }
+
+  /**
+   * Never linked on this Mac: WhatsApp can't say so, and until 23 Dec 2026 nothing else did (one Mac sent us the same
+   * report from 0.11.3 to 0.11.7 while its person heard nothing). One notification, once ever on this Mac (meta
+   * never_linked_told: restarts, updates and later setups don't bring it back), only while she is at it, and not in the
+   * first hour after a setup or a link code was shown: that screen has just told her. The owner's words and timing.
+   */
+  private tellNeverLinked(): void {
+    if (this.status !== 'logged_out' || !this.d.notifyMac || this.store.getMeta('never_linked_told')) return
+    void this.sayNeverLinked().catch(e => log('never_linked_notify_failed', { error: String((e as Error)?.message ?? e).slice(0, 200) }))
+  }
+
+  private async sayNeverLinked(): Promise<void> {
+    const setup = (this.d.setupAt ? this.d.setupAt() : setupAtFrom(this.d.stateDir, APP_DIR)) ?? this.startedAt
+    if (this.now() - setup >= NEVER_LINKED_QUIET_MS) {
+      const here = await this.d.atMac?.().catch(() => ({ at: false, why: 'unknown' })) ?? { at: true, why: 'not checked' }
+      if (this.status !== 'logged_out') return // stopped meanwhile (a link starts with the bridge stopped)
+      if (here.at) {
+        // noted before it shows: a restart in that second must not show it twice. One that didn't show is taken back, and
+        // tried again at the bridge's next start, like a logout's
+        this.store.setMeta('never_linked_told', new Date(this.now()).toISOString())
+        const ok = await this.d.notifyMac!(PRODUCT.title, neverLinkedNote(PRODUCT.title)).catch(() => false)
+        log('never_linked_notified', { ok })
+        if (!ok) this.store.setMeta('never_linked_told', '')
+        return
+      }
+    }
+    if (this.logoutTimer) clearTimeout(this.logoutTimer)
+    this.logoutTimer = setTimeout(() => this.tellNeverLinked(), this.d.logoutTellMs ?? 60_000)
     this.logoutTimer.unref()
   }
 
@@ -8056,7 +8091,8 @@ async function pair(stateDir: string, terminal = false): Promise<void> {
   mkdirSync(sessionDir, { recursive: true })
   const QR = (await import('qrcode')).default
   const page = join(stateDir, 'pair.html')
-  const write = (s: Parameters<typeof pairPage>[0]) => writeFileSync(page, pairPage(s), { mode: 0o600 })
+  // swapped in whole: a browser that read it half-way through a write got an empty page, which never refreshes (no code; 23 Dec 2026)
+  const write = (s: Parameters<typeof pairPage>[0]) => { writeFileSync(`${page}.tmp`, pairPage(s), { mode: 0o600 }); renameSync(`${page}.tmp`, page) }
   write({})
   if (!terminal) process.stdout.write(`PAIR_PAGE ${page}\n`)
   const link = await realWhatsApp(sessionDir, { onQr: async qr => {
@@ -8203,12 +8239,36 @@ export function linkedAtFrom(stateDir: string): number | null {
   } catch { return null }
 }
 
-/** `<name> uninstall` with the bridge not running: connect with the saved login once, log this Mac out, exit. */
+/** How long after a setup, or a link code shown, a Mac never linked is left alone (Bridge.tellNeverLinked). */
+export const NEVER_LINKED_QUIET_MS = 3600_000
+/**
+ * ms of the last setup on this Mac, or null: the newer of its end (<app>/install-state.json installed_at; an update leaves
+ * that alone) and the last link step (it writes <state>/pair.html as it starts and ends; in a setup it comes before the bridge starts).
+ * A time still to come (the clock was wrong then) counts as not known.
+ */
+export function setupAtFrom(stateDir: string, appDir: string, now = Date.now()): number | null {
+  const at: number[] = []
+  try { if (appDir) at.push(Date.parse(JSON.parse(readFileSync(join(appDir, 'install-state.json'), 'utf8')).installed_at)) } catch { /* not noted yet */ }
+  try { at.push(statSync(join(stateDir, 'pair.html')).mtimeMs) } catch { /* no link step yet */ }
+  const known = at.filter(t => Number.isFinite(t) && t <= now)
+  return known.length ? Math.max(...known) : null
+}
+
+/**
+ * `<name> uninstall` and `<name> link` with the bridge not running: connect with the saved login once, log this Mac out,
+ * exit. A login with no account in it (a link nobody scanned) has nothing to log out: said at once, no connection. Before,
+ * WhatsApp answered it with new codes, shown to nobody, until the 30 s were up, so `link` on a Mac never linked kept
+ * her waiting half a minute with no code (22 Dec 2026, a 0.11.6 report: whatsapp NEVER_LINKED).
+ */
 async function unlinkOffline(sessionDir: string): Promise<void> {
   if (!existsSync(join(sessionDir, 'creds.json'))) { process.stdout.write('NOT_LINKED\n'); process.exit(0) }
   if (STANDIN) { process.stdout.write('UNLINKED\n'); process.exit(0) }
-  const link = await realWhatsApp(sessionDir)
-  const sock: any = await link.make()
+  const link = await realWhatsApp(sessionDir, { requireLinked: true })
+  const sock: any = await link.make().catch(e => {
+    if (!(e instanceof AuthLost)) throw e
+    process.stdout.write(e.why === 'not_linked' ? 'NOT_LINKED\n' : 'UNLINK_FAILED\n')
+    process.exit(e.why === 'not_linked' ? 0 : 2)
+  })
   const done = (word: string, code: number) => { process.stdout.write(word + '\n'); setTimeout(() => process.exit(code), 500) }
   setTimeout(() => done('UNLINK_TIMEOUT', 2), 30_000).unref()
   sock.ev.on('connection.update', async (u: any) => {

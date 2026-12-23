@@ -652,12 +652,13 @@ cmd_install() {
   sleep 0.6
 
   # 3. WhatsApp
+  local linked=1
   if wa_linked; then
     done_add "$(okline 'WhatsApp is linked' "to link again: $RUN link")"
   # a bridge still running (a repair) is gone before the code shows, as in cmd_link: never two holders of the new login
   elif { launchctl bootout $DOMAIN/$LABEL_PREFIX.bridge 2>/dev/null; gone $LABEL_PREFIX.bridge; link_whatsapp }; then
     done_add "$(okline 'WhatsApp linked' 'this laptop is under Linked devices on your phone')"
-  else done_add "$(skipline 'WhatsApp not linked yet' "$RUN link when you have your phone")"; setup_report WHATSAPP_NOT_LINKED
+  else linked=0; done_add "$(skipline 'WhatsApp not linked yet' "$RUN link when you have your phone")"; setup_report WHATSAPP_NOT_LINKED
   fi
 
   # 4. Old chats: one Full Disk Access switch, set up for them (skippable)
@@ -684,7 +685,7 @@ cmd_install() {
   lfg_screen
 
   # 7. What to do now
-  finish_screen
+  finish_screen $linked
 }
 
 # Her Desktop, Documents and Downloads: macOS's three windows naming "tmux", asked for now while she is here (cmd_files).
@@ -1047,13 +1048,24 @@ setup_asks() {
 hooked() { CLAUDE_WA_CONFIG=$CONF $NODE $APP/current/scripts/kit-config.ts hooked >/dev/null 2>&1 }   # the two Claude Code hooks are in
 skilled() { CLAUDE_WA_CONFIG=$CONF $NODE $APP/current/scripts/kit-config.ts skilled >/dev/null 2>&1 }  # the Claude Code skill is in
 
-finish_screen() {
+finish_screen() {  # finish_screen LINKED(1|0): with WhatsApp not linked, never "say hi" (23 Dec 2026, the owner's words)
+  local linked=${1:-1}
   clear_screen; header
   if (( ! FANCY )); then
     # everything that takes a moment is worked out first: the chat's wait (SETUP.md step 7) stops at "Done." and reads
     # the last lines, so they are all printed at once (fresh review, 12 Dec 2026)
     local hk=0 sk=0 next; hooked && hk=1; skilled && sk=1; next=$(setup_asks)
     say ""
+    if (( ! linked )); then
+      # "Done" stays the line's first word: the chat's wait (SETUP.md step 7) looks for it
+      say "Done, except WhatsApp isn't linked yet, so $TITLE can't answer. When you have your phone, ask Claude to link $TITLE's WhatsApp."
+      (( hk )) && say "Once it's linked, any Claude chat on this Mac can WhatsApp someone after the person's yes (typed in a Claude Code chat in Terminal; on WhatsApp from the Claude app): it added two small hooks to their Claude Code settings."
+      (( sk )) && say "Every Claude Code chat on this Mac now knows $TITLE: it added a small skill to their Claude Code."
+      say "It starts by itself at login and updates itself."
+      say "To see how it is, link WhatsApp or remove it: $RUN"
+      [[ -n $next ]] && say "$next"
+      return 0
+    fi
     say "Done. Now: open WhatsApp on your phone, search your own name to find Message yourself, and pin it."
     say "Replies there won't buzz your phone: they come from your own number. Say hi. Type settings any time."
     (( hk )) && say "Any Claude chat on this Mac can now WhatsApp someone after the person's yes (typed in a Claude Code chat in Terminal; on WhatsApp from the Claude app): it added two small hooks to their Claude Code settings."
@@ -1065,6 +1077,24 @@ finish_screen() {
   fi
   rule
   say ""
+  if (( ! linked )); then
+    say "  ${AMBER}!${R}  ${B}Almost there.${R} WhatsApp isn't linked yet, so $TITLE can't answer you."
+    say "     When you have your phone, run ${SKY}$RUN link${R} and scan the code."
+    say ""
+    if hooked; then
+      say "  ${D}Once it's linked, any Claude Code chat here can WhatsApp someone after your${R}"
+      say "  ${D}yes: it added two small hooks to your Claude Code.${R}"
+    fi
+    if skilled; then
+      say "  ${D}Every Claude Code chat here now knows $TITLE: it added a small skill to${R}"
+      say "  ${D}your Claude Code.${R}"
+    fi
+    say ""
+    say "  ${D}It starts by itself at login and updates itself. Run ${R}${SKY}$RUN${R}${D} again${R}"
+    say "  ${D}any time to see how it is or to remove it.${R}"
+    say ""
+    return 0
+  fi
   say "  ${TEAL}${B}✓${R}  ${B}You're set up.${R} ${D}Now, on your phone:${R}"
   say ""
   say "  1. Open WhatsApp and search your own name: that's ${B}Message yourself${R}."
@@ -1548,7 +1578,9 @@ cmd_uninstall() {
     # the bridge stops first; then one short connection with the saved login tells WhatsApp to drop this laptop
     launchctl bootout $DOMAIN/$LABEL_PREFIX.session 2>/dev/null; launchctl bootout $DOMAIN/$LABEL_PREFIX.bridge 2>/dev/null
     gone $LABEL_PREFIX.bridge; sleep 1
-    CLAUDE_WA_CONFIG=$CONF CLAUDE_WA_STATE=$STATE $NODE $APP/current/src/bridge.ts --unlink 2>>$LOG | grep -q '^UNLINKED' && unlinked=1
+    local said; said=$'\n'$(CLAUDE_WA_CONFIG=$CONF CLAUDE_WA_STATE=$STATE $NODE $APP/current/src/bridge.ts --unlink 2>>$LOG)
+    [[ $said == *$'\n'UNLINKED* ]] && unlinked=1
+    [[ $said == *$'\n'NOT_LINKED* ]] && unlinked=2   # a link nobody scanned: nothing on the phone to log out
   else unlinked=2; fi
   (( unlinked == 1 )) && ok "WhatsApp unlinked" "this laptop is gone from Linked devices"
   (( unlinked == 0 )) && warn "WhatsApp did not confirm the unlink" "on the phone: Settings > Linked devices > $TITLE > Log out"

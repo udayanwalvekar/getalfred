@@ -1,6 +1,8 @@
 # What's new
 One section per release. After an update, the first lines of its section reach the person once on WhatsApp.
 
+## 0.11.8
+
 ## 0.11.7
 
 ## 0.11.6

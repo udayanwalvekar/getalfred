@@ -7887,6 +7887,28 @@ export function loadOrCreateToken(stateDir: string, name = 'token'): string {
 // ---------------------------------------------------------------------------
 // Real Baileys wiring
 
+/**
+ * A file from WhatsApp's servers, read to its end before Baileys gets it. Baileys 7.0.0-rc13 pipes the download into its
+ * decryption and listens for errors only there, so a connection closed partway (the server, a network change, the Mac
+ * waking) was an error nobody heard: node stopped the whole bridge (24 Dec 2026, a report from 0.11.9: SocketError,
+ * UND_ERR_SOCKET), and the download itself would never have ended. Read here, the cut fails the fetch, which every caller
+ * handles like any failed download. Baileys' file downloads are the GETs that say they come from web.whatsapp.com (whatever
+ * the server: a message carries its own); every other request goes through untouched.
+ */
+const wholeFiles = (base: typeof fetch): typeof fetch => async (input, init) => {
+  const r = await base(input, init)
+  const file = r.ok && r.body && (init?.method ?? 'GET') === 'GET' && new Headers(init?.headers).get('origin') === 'https://web.whatsapp.com'
+  return file ? new Response(await r.blob(), { status: r.status }) : r
+}
+
+/** Baileys. It downloads with node's own fetch, by itself too (old chats, settings) and with no way to hand it another one,
+ *  so the first use puts wholeFiles in front of this process's fetch. */
+let filesFetch: typeof fetch | null = null
+async function loadBaileys(): Promise<any> {
+  if (globalThis.fetch !== filesFetch) globalThis.fetch = filesFetch = wholeFiles(globalThis.fetch)
+  return import('@whiskeysockets/baileys')
+}
+
 /** The WhatsApp link's sockets and the one saved login they share (src/lib/auth-state.ts). */
 export type WaLink = {
   make: () => Promise<SockLike>
@@ -7905,7 +7927,7 @@ export type WaLink = {
  * (src/lib/auth-state.ts), never a brand-new identity. `lib`: Baileys itself, or a test's stand-in (no WhatsApp).
  */
 export async function realWhatsApp(sessionDir: string, opts: { onQr?: (qr: string) => void; requireLinked?: boolean; lib?: any } = {}): Promise<WaLink> {
-  const baileys: any = opts.lib ?? await import('@whiskeysockets/baileys')
+  const baileys: any = opts.lib ?? await loadBaileys()
   const makeWASocket = baileys.default ?? baileys.makeWASocket
   const pino = (await import('pino')).default
   const logger = pino({ level: 'silent' })
@@ -7950,7 +7972,7 @@ export async function realWhatsApp(sessionDir: string, opts: { onQr?: (qr: strin
 
 type Download = (raw: any) => Promise<Buffer>
 const baileysDownload: Download = async raw => {
-  const baileys: any = await import('@whiskeysockets/baileys')
+  const baileys: any = await loadBaileys()
   return baileys.downloadMediaMessage(raw, 'buffer', {})
 }
 

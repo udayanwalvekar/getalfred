@@ -8,6 +8,10 @@ export type Piece = {
   ts: number
   text: string
   quoted?: { id?: string; text: string; mediaType?: string; voice?: boolean }
+  /** a message he passed on (WhatsApp's Forwarded label) */
+  forwarded?: boolean
+  /** the bridge's own note on a forwarded piece, kept out from under its label */
+  note?: string
   imagePath?: string
   attachmentPath?: string
   mediaType?: string
@@ -20,6 +24,8 @@ export type Merged = {
   ts: number
   text: string
   quoted?: { id?: string; text: string; mediaType?: string; voice?: boolean }
+  /** each piece's own words with its quote and Forwarded label, in order */
+  parts: Pick<Piece, 'text' | 'quoted' | 'forwarded' | 'note'>[]
   imagePaths: string[]
   attachmentPaths: string[]
 }
@@ -80,19 +86,27 @@ export function merge(ps: Piece[]): Merged {
     ts: ps[ps.length - 1]!.ts,
     text: ps.map(p => p.text).filter(Boolean).join('\n'),
     quoted: ps.find(p => p.quoted)?.quoted,
+    parts: ps.map(p => ({ text: p.text, ...(p.quoted ? { quoted: p.quoted } : {}), ...(p.forwarded ? { forwarded: true } : {}), ...(p.note ? { note: p.note } : {}) })),
     imagePaths: ps.flatMap(p => (p.imagePath ? [p.imagePath] : [])),
     attachmentPaths: ps.flatMap(p => (p.attachmentPath ? [p.attachmentPath] : [])),
   }
 }
 
-/** What Claude reads: quoted context first. */
+/** What Claude reads: quoted context first. A burst with a forward or several quotes keeps each label above its own words. */
 export function renderForClaude(m: Merged, quoteLimit = 500): string {
-  let t = m.text
-  if (m.quoted?.text) {
-    // a quoted voice note carries its whole transcript: he quoted it so it would be heard
-    if (m.quoted.voice) quoteLimit = Math.max(quoteLimit, 6000)
-    const q = m.quoted.text.length > quoteLimit ? m.quoted.text.slice(0, quoteLimit) + '…' : m.quoted.text
-    t = `[Replying to: "${q}"]\n\n${t}`
-  }
-  return t
+  const quotes = new Set(m.parts.flatMap(p => (p.quoted?.text ? [p.quoted.id ?? p.quoted.text] : [])))
+  if (!m.parts.some(p => p.forwarded) && quotes.size <= 1) return m.quoted?.text ? `${replyingTo(m.quoted, quoteLimit)}\n\n${m.text}` : m.text
+  return m.parts
+    .filter(p => p.text || p.quoted?.text)
+    .map(p => [p.forwarded ? FORWARDED : '', p.quoted?.text ? replyingTo(p.quoted, quoteLimit) : '', p.text].filter(Boolean).join('\n') + (p.note ? `\n\n${p.note}` : ''))
+    .join('\n\n')
+}
+
+const FORWARDED = '[Forwarded: a message he passed on, not words he typed]'
+
+function replyingTo(quoted: NonNullable<Piece['quoted']>, quoteLimit: number): string {
+  // a quoted voice note carries its whole transcript: he quoted it so it would be heard
+  const limit = quoted.voice ? Math.max(quoteLimit, 6000) : quoteLimit
+  const q = quoted.text.length > limit ? quoted.text.slice(0, limit) + '…' : quoted.text
+  return `[Replying to: "${q}"]`
 }

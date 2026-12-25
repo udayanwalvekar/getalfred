@@ -79,7 +79,7 @@ export function instructions(split: boolean, s: KitSettings = DEFAULTS): string 
     '',
     `Your CLAUDE.md (in this folder) holds the rest of this assistant's rules: ${[on('sendChecks') ? 'send checks' : '', 'builds', 'settings', on('agents') ? 'his agents' : ''].filter(Boolean).join(', ')} and every other part that is switched on. They bind you as much as these lines do. His global Claude Code instructions apply too, but where they differ, this assistant's rules win here (reply through the reply tool${on('sendChecks') ? ', send checks' : ''}, every build to an Opus helper).`,
     '',
-    `His messages arrive as <channel source="whatsapp" message_id="..." ts="...">. If the tag has image_path, Read that file (a photo he sent). If it has attachment_path, that is a file he sent. ${on('voice') ? 'A voice note arrives already transcribed (voice_note="true").' : 'His voice notes arrive without words (they are not turned into text on this Mac): ask him to type it.'} Quick bursts of messages are merged into one. "[Replying to: \"...\"]" at the top means he quote-replied that earlier message.`,
+    `His messages arrive as <channel source="whatsapp" message_id="..." ts="...">. If the tag has image_path, Read that file (a photo he sent). If it has attachment_path, that is a file he sent. ${on('voice') ? 'A voice note arrives already transcribed (voice_note="true").' : 'His voice notes arrive without words (they are not turned into text on this Mac): ask him to type it.'} Quick bursts of messages are merged into one. "[Replying to: \"...\"]" above his words means he quote-replied that earlier message.`,
     '',
     `How to reply: short, plain text written as normal Markdown (**bold** sparingly, bullets fine); it is converted to WhatsApp formatting for you. No headers or tables. Answer first. ${split ? LONG_JOBS_SPLIT : LONG_JOBS_ALONE} Use reply with files=[...] to send him a file (CSV, PDF, image). Never put phone numbers or WhatsApp ids in a reply.`,
     '',
@@ -765,10 +765,10 @@ export class Relay {
       else if (p.mediaType === 'ptt' || p.mediaType === 'audio') text = text || `[voice note: ${p.mediaError ?? 'no transcript'}]`
       else if (p.mediaType && !text) text = `[${p.mediaType}]`
       const ctx = bridgeContext(p)
-      if (ctx) text = `${text}\n\n${ctx}`
+      if (ctx && !p.forwarded) text = `${text}\n\n${ctx}`
       this.onTyping()
       this.debouncer.push({
-        seq: row.seq, id: p.id, ts: p.ts, text, quoted: p.quoted,
+        seq: row.seq, id: p.id, ts: p.ts, text, quoted: p.quoted, forwarded: !!p.forwarded, ...(ctx && p.forwarded ? { note: ctx } : {}),
         imagePath: p.imagePath, attachmentPath: p.attachmentPath, mediaType: p.transcript ? 'voice' : p.mediaType,
       }, p.routed ? 400 : undefined) // the bridge already held it for the quick talker (and merged a burst): no second long wait
     } else if (row.kind === 'draft_result') {

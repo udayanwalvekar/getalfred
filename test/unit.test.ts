@@ -106,3 +106,20 @@ test('debounce: a burst becomes one message; a long paste waits longer', () => {
   assert.match(renderForClaude(flushed[0]), /^\[Replying to: "her msg"\]\n\nhelp me reply/)
   assert.equal(renderForClaude(merge([{ id: 'a', ts: 1, text: 't', quoted: { text: 'q'.repeat(600) } }])).indexOf('…'), 515)
 })
+
+test('debounce: in a burst with a forward, each piece keeps its own label, quote and bridge note', () => {
+  const fwd = '[Forwarded: a message he passed on, not words he typed]'
+  const note = '[bridge: this waited 5 s because you were mid-turn.]'
+  const seen = renderForClaude(merge([
+    { id: 'a', ts: 1, text: '[image]', forwarded: true },
+    { id: 'b', ts: 2, text: 'use this one', forwarded: true, quoted: { id: 'q', text: 'the menu' }, note },
+    { id: 'c', ts: 3, text: 'and this', quoted: { id: 'v', text: 'v'.repeat(700), voice: true } },
+    { id: 'd', ts: 4, text: 'and that', quoted: { id: 'w', text: 'w'.repeat(600) } },
+  ]))
+  assert.equal(seen, [
+    `${fwd}\n[image]`,
+    `${fwd}\n[Replying to: "the menu"]\nuse this one\n\n${note}`,
+    `[Replying to: "${'v'.repeat(700)}"]\nand this`,
+    `[Replying to: "${'w'.repeat(500)}…"]\nand that`,
+  ].join('\n\n'))
+})

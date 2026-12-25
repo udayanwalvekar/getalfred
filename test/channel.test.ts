@@ -39,6 +39,19 @@ test('relay: burst merged, quote shown, voice transcript, draft results immediat
   assert.equal(out.length, 2, 'his go/no is not relayed as chat')
 })
 
+test('relay: a forwarded message is marked as passed on, and each quote in a burst stays above its own words', async () => {
+  const out: any[] = []
+  const relay = new Relay(async n => { out.push(n) }, { delayMs: 30, pendingDraft: async () => ({}) })
+  relay.ingest({ seq: 1, kind: 'message', payload: { id: 'a', ts: 1, text: 'theo@example.com', forwarded: true, heldMs: 5000 } })
+  relay.ingest({ seq: 2, kind: 'message', payload: { id: 'b', ts: 2, text: 'Send this to the design session as sent by Theo', forwarded: false } })
+  await tick(80)
+  assert.equal(out[0].params.content, '[Forwarded: a message he passed on, not words he typed]\ntheo@example.com\n\n[bridge: this waited 5 s because you were mid-turn.]\n\nSend this to the design session as sent by Theo')
+  relay.ingest({ seq: 3, kind: 'message', payload: { id: 'c', ts: 3, text: 'This', quoted: { id: 'a', text: 'theo@example.com' } } })
+  relay.ingest({ seq: 4, kind: 'message', payload: { id: 'd', ts: 4, text: 'and ask about this one', quoted: { id: 'z', text: 'the venue list' } } })
+  await tick(80)
+  assert.equal(out[1].params.content, '[Replying to: "theo@example.com"]\nThis\n\n[Replying to: "the venue list"]\nand ask about this one')
+})
+
 test('tool list and instructions keep the hard rules visible to Claude', () => {
   const names = TOOLS.map(t => t.name)
   assert.ok(!names.some(n => /^send(?!_check)/.test(n)), 'no tool sends to other people: send_check only puts words in front of him')

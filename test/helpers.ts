@@ -53,9 +53,9 @@ export function tmp(): string {
   return dir
 }
 
-export function selfMsg(id: string, text: string, opts: { ts?: number; jid?: string; fromMe?: boolean; quotedId?: string; forwarded?: boolean; message?: any } = {}) {
+export function selfMsg(id: string, text: string, opts: { ts?: number; jid?: string; fromMe?: boolean; quotedId?: string; quotedText?: string; forwarded?: boolean; message?: any } = {}) {
   const ctx: any = {}
-  if (opts.quotedId) { ctx.stanzaId = opts.quotedId; ctx.quotedMessage = { conversation: 'earlier' } }
+  if (opts.quotedId) { ctx.stanzaId = opts.quotedId; ctx.quotedMessage = { conversation: opts.quotedText ?? 'earlier' } }
   if (opts.forwarded) ctx.isForwarded = true
   const message = opts.message ?? (Object.keys(ctx).length
     ? { extendedTextMessage: { text, contextInfo: ctx } }

@@ -225,6 +225,9 @@ export const TALK_TIMINGS: TalkTimings = {
   verdictWaitMs: 3000, talkGapMs: 8000, greetWaitMs: 5000, lostReplyTickMs: 5000,
 }
 
+/** A tag of the bridge's own questions and checks (an email, a rule, Vault, an add-on): not a plain line, a reminder or a send check. */
+const isAskTag = (tag: string): boolean => tag !== 'msg' && tag !== 'reminder' && !tag.startsWith('preview:')
+
 export class SendTimeout extends Error {
   constructor() {
     super('send timed out (it may still arrive)')
@@ -1011,7 +1014,7 @@ export class Bridge {
     const go = this.laptop.isOpen() ? lines : lines.filter(l => this.agentWatcher.answered.has(l))
     for (const l of lines) if (!go.includes(l)) this.laptop.hold(l)
     if (!go.length || this.status !== 'connected') return go
-    try { await this.sendSelf(go.join('\n'), undefined, 'msg', true, 'notice') } catch (e) { log('agent_ping_failed', { error: String((e as Error).message).slice(0, 200) }) }
+    try { await this.sendSelf(go.join('\n'), undefined, 'msg', true, 'notice', true) } catch (e) { log('agent_ping_failed', { error: String((e as Error).message).slice(0, 200) }) }
     return go
   }
 
@@ -1039,7 +1042,7 @@ export class Bridge {
     const p = this.laptop.peek()
     if (!p) return null
     // removed only once sent: a failed send keeps every line where it was
-    try { await this.sendSelf(p.text, undefined, 'msg', true, 'notice'); this.laptop.done(p.n, p.dropped); return p.text } catch (e) { log('laptop_send_failed', { error: String((e as Error).message).slice(0, 200) }); return null }
+    try { await this.sendSelf(p.text, undefined, 'msg', true, 'notice', true); this.laptop.done(p.n, p.dropped); return p.text } catch (e) { log('laptop_send_failed', { error: String((e as Error).message).slice(0, 200) }); return null }
   }
 
   /** His window, from his words, the ask's answer or the session's laptop_asks tool: one line back to him. */
@@ -1066,7 +1069,9 @@ export class Bridge {
     let w: { do: 'open'; ms: number } | { do: 'close' } | { do: 'no' } | null = quoted ? null : laptopWords(text, this.now())
     if (!w) {
       const askedAt = this.laptop.s.lastAsked ?? 0
-      if (!askedAt || !(prevAt < askedAt) || this.now() - askedAt > ASK_ANSWER_MS || this.store.getMeta('last_self_tag') !== LAPTOP_TAG || quoted || waitingChecks(this.store).length) return false
+      if (!askedAt || !(prevAt < askedAt) || this.now() - askedAt > ASK_ANSWER_MS || this.store.getMeta('last_self_tag') !== LAPTOP_TAG || quoted) return false
+      // a message to someone shown after the ask: his yes is for that one. One that already waited before it is not (drafts.ts `elsewhere`)
+      if (waitingChecks(this.store).some(d => d.previewAt! > askedAt)) return false
       w = askAnswer(text, this.now())
       if (!w) return false
     }
@@ -1379,7 +1384,9 @@ export class Bridge {
       // his first message after it, written after it appeared (WhatsApp's own time), while it is the last thing he got
       const after = a.shownAt == null || (ev.ts || 0) >= Math.floor(a.shownAt / 1000)
       // (<=: his own voice note may be what put the question, at the same moment)
-      const fresh = prevAt <= a.at && after && this.now() - a.at < Bridge.CHOICE_ASK_MS && this.store.getMeta('last_self_tag') === Bridge.CHOICE_TAG && !quotedOther && !waitingChecks(this.store).length
+      // a message to someone waits: his yes is for that one, except when "use the new X?" came after it (the update's news)
+      const held = waitingChecks(this.store).some(d => a.kind !== 'offer' || d.previewAt! > a.at)
+      const fresh = prevAt <= a.at && after && this.now() - a.at < Bridge.CHOICE_ASK_MS && this.store.getMeta('last_self_tag') === Bridge.CHOICE_TAG && !quotedOther && !held
       this.store.setMeta('choice_ask', '') // one answer, whatever it is
       const what = a.kind === 'rule' ? `switching off "${ruleLabel(a.name as Rule)}"` : a.kind === 'part' ? `turning on ${labelOf(a.name as Feature)}` : `the new ${labelOfKey(a.name as any)}`
       if (fresh) {
@@ -3232,7 +3239,23 @@ export class Bridge {
     return {
       now: this.now(), lastSessionTag: this.lastClaudeTag(), lastAnyTag: this.store.getMeta('last_self_tag'),
       askedAt: Number(this.store.getMeta('asked_at') ?? 0) || 0, askedSend: this.store.getMeta('asked_send') === '1', prevAt, which: this.which(),
+      // one on its way counts already: he can read it, and say yes, before WhatsApp has told us it went
+      otherAt: this.otherInFlight ? this.now() : Number(this.store.getMeta('other_line_at') ?? 0) || 0, otherIds: this.otherIds(), saidAt: Number(this.store.getMeta('last_reply_at') ?? 0) || 0,
     }
+  }
+  /**
+   * His chat just got a line his next "yes" may answer that is not the session's: one of his agents, a question of the
+   * bridge's own, a person in a talk for me. A message to someone that already waits for his yes then never goes on a
+   * yes he does not give on that message itself (drafts.ts `elsewhere`; 25 Dec 2026). Kept on disk: a restart in
+   * between changes nothing.
+   */
+  private otherInFlight = 0
+  private otherLine(ids: string[] = []): void {
+    this.store.setMeta('other_line_at', String(this.now()))
+    if (ids.length) this.store.setMeta('other_line_ids', JSON.stringify([...this.otherIds(), ...ids].slice(-60)))
+  }
+  private otherIds(): string[] {
+    try { const l = JSON.parse(this.store.getMeta('other_line_ids') || '[]'); return Array.isArray(l) ? l.map(String) : [] } catch { return [] }
   }
   /** the bridge's own "which one?" still waiting for his word */
   private which(): Which | null {
@@ -4052,7 +4075,7 @@ export class Bridge {
   private async endTalk(w: TalkWindow, reason: string, line: string): Promise<void> {
     if (!this.closeTalk(w, reason)) return
     log('talk_for_me_end', { reason, sends: w.sends })
-    await this.sendSelf(line, undefined, 'msg', true, 'notice').catch(err => log('talk_for_me_notice_failed', { error: String(err) }))
+    await this.sendSelf(line, undefined, 'msg', true, 'notice', false, true).catch(err => log('talk_for_me_notice_failed', { error: String(err) }))
     await this.mirrorTalk(w.id, true)
     this.store.enqueue('bridge_note', { summary: `Talk for me with ${w.name} ended (${reason}). Send them nothing more; anything left for them goes through him.` })
     this.wake()
@@ -4185,7 +4208,7 @@ export class Bridge {
     log('talk_for_me_said', { state, pics: pics.length, went })
     this.board.say('bridge', `Talk for me: ${state === 'failed' ? 'could not send' : 'said'} to ${w.name}${text ? `: ${text}` : ''}`, now)
     // a note for him (something they asked that is his to answer) is his now, with the line it went with
-    if (forHim) await this.sendSelf(`🗣️ For you, from the talk with ${w.name}: ${forHim}${text ? `\n(I said: "${clipText(text, 200)}")` : ''}`, undefined, 'msg', true, 'notice').catch(e => log('talk_for_me_notice_failed', { error: String(e) }))
+    if (forHim) await this.sendSelf(`🗣️ For you, from the talk with ${w.name}: ${forHim}${text ? `\n(I said: "${clipText(text, 200)}")` : ''}`, undefined, 'msg', true, 'notice', false, true).catch(e => log('talk_for_me_notice_failed', { error: String(e) }))
     const cur = this.talk.get(w.id)
     if (cur && cur.sends >= cur.maxSends) {
       await this.endTalk(cur, 'cap', `🗣️ That was line ${cur.sends} of ${cur.maxSends}, the most one talk for me allows, so it has stopped. Nothing more goes to ${w.name} without your yes. Start it again if you want more.`)
@@ -4236,11 +4259,9 @@ export class Bridge {
     if (this.previewFresh()) return
     this.mirroring.add(windowId)
     try {
-      await this.sendSelf(renderDigest(w, lines, [BRIDGE_MARK, SEND_MARK]), undefined, 'msg', true, 'notice')
+      // their words (often a question) are now the last thing he read: his next yes is for them, never for a waiting check
+      await this.sendSelf(renderDigest(w, lines, [BRIDGE_MARK, SEND_MARK]), undefined, 'msg', true, 'notice', false, true)
       this.talk.markMirrored(windowId, lines.at(-1)!.id)
-      // their words (often a question) are now the last thing he read: a waiting check is no longer the last thing,
-      // so his next yes goes to the session with a note instead of sending it by itself
-      if (waitingChecks(this.store).length) { this.store.setMeta('asked_at', String(this.now())); this.store.setMeta('last_reply_tag', 'talk_digest') }
     } catch (e) { log('talk_for_me_digest_failed', { error: String(e) }) } finally { this.mirroring.delete(windowId) }
   }
 
@@ -4251,7 +4272,7 @@ export class Bridge {
       const open = w.owedSince != null ? ' Their last message is not answered yet.' : ''
       const text = `🗣️ Talk for me with ${w.name} has ended (${sent(w.sends)} sent).${open} Nothing more goes to them without your yes.`
       for (const h of this.store.heldRows()) if (h.kind === 'talk_for_me' && Number(h.payload?.windowId) === w.id) this.store.closeHeld(h.id, 'dropped')
-      await this.sendSelf(text, undefined, 'msg', true, 'notice').catch(e => log('talk_for_me_notice_failed', { error: String(e) }))
+      await this.sendSelf(text, undefined, 'msg', true, 'notice', false, true).catch(e => log('talk_for_me_notice_failed', { error: String(e) }))
       await this.mirrorTalk(w.id, true)
       this.store.enqueue('bridge_note', { summary: `Talk for me with ${w.name} has ended (its time ran out). Send them nothing more.` })
       log('talk_for_me_end', { reason: 'time', sends: w.sends })
@@ -4727,8 +4748,7 @@ export class Bridge {
 
   /** A bridge question or check of its own (not the session's words, a reminder or a send check) is the last thing he got. */
   private bridgeAskedLast(): boolean {
-    const tag = this.store.getMeta('last_self_tag') ?? 'msg'
-    return tag !== 'msg' && tag !== 'reminder' && !tag.startsWith('preview:')
+    return isAskTag(this.store.getMeta('last_self_tag') ?? 'msg')
   }
 
   // ---- An answer that never left the terminal (17 Dec 2026, src/lib/lost-reply.ts) -------------------------------
@@ -5478,8 +5498,9 @@ export class Bridge {
    * Text into his own chat: prefixed, chunked; only the first chunk quotes.
    * Claude writes Markdown (converted here); the bridge's own notices are
    * already WhatsApp markup and pass `raw`.
+   * `peer`: it quotes an agent. `asks`: his next yes or no may answer it and it is not the session's (otherLine).
    */
-  async sendSelf(text: string, replyTo?: string, tag = 'msg', raw = false, kind: SentKind = raw ? 'notice' : 'reply', peer = false): Promise<string[]> {
+  async sendSelf(text: string, replyTo?: string, tag = 'msg', raw = false, kind: SentKind = raw ? 'notice' : 'reply', peer = false, asks = peer): Promise<string[]> {
     const jid = this.selfJid
     if (!jid) throw new BridgeError(503, 'WhatsApp not connected yet')
     // Only the bridge may use its marks; the session's text can't imitate a real send check or report.
@@ -5487,16 +5508,27 @@ export class Bridge {
     const prefix = this.d.selfPrefix ?? ''
     const pieces = chunk(body, MAX_CHUNK - prefix.length)
     const ids: string[] = []
-    for (const [i, p] of pieces.entries()) {
-      const quoted = i === 0 && replyTo ? this.recentRaw.get(replyTo) : undefined
-      const id = await this.rawSend(jid, { text: prefix + p }, quoted ? { quoted } : undefined, kind)
-      if (id) ids.push(id)
-      if (i < pieces.length - 1) await sleep(300)
-    }
+    // an agent's line, or a question of the bridge's own (its "which one do I send?" is about the waiting messages themselves)
+    const elsewhere = asks || (kind === 'notice' && tag !== 'which' && isAskTag(tag))
+    if (elsewhere) this.otherInFlight++
+    try {
+      for (const [i, p] of pieces.entries()) {
+        const quoted = i === 0 && replyTo ? this.recentRaw.get(replyTo) : undefined
+        const id = await this.rawSend(jid, { text: prefix + p }, quoted ? { quoted } : undefined, kind)
+        if (id) ids.push(id)
+        if (i < pieces.length - 1) await sleep(300)
+      }
+    } catch (e) {
+      // one that timed out may still arrive; one that surely failed changes nothing for his next yes
+      if (elsewhere && (ids.length || e instanceof SendTimeout)) this.otherLine(ids)
+      throw e
+    } finally { if (elsewhere) this.otherInFlight-- }
     this.store.setMeta('last_self_tag', tag)
     this.store.setMeta('last_self_tag_at', String(this.now()))
+    if (elsewhere) this.otherLine(ids)
     if (kind === 'reply') {
       this.store.setMeta('last_reply_tag', tag)
+      this.store.setMeta('last_reply_at', String(this.now()))
       if (!tag.startsWith('preview:')) {
         // Has the session left him a question (anywhere in the message: "which one?" often sits above a list)?
         // Then his "yes" may answer that, not a waiting send check. A later statement closes the question only
@@ -6825,7 +6857,7 @@ export class Bridge {
     if (this.terminalSelfSent.length >= TERMINAL_SELF_MAX) throw new BridgeError(429, `at most ${TERMINAL_SELF_MAX} messages to his own WhatsApp in ten minutes`)
     this.requireSock()
     this.terminalSelfSent.push(now)
-    await this.sendSelf(`From your Claude Code chat:\n${text.replace(/📤|🛡\uFE0F?/gu, '')}`, undefined, 'msg', true, 'notice')
+    await this.sendSelf(`From your Claude Code chat:\n${text.replace(/📤|🛡\uFE0F?/gu, '')}`, undefined, 'msg', true, 'notice', false, true)
     log('terminal_self', { chars: text.length })
     return { ok: true }
   }
@@ -7221,7 +7253,7 @@ export class Bridge {
         if (this.now() - Number(this.store.getMeta(key) || 0) < 24 * 3600_000) return json(res, 200, { told: false })
         this.store.setMeta(key, String(this.now()))
         log('session_question', {})
-        await this.sendSelf(`Claude Code on your Mac is showing a question I can't answer myself: "${q}". Messages may wait while it's up. At your Mac, open the Claude app and say: answer ${PRODUCT.title}'s Claude Code question.`, undefined, 'msg', true, 'notice')
+        await this.sendSelf(`Claude Code on your Mac is showing a question I can't answer myself: "${q}". Messages may wait while it's up. At your Mac, open the Claude app and say: answer ${PRODUCT.title}'s Claude Code question.`, undefined, 'msg', true, 'notice', false, true)
         return json(res, 200, { told: true })
       }
       case 'POST /reconnect': // the watchdog: a link that stopped trying is reconnected in place (src/lib/watchdog.ts)
@@ -7467,7 +7499,7 @@ export class Bridge {
         off('people', 'people notes')
         const text = String(body.text ?? '').trim().slice(0, 600)
         if (!text) throw new BridgeError(400, 'text is empty')
-        await this.sendSelf(text, undefined, 'msg', true, 'notice')
+        await this.sendSelf(text, undefined, 'msg', true, 'notice', false, text.includes('?'))
         log('people_notice', {})
         return json(res, 200, { ok: true })
       }

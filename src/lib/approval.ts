@@ -53,6 +53,8 @@ const YES = new Set([
 ])
 /** Words people also say to a plain statement; a yes only right after the message was shown. */
 const ACK = new Set(['perfect', 'lgtm'])
+/** Is this an everyday word of a yes ("bhai", "sir", "good", "go")? A person's name that is one never names them on its own. */
+export const isYesWord = (w: string): boolean => FILLER.has(w) || YES.has(w) || SEND.has(w) || ACK.has(w)
 /** Words that may sit around a yes without changing it. Deliberately no negations, no "but", no times. */
 const FILLER = new Set([
   'it', 'its', 'them', 'this', 'that', 'these', 'those', 'the', 'a', 'message', 'messages', 'msg', 'msgs', 'text',

@@ -18,7 +18,7 @@
 // (The stored object and its table are still called "draft"; "send check" is what the feature is called
 // everywhere a person or the session reads about it.)
 
-import { type Pick, type Strength, type Verdict, type When, classify, leadingYes, nearYes, newCode, normalize, openingYes } from './approval.ts'
+import { type Pick, type Strength, type Verdict, type When, classify, isYesWord, leadingYes, nearYes, newCode, normalize, openingYes } from './approval.ts'
 import { sayWhen } from './reminders.ts'
 import { type ResolvedChat, SELF_ALIASES } from './history.ts'
 import type { Draft, DraftItem, FileInfo, ManageAction, Store } from './store.ts'
@@ -1021,6 +1021,17 @@ export type Ctx = {
   askedAt?: number
   /** that open question's own message talks about sending ("Send it?", "today or tomorrow, which do I send?") */
   askedSend?: boolean
+  /**
+   * ms; when his chat last got a line his next yes or no may answer that is NOT the session's: a line from one of his
+   * agents, a question or check of the bridge's own, a person's words from a talk for me (0 = none)
+   */
+  otherAt?: number
+  /** the message ids of such lines (a reply on one of them is about that line) */
+  otherIds?: string[]
+  /** `askedAt` stands for such a line, not for a question of the session's (readAnswer sets it) */
+  askedElsewhere?: boolean
+  /** ms; when the session last said anything to him */
+  saidAt?: number
   /** ms; when his message before this one arrived (0 = none). What the session said since then is "this turn". */
   prevAt?: number
   /** the bridge's own open "which one?" */
@@ -1088,7 +1099,16 @@ const NAME_NOISE = new Set(['mobile', 'office', 'work', 'home', 'new', 'old', 'p
  */
 export const chatNameOf = (i: DraftItem): string[] => (i.kind === 'action' && (i.self || !/^c\d+$/.test(i.chatRef)) ? [] : [i.name])
 const nameWords = (d: Draft) => [...new Set(d.items.flatMap(chatNameOf).flatMap(n => normalize(n).split(' ')))].filter(w => w.length >= 3 && !NAME_NOISE.has(w))
-const saysName = (text: string, d: Draft) => { const w = new Set(normalize(text).split(' ')); return nameWords(d).some(n => w.has(n) || w.has(n + 's')) }
+/**
+ * Does he name this check's person? A name that is also an everyday word of a yes ("Rohan Bhai", "Amit Sir") counts only
+ * where it can't be that word: "to bhai", "bhai's", or nothing but the name and no yes by itself ("yes bhai" named him,
+ * and a plain "yes" named "Yes Bank RM": fresh review, 25 Dec 2026).
+ */
+const saysName = (text: string, d: Draft) => {
+  const said = ` ${normalize(text)} `
+  const has = (n: string) => said.includes(` ${n} `)
+  return nameWords(d).some(n => has(n + 's') || (isYesWord(n) ? has(`to ${n}`) || has(`for ${n}`) || (justNames(text, d) && classify(text).kind === 'other') : has(n)))
+}
 /** "Maya", "the one to Maya": nothing but the person's name, as an answer to "which one?" */
 const justNames = (text: string, d: Draft) => {
   const ok = new Set([...nameWords(d), ...nameWords(d).map(n => n + 's'), 'to', 'the', 'one', 'for', 'message', 'line'])
@@ -1156,6 +1176,11 @@ const ago = (ms: number) => (ms < 90_000 ? 'a moment ago' : ms < 90 * 60_000 ? `
  *  - several are waiting: the one he names ("send Maya's"), or the bridge asks "which one?" and one
  *    word picks.
  * He is never asked for a second yes to the same words on any of these roads.
+ *
+ * One exception (25 Dec 2026): a line that is not the session's came after the check (ctx.otherAt: an agent asking
+ * "Should I do the login page too?"). His first yes or no after it may be the answer to that, however long the check has
+ * waited, so a check he did not swipe or name is left exactly as it is, and that yes is not kept for it either (see
+ * `elsewhere`). Once he has written since, that line counts like a question the session asked after the check.
  */
 export function readAnswer(store: Store, msg: OwnerMessage, ctx: Ctx): Outcome {
   if (msg.forwarded) return { kind: 'none' }
@@ -1172,20 +1197,22 @@ export function readAnswer(store: Store, msg: OwnerMessage, ctx: Ctx): Outcome {
     swiped = !(ctx.which?.msgIds ?? []).includes(msg.quotedId)
   }
 
-  // 2) His answer to the bridge's "which one?"
+  // 2) His answer to the bridge's "which one?". A line from elsewhere came after it: "1" or "no" may answer THAT one, so
+  // then only the person's name picks.
   if (!swiped && ctx.which && now - ctx.which.at < WHICH_MS) {
+    const stale = (ctx.otherAt ?? 0) > ctx.which.at
     const listed = ctx.which.codes.map(c => store.getDraft(c)).filter((d): d is Draft => !!d && d.status === 'pending')
     if (listed.length) {
       const v = classify(text, listed.flatMap(d => d.items.flatMap(chatNameOf)))
       const named = listed.filter(d => saysName(text, d))
       let chosen: Draft[] | null = null
-      if (v.kind === 'approve' && v.pick === 'all') chosen = listed
-      else if (v.kind === 'approve' && typeof v.pick === 'number' && v.pick <= ctx.which.codes.length) {
+      if (!stale && v.kind === 'approve' && v.pick === 'all') chosen = listed
+      else if (!stale && v.kind === 'approve' && typeof v.pick === 'number' && v.pick <= ctx.which.codes.length) {
         const d = store.getDraft(ctx.which.codes[v.pick - 1]!)
         if (d?.status === 'pending') chosen = [d]
         else return { kind: 'told', text: 'That one was already answered.' }
       } else if (named.length === 1 && (v.kind === 'approve' || justNames(text, named[0]!))) chosen = named
-      else if (v.kind === 'deny' && /\b(both|all|them)\b/.test(normalize(text))) chosen = ctx.which.verb === 'drop' ? listed : null
+      else if (!stale && v.kind === 'deny' && /\b(both|all|them)\b/.test(normalize(text))) chosen = ctx.which.verb === 'drop' ? listed : null
       if (chosen) {
         if (ctx.which.verb === 'drop') return drop(store, chosen)
         return go(chosen.map(d => approve(store, d, null, msg.id, now)))
@@ -1195,16 +1222,28 @@ export function readAnswer(store: Store, msg: OwnerMessage, ctx: Ctx): Outcome {
       if (v.kind === 'other' && ctx.which.verb === 'send') {
         const opens = openingYes(text, listed.flatMap(d => d.items.flatMap(chatNameOf)), { bare: true })
         const usable = !!opens && !opens.changed && !opens.timed
-        const k = opens && usable && typeof opens.v.pick === 'number' ? opens.v.pick : 0
+        const k = !stale && opens && usable && typeof opens.v.pick === 'number' ? opens.v.pick : 0
         const byName = opens && usable ? listed.filter(d => saysName(opens.head, d)) : []
         const one = k >= 1 && k <= ctx.which.codes.length ? store.getDraft(ctx.which.codes[k - 1]!) : byName.length === 1 ? byName[0]! : null
         if (opens && one?.status === 'pending' && !(msg.spoken && normalize(opens.head) === 'go')) return keptYes(one, { kind: 'approve', strength: 'yes' }, opens.head, msg, ctx)
       }
-      if (v.kind === 'deny') {
+      if (v.kind === 'deny' && !stale) {
         const all = listed.length === 2 ? 'both' : 'all'
         return { kind: 'told', text: ctx.which.verb === 'send' ? `Ok, nothing ${listed.every(isGroupChange) ? 'done' : 'sent'}. They are still waiting; say *drop ${all}* to let them go.` : 'Ok, nothing dropped.' }
       }
     }
+  }
+
+  // 2b) The last thing that could be answered with a yes was not the session's: his word is for that.
+  const other = elsewhere(store, waiting, text, msg, ctx, swiped)
+  if (other) return other
+  // He has written since that line: it counts like a question the session asked after the check (the yes is held for it),
+  // unless he says to send that person's ("send Lena's"). "Yes Lena" may answer "is Lena coming too?"
+  const names = waiting.flatMap(d => d.items.flatMap(chatNameOf))
+  const v0 = classify(text, names)
+  const sendsNamed = !swiped && waiting.some(d => saysName(text, d)) && (v0.kind === 'approve' ? v0.strength === 'send' : v0.kind === 'deny' || openingYes(text, names)?.v.strength === 'send')
+  if (waiting.length && !sendsNamed && (ctx.otherAt ?? 0) > Math.max(ctx.askedAt ?? 0, ...waiting.map(d => d.previewAt!))) {
+    ctx = { ...ctx, askedAt: ctx.otherAt, askedElsewhere: true, lastSessionTag: 'elsewhere', lastAnyTag: 'elsewhere' }
   }
 
   // 3) Nothing is waiting for his yes.
@@ -1241,7 +1280,7 @@ export function readAnswer(store: Store, msg: OwnerMessage, ctx: Ctx): Outcome {
     const v = classify(text, named[0]!.items.flatMap(chatNameOf))
     // "Send Maya's. Also remind me about the gym at 6": the opening sentence names the one he means
     const opens = v.kind === 'other' ? openingYes(text, named[0]!.items.flatMap(chatNameOf)) : null
-    if (v.kind !== 'other' || (opens && saysName(opens.head, named[0]!))) return answerOne(store, named[0]!, v, msg, ctx, true, false)
+    if (v.kind !== 'other' || (opens && saysName(opens.head, named[0]!))) return answerOne(store, named[0]!, v, msg, ctx, !ctx.askedElsewhere, false)
   }
   let v = classify(text)
   const all = waiting.map(d => `${summaryOf(d)} (ref ${d.code})`).join('; ')
@@ -1275,7 +1314,7 @@ export function readAnswer(store: Store, msg: OwnerMessage, ctx: Ctx): Outcome {
   const u = unclaimedOf(msg, v, ctx, { weak: true })
   if (swiped) return { kind: 'none', yesLike: true, unclaimed: u, note: `he said ${SAID(text)} as a swipe-reply to another message of yours, while these are waiting for his yes: ${all}. Nothing was sent. ${again}` }
   if ((ctx.askedAt ?? 0) > newest) {
-    return { kind: 'none', yesLike: true, unclaimed: u, note: `he said ${SAID(text)} while these are waiting for his yes: ${all}. Nothing was sent: you asked him a question after they were shown, so his yes may answer that. ${again}` }
+    return { kind: 'none', yesLike: true, unclaimed: u, note: `he said ${SAID(text)} while these are waiting for his yes: ${all}. Nothing was sent: ${ctx.askedElsewhere ? `${OTHER_LINE}, so his yes may be for that` : 'you asked him a question after they were shown, so his yes may answer that'}. ${again}` }
   }
   if (v.strength === 'ack' && !waiting.some(d => (ctx.lastAnyTag ?? ctx.lastSessionTag) === `preview:${d.code}`)) {
     return { kind: 'none', yesLike: true, unclaimed: u, note: `he sent ${SAID(text)} while these are waiting for his yes: ${all}. Nothing was sent: it reads as an acknowledgement of what was said last. ${again}` }
@@ -1293,6 +1332,43 @@ export function readAnswer(store: Store, msg: OwnerMessage, ctx: Ctx): Outcome {
   }
   return { kind: 'which', verb: 'send', drafts: waiting }
 }
+
+/**
+ * His first words after a line that is not the session's (ctx.otherAt), or a reply on such a line, when they are a yes, a
+ * pick or a no and name nobody. Before 25 Dec 2026 such a line changed nothing here, and a "yes" to an agent's question
+ * sent a message to someone that had waited for hours. Now nothing is sent, nothing is dropped, and the yes is not kept
+ * for a check: not for the waiting one, not for words the session puts up next.
+ * Null = the usual rules: the session has said something since that line, he has written since it (readAnswer then
+ * holds the yes for the session, as after a question of its own), or he names the person.
+ */
+function elsewhere(store: Store, waiting: Draft[], text: string, msg: OwnerMessage, ctx: Ctx, swiped: boolean): Outcome | null {
+  const at = ctx.otherAt ?? 0
+  const onIt = !!msg.quotedId && (ctx.otherIds ?? []).includes(msg.quotedId)
+  if (swiped && !onIt) return null
+  // the session said something after that line: his yes may be for that, question mark or not, and the session knows
+  const since = Math.max(ctx.prevAt ?? 0, ctx.askedAt ?? 0, ctx.saidAt ?? 0)
+  if (!onIt && (!at || at < since)) return null
+  if (!waiting.length) {
+    // a yes to that line is ordinary chat, never "a yes to send" for the session's next words
+    const sched = store.scheduledDrafts()
+    const v = classify(text, sched.flatMap(d => d.items.flatMap(chatNameOf)))
+    if (v.kind !== 'approve' || sched.some(d => saysName(text, d))) return null
+    if (v.when !== 'now' || !sched.length) return { kind: 'none' }
+    return { kind: 'none', note: `he said ${SAID(text)} right after a line in his chat that is not yours (one of his agents, or a question of the bridge's), so it was taken as an answer to that. Still approved and going by themselves at their time: ${sched.map(d => `${summaryOf(d)} ${sayWhen(d.sendAt ?? ctx.now, ctx.now)}`).join('; ')}. If he plainly means one of those, ask him in one short line to say it with the person's name ("send Maya's now"): it then goes at once. Do NOT put those words up again: they would go twice.` }
+  }
+  if (!onIt && at <= Math.max(...waiting.map(d => d.previewAt!))) return null
+  if (waiting.some(d => saysName(text, d))) return null
+  const names = waiting.flatMap(d => d.items.flatMap(chatNameOf))
+  const v = classify(text, names)
+  const which = waiting.map(d => `${summaryOf(d)} (ref ${d.code})`).join('; ')
+  const said = `he said ${SAID(text)} while this is waiting for his yes: ${which}. ${OTHER_LINE}, so his words are most likely for that line.`
+  if (v.kind === 'deny') return { kind: 'none', yesLike: true, note: `${said} Nothing was dropped. If he meant the waiting message, drop it with send_check_drop.` }
+  if (v.kind === 'other' && !openingYes(text, names, { bare: true, options: true }) && !nearYes(text)) return null
+  if (v.kind === 'approve' && v.bare && !waiting.some(d => d.options?.length)) return null // "2" with nothing numbered up: ordinary chat
+  return { kind: 'none', yesLike: true, note: `${said} It was NOT sent, and this yes can't be used for it. Act on what he answered, and leave the waiting message alone. Only if he plainly means the waiting message, show it again with send_check_again: he says yes to it once more.` }
+}
+/** why a yes after such a line is not taken as the waiting message's (also for a line he has written since) */
+const OTHER_LINE = "After it was shown his chat got a line that is not yours (one of his agents, someone in a talk for him, or a question of the bridge's)"
 
 const crossed = (d: Draft) => isGroupChange(d)
   ? `Your yes and the change to ${list(namesOf(d))} crossed on the way. Say *yes* once more to do it.`
@@ -1376,7 +1452,7 @@ function heldWhy(d: Draft, v: Approve, ctx: Ctx, swiped: boolean): string | null
   // An acknowledgement counts only when the check is the very last thing in his chat (a 👍 after a reminder is for the reminder).
   if (v.strength === 'ack' && (ctx.lastAnyTag ?? ctx.lastSessionTag) !== `preview:${d.code}`) return 'other things were said after it was shown, and this reads as an acknowledgement of those.'
   if (!last) {
-    if ((ctx.askedAt ?? 0) > previewAt) return 'you asked him a question after it was shown, so his words may answer that.'
+    if ((ctx.askedAt ?? 0) > previewAt) return ctx.askedElsewhere ? `${OTHER_LINE[0]!.toLowerCase()}${OTHER_LINE.slice(1)}, so his words may answer that.` : 'you asked him a question after it was shown, so his words may answer that.'
     if (ctx.now - previewAt > FRESH_MS) return `it was shown ${ago(ctx.now - previewAt)} and other things were said since.`
   }
   // A check from one of his Claude chats arrives at any moment, also while you wait for his answer: a plain yes is
@@ -1439,11 +1515,13 @@ function decideOne(store: Store, d: Draft, v: Verdict, msg: OwnerMessage, ctx: C
     return { kind: 'none', yesLike: true, note: `he said ${SAID(msg.text)} while the message ${summaryOf(d)} is waiting for his yes (${ref}). Nothing was dropped: you had said other things since, so his no may answer those. If he meant the waiting message, drop it with send_check_drop.` }
   }
   const nOpts = d.options?.length ?? 0
+  const newTime = !!v.when && !!d.sendAt && d.sendAt > now && (v.when === 'now' || !sameLocalDay(d.sendAt, now))
   if (!direct) {
     // "2" when there is nothing numbered to pick from: ordinary chat
     if (v.bare && !(nOpts && typeof v.pick === 'number')) return { kind: 'none' }
     const why = heldWhy(d, v, ctx, swiped)
-    if (why) return { kind: 'none', yesLike: true, unclaimed: unclaimedOf(msg, v, ctx, { weak: true }), note: `${waitingHead}: ${why} ${tail}` }
+    // ("send it now" on one set for later is a new time, whoever spoke last: held as a plain yes it went at the OLD time)
+    if (why && !(newTime && v.strength === 'send' && !swiped)) return { kind: 'none', yesLike: true, unclaimed: unclaimedOf(msg, v, ctx, { weak: true }), note: `${waitingHead}: ${why} ${tail}` }
   }
   // He must have been able to see it: his reply's own timestamp (whole seconds) has to be later than the
   // second it first went out. No timestamp, no approval.
@@ -1460,8 +1538,8 @@ function decideOne(store: Store, d: Draft, v: Verdict, msg: OwnerMessage, ctx: C
   // "send it now" on a message set for later, or "send it today" on one set for another day: he is changing
   // the time, not approving the one shown. The session puts the same words up with the new time; they then
   // go on this yes (claimNew), so he is still asked only once.
-  if (v.when && d.sendAt && d.sendAt > now && (v.when === 'now' || !sameLocalDay(d.sendAt, now))) {
-    return { kind: 'none', yesLike: true, unclaimed: unclaimedOf(msg, v, ctx, { retime: true }), note: `he answered the message ${summaryOf(d)} (set for ${sayWhen(d.sendAt, now)}, ${ref}) with ${SAID(msg.text)}: that changes WHEN it goes, so nothing was sent. Put the SAME words up again with send_check and the time he means (no send_at = now). Unchanged words go out on this yes, no second ask.` }
+  if (newTime) {
+    return { kind: 'none', yesLike: true, unclaimed: unclaimedOf(msg, v, ctx, { retime: true }), note: `he answered the message ${summaryOf(d)} (set for ${sayWhen(d.sendAt!, now)}, ${ref}) with ${SAID(msg.text)}: that changes WHEN it goes, so nothing was sent. Put the SAME words up again with send_check and the time he means (no send_at = now). Unchanged words go out on this yes, no second ask.` }
   }
   return go([approve(store, d, items, msg.id, now)])
 }

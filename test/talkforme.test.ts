@@ -148,6 +148,21 @@ test('a chat: her messages reach the session marked as hers; lines go as they ar
   } finally { await s.b.bridge.stop() }
 })
 
+test('a note for him from the talk asks something while a message to someone else waits: his "yes" does not send that message (25 Dec 2026)', async () => {
+  const s = await stage()
+  try {
+    const up = await s.b.http('POST', '/drafts', { items: [{ to: 'Lena Ortiz', messages: ['See you at 5'] }] })
+    assert.equal(up.status, 200, JSON.stringify(up.body))
+    s.clock(11 * MIN)
+    await s.says('talk for me with Priya for 30 min')
+    await s.from(PRIYA, 'can you send me the 5k for the trip?')
+    assert.equal((await s.replies('let me check and get back to you', { note: 'She asked you for 5k for the trip. Okay to say yes?' })).status, 200)
+    await s.says('yes')
+    assert.ok(!s.b.sock.sent.some((x: any) => x.content?.text === 'See you at 5'), 'nothing went to Lena')
+    assert.equal(s.rows('message').length, 1, 'his yes reached the assistant')
+  } finally { await s.b.bridge.stop() }
+})
+
 test('a note for him reaches him at once; at most 6 lines a minute', async () => {
   const s = await stage()
   try {

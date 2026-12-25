@@ -440,3 +440,75 @@ test('two lines from chats both fail to go out: the message shown last keeps its
     now += 5000; a.says('yes'); await until(() => a.out().length === 1)
   } finally { await a.b.bridge.stop() }
 })
+
+// ---- the fresh review of the second Alfred, 25 Dec 2026: lines of the bridge's own that ask him something -------------------
+
+test('"Not sent to Rohan, ask me again if you still want it", then "yes": the other person\'s waiting message does not go', async () => {
+  let now = noon()
+  const a = await alfred({ now: () => now })
+  try {
+    assert.equal((await put(a, [{ to: 'c2', messages: ['On my way'] }])).status, 200)
+    now += 5 * H; const code = await a.toLena()
+    now += H + MIN
+    await (a.b.bridge as any).letGoStale()
+    assert.match(a.phone().at(-1)!, /Ask me again if you still want it/)
+    now += 5000; a.says('yes send it'); await heardOne(a)
+    assert.deepEqual(a.out(), [])
+    assert.ok(!(await a.b.http('POST', '/drafts/show', { code })).body.sent)
+  } finally { await a.b.bridge.stop() }
+})
+
+test('his "yes" to the newer message is what makes the bridge let an old one go: that yes still sends it', async () => {
+  let now = noon()
+  const a = await alfred({ now: () => now })
+  try {
+    assert.equal((await put(a, [{ to: 'c2', messages: ['On my way'] }])).status, 200)
+    now += 6 * H - 30_000; await a.toLena()
+    now += MIN; a.says('yes')
+    await until(() => a.out().length === 1)
+    assert.deepEqual(a.out(), ['See you at 5'])
+  } finally { await a.b.bridge.stop() }
+})
+
+test('a message he set for later missed its time ("ask me if you still want it sent"), then "yes": another person\'s message does not go', async () => {
+  let now = noon()
+  const a = await alfred({ now: () => now })
+  try {
+    await put(a, [{ to: 'c2', messages: ['On my way'] }], { sendAt: new Date(noon() + H).toISOString() })
+    now += 5000; a.says('yes'); await until(() => a.b.bridge.store.scheduledDrafts().length === 1)
+    now += MIN; await a.toLena()
+    now += 5 * H; await (a.b.bridge as any).sendDueDrafts()
+    assert.ok(a.phone().some(t => /Ask me if you still want it sent/.test(t)), a.phone().join('\n'))
+    now += 5000; a.says('yes'); await heardOne(a)
+    assert.deepEqual(a.out(), [])
+  } finally { await a.b.bridge.stop() }
+})
+
+test('a reminder that is a question ("Did you take your medicine?"), then "yes": nothing goes to Lena', async () => {
+  let now = noon()
+  const a = await alfred({ now: () => now })
+  try {
+    await a.toLena()
+    now += 12 * MIN
+    a.b.bridge.reminders.add({ at: new Date(now + 1000).toISOString(), text: 'Did you take your medicine?', kind: 'remind' }, now)
+    now += 2 * MIN; await a.b.bridge.remindTick()
+    assert.match(a.phone().at(-1)!, /Did you take your medicine\?/)
+    now += 5000; a.says('yes'); await heardOne(a)
+    assert.deepEqual(a.out(), [])
+    assert.equal(a.waiting(), 1)
+  } finally { await a.b.bridge.stop() }
+})
+
+test('the same "yes" said in a voice note: it sends too', async () => {
+  let now = noon()
+  const b = await startBridge({ now: () => now, deps: { timings: FAST as any, agentTickMs: 0, laptopTickMs: 0, a2aPollMs: 0, a2aLinesMs: 0, transcribe: async () => 'Yes, send it.' } as any })
+  try {
+    assert.equal((await b.http('POST', '/drafts', { items: [{ to: 'c2', messages: ['On my way'] }] })).status, 200)
+    now += 6 * H - 30_000
+    assert.equal((await b.http('POST', '/drafts', { items: [{ to: 'Lena Ortiz', messages: ['See you at 5'] }] })).status, 200)
+    now += MIN
+    b.sock.emit('messages.upsert', { type: 'notify', messages: [selfMsg('VOICE1', '', { ts: Math.floor(now / 1000) + 1, message: { audioMessage: { ptt: true, seconds: 3, mimetype: 'audio/ogg' } } })] })
+    await until(() => b.sock.toOthers().length === 1)
+    assert.deepEqual(b.sock.toOthers().map(s => s.content.text), ['See you at 5'])
+  } finally { await b.bridge.stop() }
+})

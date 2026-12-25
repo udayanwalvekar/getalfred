@@ -420,8 +420,8 @@ export const TOOLS = [
   },
   {
     name: 'agents',
-    description: 'His other agents on this Mac (not you): Claude Code, Codex and Antigravity (Google\'s Gemini agent, `agy`) sessions with working / idle / waiting for him; Gemini CLI and Cursor CLI open in Terminal; the A2A agents he connected. Name, folder, what each was last asked or last said. One line each, ready to send. Use it for "what are my agents doing?", "is codex done?", "what is gemini up to?".',
-    inputSchema: { type: 'object', properties: {} },
+    description: 'His other agents on this Mac (not you): Claude Code, Codex and Antigravity (Google\'s Gemini agent, `agy`) sessions with working / idle / waiting for him; Gemini CLI and Cursor CLI open in Terminal; the A2A agents he connected. Name, folder, what he asked and, for a working one, what it is doing now; ready to send. Use it for "what are my agents doing?", "is codex done?", "what is gemini up to?". name = one Claude Code or Codex chat, by its name in that list: its whole last answer instead ("what was the last thing the signup chat told me?"). The bridge answers "show <name>" itself.',
+    inputSchema: { type: 'object', properties: { name: { type: 'string', description: 'one chat: its whole last answer' } } },
   },
   {
     name: 'tell_agent',
@@ -440,7 +440,7 @@ export const TOOLS = [
   },
   {
     name: 'laptop_asks',
-    description: 'Laptop updates (pings from his agents on this Mac and what they say to him over A2A) stay off WhatsApp by default; the bridge holds them and asks him at most every 3 hours. Use this when HIS message, in words the bridge did not catch, asks to get them here ("I\'m out, send me the agent stuff till tonight": open, hours = how long, 3 if he gave no time, up to 336), to stop ("I\'m back at my desk": close), or what is set (status). message_id = his message that asks it (needed to open). Never open it on anything but his own words. The bridge tells him the result itself; do not repeat it.',
+    description: 'Laptop updates (the final answers of his Claude Code and Codex chats on this Mac, a line when one waits for him, and what agents say to him over A2A) stay off WhatsApp by default; the bridge holds them and asks him at most every 3 hours. Use this when HIS message, in words the bridge did not catch, asks to get them here ("I\'m out, send me the agent stuff till tonight": open, hours = how long, 3 if he gave no time, up to 336), to stop ("I\'m back at my desk": close), or what is set (status). message_id = his message that asks it (needed to open). Never open it on anything but his own words. The bridge tells him the result itself; do not repeat it.',
     inputSchema: { type: 'object', properties: { action: { type: 'string', enum: ['open', 'close', 'status'] }, hours: { type: 'number' }, message_id: { type: 'string' } }, required: ['action'] },
   },
   {
@@ -670,7 +670,7 @@ export async function callTool(b: BridgeClient, name: string, a: any, s: KitSett
     case 'vault':
       return (await b.post('/vault', { cmd: a.cmd, tab: a.tab, url: a.url, ref: a.ref, text: a.text, key: a.key, account: a.account, lines: a.lines, reason: a.reason, job: a.job })).text
     case 'agents':
-      return (await b.get('/agents')).text
+      return (await b.get(`/agents${a.name ? `?name=${encodeURIComponent(String(a.name))}` : ''}`)).text
     case 'tell_agent':
       return (await b.post('/agents/tell', { to: a.to, message: a.message })).text
     case 'connect_agent':

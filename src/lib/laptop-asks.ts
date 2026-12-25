@@ -13,11 +13,16 @@
 //     and 08:00 on the Mac's clock (the owner's assistant asked him at 2:12 and 5:12 am, 17 Dec 2026); a night's ask
 //     waits for the morning.
 //
+// Since 25 Dec 2026 a line about a Claude or Codex chat is held with the chat's news itself (`chat`: its whole closing
+// words, src/lib/agents.ts), one per chat, the newest. Before it goes, what he has dealt with at his Mac is dropped.
+// These words stay in this one file on his Mac (0600), like the chats themselves.
+//
 // Not laptop asks (they always go): an answer to something they asked from WhatsApp (an agent they told something,
 // a Codex reply), a message they put up for their own yes, a send result, and `message --me` (asked for in a chat).
 
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import type { Agent, ChatEvent } from './agents.ts'
 
 export const LAPTOP_FILE = 'laptop-asks.json'
 /** The bridge tags its ask with this: a plain yes or no counts only while the ask is the last thing they got. */
@@ -39,7 +44,19 @@ export const quietHours = (ms: number): boolean => { const h = new Date(ms).getH
 /** At most this many lines are kept; past it they only count. */
 export const MAX_HELD = 40
 
-export type Held = { at: number; text: string }
+export type Held = {
+  at: number; text: string
+  /** the news of one chat, whole; without it `text` is the line */
+  chat?: ChatEvent
+  /** it came while he was on his phone: said as it is, not as "while you were away" */
+  live?: boolean
+  /** a long answer goes in pieces: this many went already (a failed send goes on from here) */
+  went?: number
+  /** sends that got no answer from WhatsApp (they may have arrived) */
+  timeouts?: number
+}
+/** Chat news older than this is left out: he has long been back. */
+export const CHAT_NEWS_MS = 24 * 3600_000
 /** askedCount: how many were held at the last ask (a "no" keeps them; the next ask needs more to have come) */
 export type LaptopState = { until: number | null; lastAsked: number | null; askedCount: number; held: Held[]; dropped: number }
 
@@ -57,7 +74,7 @@ export class LaptopAsks {
           until: typeof j.until === 'number' ? j.until : null,
           lastAsked: typeof j.lastAsked === 'number' ? j.lastAsked : null,
           askedCount: Number(j.askedCount) || 0,
-          held: Array.isArray(j.held) ? j.held.filter((h: any) => h && typeof h.text === 'string').map((h: any) => ({ at: Number(h.at) || 0, text: h.text })) : [],
+          held: Array.isArray(j.held) ? j.held.filter((h: any) => h && typeof h.text === 'string').map((h: any) => ({ ...h, at: Number(h.at) || 0 })) : [],
           dropped: Number(j.dropped) || 0,
         }
       }
@@ -86,23 +103,71 @@ export class LaptopAsks {
 
   close(): void { this.s.until = null; this.save() }
 
-  hold(text: string): void {
+  hold(text: string, live = false): void {
     if (this.s.held.length >= MAX_HELD) this.s.dropped++
-    else this.s.held.push({ at: this.now(), text })
+    else this.s.held.push({ at: this.now(), text, ...(live ? { live } : {}) })
     this.save()
   }
 
-  /** Everything held, as one message (or null). Nothing is removed until done(n) says it went. */
-  peek(): { text: string; n: number; dropped: number } | null {
-    if (!this.count()) return null
-    const lines = this.s.held.map(h => `• ${h.text}`)
-    const more = this.s.dropped
-    return { text: [`🖥️ From your laptop while you were away:`, ...lines, ...(more ? [`…and ${more} more.`] : [])].join('\n'), n: this.s.held.length, dropped: more }
+  /** News of a chat: it takes the place of what waited for that chat. */
+  holdChat(e: ChatEvent, live: boolean): void {
+    // two of his own messages are two answers, and what goes out right now is not replaced either
+    const apart = (h: Held) => h.chat!.kind !== 'waiting' && h.chat!.kind !== 'still' && (h.chat!.at !== e.at || h.chat!.answer !== e.answer) && (h.chat!.asked ? !!e.asked : !!h.live && live)
+    const old = this.s.held.filter(h => h.chat?.key === e.key && !apart(h))
+    this.s.held = this.s.held.filter(h => !old.includes(h))
+    const asked = e.asked || old.some(h => h.chat!.asked)
+    this.s.held.push({ at: this.now(), text: e.line, chat: { ...e, ...(asked ? { asked } : {}) }, ...(live ? { live } : {}) })
+    this.save()
   }
 
-  /** The first n held lines (and the uncounted ones) went: remove them; what came meanwhile stays. */
+  /**
+   * What he has seen or answered at his Mac goes: he wrote to that chat after it said this, or it no longer waits for
+   * him. A chat that was renamed carries its new name; a command that ended meanwhile makes "still running" a "done".
+   */
+  prune(agents: Agent[], wroteAt = (a: Agent): number => a.lastAskAt ?? 0): void {
+    const now = this.now()
+    const keep = this.s.held.filter(h => {
+      if (!h.chat) return true
+      const a = agents.find(x => x.key === h.chat!.key)
+      if (now - h.at > CHAT_NEWS_MS) return false
+      if (!a) return h.chat.kind !== 'waiting'
+      if (h.chat.kind === 'waiting' ? a.state !== 'waiting' : wroteAt(a) > h.chat.at) return false
+      h.chat.name = a.name; h.chat.folder = a.folder
+      if (h.chat.kind === 'still' && a.state === 'idle' && a.finalAt === h.chat.at) h.chat.kind = 'done'
+      return true
+    })
+    if (keep.length === this.s.held.length) return
+    this.s.held = keep
+    this.s.askedCount = Math.min(this.s.askedCount, this.count()) // new ones after these are new again
+    this.save()
+  }
+
+  /** These went (or are not wanted any more). */
+  drop(gone: Held[]): void {
+    this.s.held = this.s.held.filter(h => !gone.includes(h))
+    this.s.askedCount = 0
+    this.save()
+  }
+  /** a piece of a long answer went, or a send got no answer */
+  touched(): void { this.save() }
+
+  /** The lines that are not a chat's answer (one that waits for him, an A2A line). */
+  private plain(): Held[] { return this.s.held.filter(h => !h.chat || h.chat.kind === 'waiting') }
+
+  /** Those lines, as one message (or null). Nothing is removed until done(n) says it went. */
+  peek(): { text: string; n: number; dropped: number } | null {
+    const plain = this.plain(), more = this.s.dropped
+    if (!plain.length && !more) return null
+    const live = !more && plain.every(h => h.live)
+    const text = live ? plain.map(h => h.text).join('\n')
+      : [`🖥️ From your laptop while you were away:`, ...plain.map(h => `• ${h.text}`), ...(more ? [`…and ${more} more.`] : [])].join('\n')
+    return { text, n: plain.length, dropped: more }
+  }
+
+  /** The first n of those lines (and the uncounted ones) went: remove them; what came meanwhile stays. */
   done(n: number, dropped: number): void {
-    this.s.held = this.s.held.slice(n)
+    const went = this.plain().slice(0, n)
+    this.s.held = this.s.held.filter(h => !went.includes(h))
     this.s.dropped = Math.max(0, this.s.dropped - dropped)
     this.s.askedCount = 0
     this.save()

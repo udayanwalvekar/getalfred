@@ -25,6 +25,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { type Agent, oneLine } from './agents.ts'
+import { cleanWords, secretProblem } from './secret-words.ts'
 
 export const A2A_FILE = 'a2a.json'
 const MAX_AGENTS = 20
@@ -122,27 +123,7 @@ export function needsSignIn(card: any): boolean {
   return !req.some(empty)
 }
 
-/**
- * Words that must never go to an agent: keys, tokens, private keys, passwords. Null = fine; otherwise why, in
- * words for the session. A guard on top of the session's rules, not instead of them.
- */
-export function secretProblem(text: string): string | null {
-  const t = cleanWords(text)
-  if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(t)) return 'it has a private key in it'
-  if (/\b(?:sk|rk|pk)-[A-Za-z0-9_-]{16,}|\bsk-ant-[A-Za-z0-9_-]{10,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{30,}|\bnpm_[A-Za-z0-9]{30,}|\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}|\bya29\.[A-Za-z0-9_-]{10,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\./.test(t)) return 'it has what looks like a key or a token in it'
-  if (/\b(?:password|passwd|passcode|api[ _-]?key|secret|token|otp)\b\s*(?:is|=|:)\s*\S{4,}/i.test(t)) return 'it has a password, key or code in it'
-  // "my password hunter2222": a password word, then a word with a digit or a sign in it
-  if (/\b(?:password|passwd|passcode|pin)\b\s+(?=\S*[\d!@#$%^&*])\S{6,}/i.test(t)) return 'it has a password, key or code in it'
-  return null
-}
-
-/**
- * His words as they go out: the same letters a reader sees (NFKC), no control or invisible format characters.
- * The secret check runs on exactly this, so "sk\u0001-proj-…" can't slip past it and be sent as "sk-proj-…".
- */
-export function cleanWords(text: string): string {
-  return String(text ?? '').normalize('NFKC').replace(/[\p{Cc}\p{Cf}]/gu, c => (c === '\n' || c === '\t' ? c : '')).trim()
-}
+export { cleanWords, secretProblem }
 
 /** "TASK_STATE_INPUT_REQUIRED" / "input-required" / "cancelled" -> "input-required" / "canceled" */
 export function normState(s: unknown): string {

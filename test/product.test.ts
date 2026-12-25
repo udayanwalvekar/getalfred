@@ -255,7 +255,7 @@ test('"what are my agents doing?": one line each for his Claude Code and Codex s
   const list = listAgents({ ...sources, now: f.now })
   assert.deepEqual(list.map(a => a.name).sort(), ['Codex api', 'notes', 'web-fixes'])
   const text = renderAgents(list, f.now)
-  assert.match(text, /• \*web-fixes\* \(web\): working, 12 min · “fix the login bug on the signup page”/)
+  assert.match(text, /• \*web-fixes\* \(web\): working, 12 min\nYou asked: fix the login bug on the signup page\nNow: Fixed it/) // his 23 Dec 2026: "maybe some more details of what is working right now"
   assert.match(text, /• \*Codex api\*: working, 20 min · “add rate limits to the API”/)
   assert.match(text, /• \*notes\* \(notes\): idle, 30 min · “Fixed it: the form now checks the email first\. Te…”/)
   assert.ok(isAgentsAsk('what are my agents doing?') && isAgentsAsk("What's codex up to") && !isAgentsAsk('what are my plans'))

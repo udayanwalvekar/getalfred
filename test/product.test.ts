@@ -480,9 +480,10 @@ test('settings tells one truth: a part that waits for old chats is not ticked an
 test('help is a plain list for people: no notes for developers, every line fits 80 columns', () => {
   const m = setUpHelp()
   const out = m.replace(/\x1b\[[0-9;]*m/g, '')
-  assert.doesNotMatch(out, /product\.json|_PLAIN|current\/bin|<name>/)
+  // (the one path in it is what they paste: his words, "cant it work without them typing alfred")
+  assert.doesNotMatch(out.replace(/~\S*\/current\/bin\/cli/g, ''), /product\.json|_PLAIN|current\/bin|<name>/)
   for (const l of out.split('\n')) assert.ok([...l].length <= 80, `"${l}" is ${[...l].length} wide`)
-  assert.match(out, new RegExp(`${readProduct().name} uninstall`))
+  assert.match(out, /\/cli uninstall /)
 })
 
 function setUpHelp(): string {

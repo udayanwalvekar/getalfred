@@ -10,7 +10,7 @@ Go to https://udayan.co/alfred/setup and follow the instructions.
 
 Claude sets it up in that chat. Then you scan a code with your phone, and everything else happens in WhatsApp.
 
-<img src="https://cdn.jsdelivr.net/npm/getalfred/docs/alfred.png" width="620" alt="Alfred: the name in blocky pixel letters with a dotted shadow, and under it an atom drawn in dots, white on black">
+<img src="docs/alfred.png" width="620" alt="Alfred: the name in blocky pixel letters with a dotted shadow, and under it an atom drawn in dots, white on black">
 
 ## What it does
 
@@ -19,7 +19,7 @@ Claude sets it up in that chat. Then you scan a code with your phone, and everyt
 3. **Its rules are yours.** Type "rules" to see what it asks you before doing: sending messages and emails, changing your apps, buying or paying, staying off bank sites. Change any of them in a word or a voice note. One thing stays off for everyone: messages in bulk to people who never wrote to you. Updates keep every change you made, and tell you when they touch one.
 4. **Talks to your other AI agents on your Mac.** Your Claude Code and Codex sessions, and Gemini (Antigravity), Gemini CLI and Cursor's CLI open in Terminal. Say "I'm on my phone" and each Claude Code or Codex chat sends you its final answer, whole, when it finishes, from any terminal; answers you already dealt with at your Mac are left out. "What are my agents doing?" tells you what each one is working on right now, "show <name>" brings its last answer, and "tell <name> to …" passes one a message. Until you say you're on your phone, all of this stays on your Mac: every 3 hours it asks if you want it on WhatsApp, and "send me laptop updates for 2 days" keeps it coming. An answer with a key or password in it never leaves your Mac. Claude Code gets it through its own messaging and Codex through its own queue; for Antigravity, Gemini CLI and Cursor's CLI, which have no way in, it types your words into their Terminal tab. Alfred speaks the agent-to-agent protocol, so your agents can talk to Alfred and to each other through it (say "turn off agents talking to each other" to keep it to Alfred only). Agents can over-communicate, so Alfred keeps each one to a small talk budget: 10 A2A messages an hour each way, and 3 back-and-forths without you before it stops and tells you in one line.
 
-<img src="https://cdn.jsdelivr.net/npm/getalfred/docs/whatsapp.png" width="300" alt="Saying hi in Message yourself: Alfred lists what it can do"> <img src="https://cdn.jsdelivr.net/npm/getalfred/docs/agents.png" width="300" alt="A Claude Code chat sends its final answer to WhatsApp, and what it is working on now">
+<img src="docs/whatsapp.png" width="300" alt="Saying hi in Message yourself: Alfred lists what it can do"> <img src="docs/agents.png" width="300" alt="A Claude Code chat sends its final answer to WhatsApp, and what it is working on now">
 
 ## Setting it up
 
@@ -35,13 +35,13 @@ Then search your own name in WhatsApp. That chat is Message yourself. Pin it and
 
 It starts with your Mac and updates itself. It also adds a small Alfred skill and two hooks to your Claude Code, so any chat there knows how to use it. To remove it all, ask Claude to remove Alfred. That unlinks WhatsApp too; only the voice model stays.
 
-Rather use Terminal? You need Node:
+Rather use Terminal?
 
 ```
-npx getalfred
+curl -fsSL https://udayan.co/alfred/install | bash
 ```
 
-`npx getalfred uninstall` removes it from Terminal.
+`~/.alfred/current/bin/cli uninstall` removes it from Terminal.
 
 ## Why I made it
 

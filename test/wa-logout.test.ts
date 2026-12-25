@@ -523,7 +523,7 @@ function setupWhatsAppStep(state: string): string {
   const step = /^  # 3\. WhatsApp\n[\s\S]*?\n  fi\n/m.exec(cli)?.[0]
   assert.ok(step, "the setup's WhatsApp step is in bin/cli")
   const helper = /^wa_linked\(\) \{[\s\S]*?\n\}/m.exec(cli)?.[0] ?? ''
-  const script = `${helper}\nNODE=${shq(process.execPath)} STATE=${shq(state)} RUN=alfred\n` +
+  const script = `${helper}\nNODE=${shq(process.execPath)} STATE=${shq(state)} RUN=alfred ME=alfred\n` +
     `DOMAIN=gui/0 LABEL_PREFIX=test.alfred\nlaunchctl() { print -r -- "launchctl: $*" }\ngone() { print -r -- "gone: $1" }\n` +
     `link_whatsapp() { print 'CODE SHOWN'; return 1 }\nokline() { print -r -- "ok: $1 ($2)" }\nskipline() { print -r -- "skipped: $1 ($2)" }\n` +
     `done_add() { print -r -- "$1" }\nsetup_report() { print -r -- "report: $1" }\n${step}`
@@ -617,7 +617,7 @@ test('the link step ended with nobody scanning: its page says so and how to get 
     const exit = await ended
     const after = readPage(page)
     assert.doesNotMatch(after, HAS_CODE, `${signal}; before: the dead code stayed on the page, "This page keeps up by itself"`)
-    assert.match(after, /<h1>Not linked<\/h1>.*For a new code, ask Claude to link WhatsApp again, or run npx getalfred link in Terminal\./s, signal)
+    assert.match(after, /<h1>Not linked<\/h1>.*For a new code, ask Claude to link WhatsApp again, or run ~\/\.alfred\/current\/bin\/cli link in Terminal\./s, signal)
     assert.match(after, KEEPS_UP, `${signal}: a tab still open shows the new code by itself once a link starts again`)
     assert.equal(exit, code, signal)
   }
@@ -939,7 +939,7 @@ function setupEnds(linked: boolean, fancy: boolean): string {
   const last = /^  # 7\. What to do now\n(  finish_screen.*\n)/m.exec(cli)?.[1]
   const fin = /^finish_screen\(\) \{[\s\S]*?\n\}/m.exec(cli)?.[0]
   assert.ok(step && last && fin)
-  const script = `RUN='npx getalfred' TITLE=Alfred FANCY=${fancy ? 1 : 0} DOMAIN=gui/0 LABEL_PREFIX=test.alfred\n` +
+  const script = `RUN='curl -fsSL https://udayan.co/alfred/install | bash' ME='~/.alfred/current/bin/cli' TITLE=Alfred FANCY=${fancy ? 1 : 0} DOMAIN=gui/0 LABEL_PREFIX=test.alfred\n` +
     `wa_linked() { return 1 }\nlaunchctl() { : }\ngone() { : }\nlink_whatsapp() { return ${linked ? 0 : 1} }\nokline() { : }\nskipline() { : }\ndone_add() { : }\nsetup_report() { : }\n` +
     `clear_screen() { : }\nheader() { : }\nrule() { : }\nsay() { print -r -- "$*" }\nhooked() { return 0 }\nskilled() { return 0 }\nsetup_asks() { print 'Next, for the chat' }\n` +
     `${fin}\nsetup() {\n${step}${last}}\nsetup\n`
@@ -950,7 +950,7 @@ function setupEnds(linked: boolean, fancy: boolean): string {
 
 test('the setup ends without WhatsApp linked: its last screen says so and what to do, never "You\'re set up" or "Say hi"', () => {
   const screen = setupEnds(false, true)
-  assert.match(screen.replace(/\s+/g, ' '), /Almost there\. WhatsApp isn't linked yet, so Alfred can't answer you\. When you have your phone, run npx getalfred link and scan the code\./)
+  assert.match(screen.replace(/\s+/g, ' '), /Almost there\. WhatsApp isn't linked yet, so Alfred can't answer you\. When you have your phone, run this and scan the code: ~\/\.alfred\/current\/bin\/cli link/)
   assert.doesNotMatch(screen, /You're set up|Say hi|can now WhatsApp/, 'before: "You\'re set up. Now, on your phone: ... Say hi."')
   assert.match(screen, /Once it's linked, any Claude Code chat here can WhatsApp someone/)
   assert.deepEqual(screen.split('\n').filter(l => l.length > 80), [], 'each line fits an 80-column window')

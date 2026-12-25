@@ -1,16 +1,18 @@
-// The npm package people install with `npx <package>` (product.json "npm"), made from a release's folder.
+// The package people install and update from (product.json "npm" is its name; it was on npm until 0.13.0), made from a
+// release's folder. `npm pack` only makes the file here: nothing goes to npm.
 //
 //   node scripts/pack.ts OUTDIR [--from DIR]
 //     DIR: the release's files (scripts/release.sh passes the git archive of the tag; default: this checkout's
 //     tracked files and new files git does not ignore). Writes OUTDIR/<package>-<version>.tgz and, beside it,
-//     <package>-<version>.files.txt (every path in it) for the privacy scan before anything is published.
+//     <package>-<version>.files.txt (every path in it) for the privacy scan before anything is published, and latest.json
+//     (the version, the file's name and its sha512): what installer/install.sh and every update read first (bin/cli).
 //
 // What goes in is an allowlist (FILES below): the program, one quick test (test/starts-here.test.ts: what an Alfred
 // up to 0.11.1 runs before it switches to a new version; all of the tests run before a release, never on people's Macs,
 // 18 Dec 2026) and the README pictures. Never the notes for builders (HANDOFF.md, DESIGN.md), the private word
 // list, or a picture of a WhatsApp code. The package has no install scripts.
 //
-// The package itself names no dependencies, so `npx <package>` fetches one small file and runs its command on any Node
+// The package itself names no dependencies, so the installer fetches one small file and runs its command with no Node
 // version (a dependency of ours refuses Node below 20 while installing). What the program needs to run is in runtime/:
 // its package.json and package-lock.json (npm never publishes a package-lock.json). The setup and every update put those
 // two in place in the version's folder (bin/alfred, bin/cli) before `npm ci`.
@@ -28,8 +30,7 @@ export const FILES = [
   'bin/', 'src/', 'scripts/', 'home/', 'assets/', 'test/starts-here.test.ts', 'installer/install.sh.in', 'product.json', 'WHATSNEW.md', 'runtime/',
   // the old-chats helper, built by the release (scripts/history-helper.sh prebuild): nothing compiles on her Mac
   'prebuilt/',
-  // the page Claude reads when someone pastes the install prompt (product.json "setup" redirects to
-  // https://unpkg.com/<package>/SETUP.md, the newest version's)
+  // the page Claude reads when someone pastes the install prompt (product.json "setup" sends it to the newest release's)
   'SETUP.md',
   // the PolyForm Strict License 1.0.0, unaltered, under one "Required Notice:" line (his yes, 30 Nov 2026: "yes for
   // polyform"; "free to use, but cannot sell, cannot use commercially ... I don't want anyone to fork it and use it")
@@ -59,7 +60,7 @@ function manifest(src: string): any {
   return own.dependencies || !existsSync(runtime) ? own : JSON.parse(readFileSync(runtime, 'utf8'))
 }
 
-/** What npm reads: the name, the command, the files; no dependencies (see the top of this file). */
+/** What `npm pack` reads: the name, the command, the files; no dependencies (see the top of this file). */
 export function packageJson(src: string): Record<string, unknown> {
   const p = readProduct(src)
   const pkg = manifest(src)
@@ -69,7 +70,7 @@ export function packageJson(src: string): Record<string, unknown> {
     description: p.tagline,
     keywords: ['whatsapp', 'claude', 'claude-code', 'assistant', 'mac'],
     bin: { [p.name]: 'bin/alfred' },
-    // the public copy of the code (product.json "source"): the npm page links it
+    // the public copy of the code (product.json "source")
     ...(p.source ? { repository: { type: 'git', url: `git+${p.source}.git` }, homepage: `${p.source}#readme` } : {}),
     type: 'module',
     os: ['darwin'],
@@ -123,6 +124,7 @@ export function pack(out: string, src = ROOT): { tgz: string; files: string[]; i
     for (const f of files) if (!wanted(f) && !['package.json', 'README.md'].includes(f)) throw new Error(`${f} is in the package but not on the list`)
     if (!files.includes('bin/alfred') || !files.includes('runtime/package-lock.json')) throw new Error('the package misses bin/alfred or runtime/package-lock.json')
     if (statSync(tgz).size > 20 * 1024 * 1024) throw new Error('the package is over 20 MB')
+    writeFileSync(join(out, 'latest.json'), JSON.stringify({ version: pub.version, file: res.filename, integrity: res.integrity }, null, 2) + '\n')
     return { tgz, files, integrity: res.integrity }
   } finally { rmSync(stage, { recursive: true, force: true }) }
 }

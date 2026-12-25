@@ -65,7 +65,7 @@ import { BRIDGE_MARK as PEER_STRIP_1, SEND_MARK as PEER_STRIP_2 } from './lib/dr
 import { type TypeResult, typeIntoTab as typeIntoTabImpl } from './lib/terminal-tab.ts'
 import { A2AGateway, A2A_TOKEN_FILE, type Delivery, gatewayPort } from './lib/a2a-gateway.ts'
 import { Callers, Exchanges, LineBatcher, TALK, TalkBudget, calledBy } from './lib/talk-budget.ts'
-import { PRODUCT, RUN } from './lib/product.ts'
+import { CLI, PRODUCT } from './lib/product.ts'
 import { PEOPLE_OFF_TEXT, estimateInChild, peopleOnText } from './lib/people-estimate.ts'
 import { type Addon, AddonError, type AddonState, NAME_RE, addonsDirFor, firstDue, loadAddons, matchAddon, pruneRemoved, readAddon, readApprovals, removeAddon, runTests, sayRepeat, taskLabel, taskText, writeApprovals } from './lib/addons.ts'
 import { classify } from './lib/approval.ts'
@@ -1378,7 +1378,7 @@ export class Bridge {
   async switchFeature(f: Feature, on: boolean, how: How = 'typed'): Promise<string> {
     const before = this.settings
     const after: KitSettings = { ...before, features: { ...before.features, [f]: on } }
-    const text = switchedText(f, on, before, after, { product: RUN(), historyReady: this.d.historyReady?.(), whatsappApp: this.d.hasWhatsAppApp?.(), blocked: this.blocked(after) })
+    const text = switchedText(f, on, before, after, { product: CLI(), historyReady: this.d.historyReady?.(), whatsappApp: this.d.hasWhatsAppApp?.(), blocked: this.blocked(after) })
     // "turn off EA mode" while one runs is what he says when he is back: it ends that one and leaves the part on;
     // only with none running does it switch the part off (review, 12 Dec 2026)
     if (f === 'eaMode' && !on && isOn(before, 'eaMode') && this.eaTasks().length) {
@@ -2626,7 +2626,7 @@ export class Bridge {
   /** "settings", with what this Mac has: WhatsApp for Mac (old chats come from it) and the keep-awake switch */
   private settingsNow(): string {
     return settingsText(this.settings, this.briefAt(), {
-      historyReady: this.d.historyReady?.(), product: RUN(), whatsappApp: this.d.hasWhatsAppApp?.(),
+      historyReady: this.d.historyReady?.(), product: CLI(), whatsappApp: this.d.hasWhatsAppApp?.(),
       awake: this.d.keepAwake !== undefined ? readSwitch(this.d.stateDir, KEEP_AWAKE_FILE).on : undefined,
       blocked: this.blocked(this.settings),
       counted: this.upkeep.count.note(),
@@ -8208,13 +8208,13 @@ export function pairPage(state: { qrDataUrl?: string; linked?: boolean; failed?:
 <ol><li>On your phone, open WhatsApp and search your own name.</li><li>That chat is Message yourself. Pin it.</li><li>Say hi. ${t} answers there.</li></ol>
 <p class="dim">This Mac is now under Linked devices, as "${t}". You can close this tab.</p>`
     : state.noCode === 'ended'
-      ? `<h1>WhatsApp sent no code</h1><p>${NO_CODE_CHECK}</p><p class="dim">Then ask Claude to link WhatsApp again, or run ${RUN()} link in Terminal. The code shows here.</p>`
+      ? `<h1>WhatsApp sent no code</h1><p>${NO_CODE_CHECK}</p><p class="dim">Then ask Claude to link WhatsApp again, or run ${CLI()} link in Terminal. The code shows here.</p>`
     : state.noCode === 'yet'
       ? `<h1>No code from WhatsApp yet</h1><p>Still trying. ${NO_CODE_CHECK}</p><p class="dim">This page refreshes by itself.</p>`
     : state.scanned
       ? (state.scanned === 'slow' ? `<h1>Scanned. Still finishing the link…</h1><p>${NO_CODE_CHECK}</p>` : '<h1>Scanned. Finishing the link…</h1>') + '<p class="dim">This page refreshes by itself.</p>'
     : state.failed || state.ended
-      ? `<h1>Not linked</h1>${state.failed ? `<p>${state.failed.replace(/[<>&"]/g, '')}</p>` : ''}<p class="dim">For a new code, ask Claude to link WhatsApp again, or run ${RUN()} link in Terminal.</p>`
+      ? `<h1>Not linked</h1>${state.failed ? `<p>${state.failed.replace(/[<>&"]/g, '')}</p>` : ''}<p class="dim">For a new code, ask Claude to link WhatsApp again, or run ${CLI()} link in Terminal.</p>`
       : state.qrDataUrl
         ? `<h1>Link WhatsApp to ${t}</h1>
 <div class="qr"><img alt="The code to scan" width="300" height="300" src="${state.qrDataUrl}"></div>
@@ -8284,7 +8284,7 @@ async function drawQr(qr: string, title: string, still: () => boolean = () => tr
   // iPhone and Android, and the four-device limit before it bites (FR-4, SB-7 in the fresh-user stories, 12 Dec 2026)
   out.write(`  ${bold(title)}\n  ${dim('On your phone: WhatsApp > Linked devices > Link a device.')}\n  ${dim('(iPhone: in Settings. Android: in the ⋮ menu.) Too many devices? Log one out.')}\n  ${dim('Point it at this code. It changes every 20 seconds or so.')}\n`)
   for (const r of rows) out.write(`  ${r}\x1b[0m\n`)
-  out.write(`  ${dim('Waiting for the scan… (Ctrl-C to skip; later: ' + RUN() + ' link)')}`)
+  out.write(`  ${dim('Waiting for the scan… (Ctrl-C to skip; later: ' + CLI() + ' link)')}`)
   return true
 }
 
@@ -8299,7 +8299,7 @@ function drawNoQr(what: 'waiting' | 'not yet' | 'scanned' | 'slow', title: strin
     : what === 'slow' ? ['Scanned. Still finishing the link with WhatsApp…', dim(NO_CODE_CHECK)]
     : what === 'not yet' ? ['No code from WhatsApp yet. Still trying…', dim(NO_CODE_CHECK)]
     : ['Getting a code from WhatsApp…', dim('Have your phone ready: WhatsApp > Linked devices > Link a device.'), dim('(iPhone: in Settings. Android: in the ⋮ menu.)')]
-  process.stdout.write(`\x1b[2J\x1b[H  ${bold(title)}\n\n${lines.map(l => `  ${l}\n`).join('')}\n  ${dim(`(Ctrl-C to skip; later: ${RUN()} link)`)}`)
+  process.stdout.write(`\x1b[2J\x1b[H  ${bold(title)}\n\n${lines.map(l => `  ${l}\n`).join('')}\n  ${dim(`(Ctrl-C to skip; later: ${CLI()} link)`)}`)
 }
 
 /** A stand-in phone for sandbox runs (CLAUDE_WA_STANDIN=1): a made-up code, "scanned" when <state>/standin-scan appears. */
@@ -8677,7 +8677,7 @@ async function main(): Promise<void> {
   if (args.includes('--unlink')) return unlinkOffline(sessionDirOf(STATE_DIR))
   const sessionDir = join(STATE_DIR, 'session')
   if (!existsSync(join(sessionDir, 'creds.json'))) {
-    log('not_linked', { hint: `run: ${RUN()} link` })
+    log('not_linked', { hint: `run: ${CLI()} link` })
   }
   // WhatsApp's own folder is opened only by the history helper (src/native/wa-history-copy.c, its own
   // launchd agent) once it is installed: macOS's Allow dies with the asking process, so a copy made by

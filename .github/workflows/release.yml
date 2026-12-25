@@ -1,5 +1,8 @@
-# Publishes a release of Alfred to npm from the public repo, with npm's trusted publishing (OIDC): no npm token, and
-# no click from the owner. It runs only in the public repo (udayanwalvekar/getalfred), on a pushed tag v<version>.
+# Publishes a release of Alfred from the public repo: this repo's GitHub release, which installs and updates come from
+# (product.json "releases" sends them here), and, for now, npm: only so Macs on 0.12.0 and older, which still ask npm,
+# move over (his words, 25 Dec 2026: "I don't want it on NPM."). The npm steps go once no Mac is below 0.13.0 (HANDOFF.md,
+# 0.13.0): a Mac that failed one version skips it for good, and only a newer one there reaches it.
+# npm's part uses trusted publishing (OIDC): no npm token, and no click from the owner. It runs only in the public repo (udayanwalvekar/getalfred), on a pushed tag v<version>.
 #
 # The flow (HANDOFF.md, "Releasing"): scripts/release.sh OUTDIR on the build Mac (the release's own tests twice and the
 # private-word scan), then scripts/public-sync.sh CLONE --push (the public commit "Alfred <version>"), then the tag
@@ -76,6 +79,7 @@ jobs:
         run: |
           node scripts/pack.ts release
           test -f "release/getalfred-$V.tgz"
+          node -e 'const j=JSON.parse(require("fs").readFileSync("release/latest.json","utf8"));if(j.version!==process.env.V||j.file!==`getalfred-${process.env.V}.tgz`||!/^sha512-/.test(j.integrity))process.exit(1)'
           # the old-chats helper made it into the package (without it, fresh Macs would have to compile it)
           tar -tzf "release/getalfred-$V.tgz" | grep -qx 'package/prebuilt/wa-history-copy'
           # the version's own WHATSNEW section (its heading exactly "## <version>"); empty notes stop the release
@@ -87,6 +91,7 @@ jobs:
           name: release
           path: |
             release/getalfred-${{ steps.version.outputs.version }}.tgz
+            release/latest.json
             release/notes.md
           if-no-files-found: error
           retention-days: 7
@@ -107,6 +112,16 @@ jobs:
           name: release
           path: release
 
+      # what every install and update reads (bin/cli, installer/install.sh): latest.json and the package it names. gh keeps
+      # the release a draft until both files are up, so nobody sees one without the other. Before npm: a Mac that takes this
+      # version from npm asks here from then on.
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then echo "the GitHub release $GITHUB_REF_NAME is already there"; exit 0; fi
+          gh release create "$GITHUB_REF_NAME" "release/getalfred-$V.tgz" release/latest.json -R "$GITHUB_REPOSITORY" --title "Alfred $V" --notes-file release/notes.md --verify-tag
+
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
@@ -125,10 +140,3 @@ jobs:
         run: |
           if [ "$(npm view "getalfred@$V" version 2>/dev/null)" = "$V" ]; then echo "getalfred $V is already on npm"; exit 0; fi
           npm publish "./release/getalfred-$V.tgz" --provenance --access public   # ./ : without it npm reads release/... as a GitHub repo
-
-      - name: GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then echo "the GitHub release $GITHUB_REF_NAME is already there"; exit 0; fi
-          gh release create "$GITHUB_REF_NAME" "release/getalfred-$V.tgz" -R "$GITHUB_REPOSITORY" --title "Alfred $V" --notes-file release/notes.md --verify-tag

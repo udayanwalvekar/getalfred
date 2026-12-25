@@ -42,14 +42,15 @@ readf() { [[ -r $1 ]] || return 1; print -r -- "$(<$1)" }
 NAME=$(jval name $ROOT/product.json) || NAME=alfred
 TITLE=$(jval title $ROOT/product.json) || TITLE=$NAME
 REPO=$(jval repo $ROOT/product.json)
-NPM_PKG=$(jval npm $ROOT/product.json)   # the public npm package: npx installs it, updates come from it
-RUN="npx $NPM_PKG"   # what people type, always (his words: "cant it work without them typing alfred"); the <name> command is an extra
+NPM_PKG=$(jval npm $ROOT/product.json)   # the package's name: its file is <package>-<version>.tgz (on npm itself until 0.13.0)
+RUN="curl -fsSL $(jval install $ROOT/product.json) | bash"   # what people paste to set it up (his words: "cant it work without them typing alfred"); the <name> command is an extra
 DEF_PORT=$(jval port $ROOT/product.json) || DEF_PORT=4517
 VERSION=$(jval version $ROOT/package.json) || VERSION=0.0.0
 FORMER=(${=$(jval formerly $ROOT/product.json)})   # names it had before (product.json)
 UPNAME=${(U)NAME//-/_}
 HOMEVAR=${UPNAME}_HOME
 APP=${(P)HOMEVAR:-$HOME/.$NAME}                        # <NAME>_HOME overrides (the sandbox uses it)
+ME="${APP/#$HOME/~}/current/bin/cli"   # one job on a Mac where it is set up ("$ME link"): the version in use, also with no internet
 CONF=$APP/config.env
 STATE=$APP/state
 ISTATE=$APP/install-state.json
@@ -254,13 +255,13 @@ ask() {
 press_enter() {
   (( FANCY )) || return 0
   local key old; old=$(stty -g </dev/tty 2>/dev/null)
-  trap 'stty $old </dev/tty 2>/dev/null; print ""; print "  Nothing was changed. Run $RUN again any time."; exit 0' INT
+  trap 'stty $old </dev/tty 2>/dev/null; print ""; print "  Nothing was changed. Run the same line again any time."; exit 0' INT
   stty -echo -icanon min 1 time 0 </dev/tty 2>/dev/null
   while read -t 0 -rsk1 key </dev/tty 2>/dev/null; do :; done
   print -rn -- "  ${D}$1${R}"
   while read -rsk1 key </dev/tty; do
     [[ $key == $'\n' || $key == $'\r' ]] && break
-    [[ $key == $'\e' || $key == $'\x03' ]] && { stty $old </dev/tty; say ""; say "  Nothing was changed. Run $RUN again any time."; exit 0 }
+    [[ $key == $'\e' || $key == $'\x03' ]] && { stty $old </dev/tty; say ""; say "  Nothing was changed. Run the same line again any time."; exit 0 }
   done
   stty $old </dev/tty 2>/dev/null
   trap - INT
@@ -316,7 +317,7 @@ install_homebrew() {
   SETUP_AT=HOMEBREW_DOWNLOAD
   f=$(mktemp) && /usr/bin/curl -fsSL --retry 2 -m 60 -o $f ${(P)BREWURL_VAR:-https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh} 2>>$LOG && [[ $(head -c 2 $f) == '#!' ]] || {
     rm -f $f
-    fail "Homebrew's installer did not download" "Check the internet connection, then run $RUN again."$'\n'"     Nothing was installed."
+    fail "Homebrew's installer did not download" "Check the internet connection, then run the same line again."$'\n'"     Nothing was installed."
   }
   trap 'stopped=1' INT
   /bin/bash $f </dev/tty; rc=$?
@@ -324,21 +325,21 @@ install_homebrew() {
   rm -f $f; say ""
   if (( stopped )); then
     SETUP_AT=
-    fail "You stopped Homebrew's installer" "$TITLE needs Homebrew. Run $RUN again when you're ready."
+    fail "You stopped Homebrew's installer" "$TITLE needs Homebrew. Run the same line again when you're ready."
   fi
   if (( rc != 0 )); then
     if (( ! had )) && ! brew_begun; then
       SETUP_AT=HOMEBREW_NOT_STARTED
-      fail "Homebrew stopped before it installed anything" "Its last lines above say why. Nothing shows while you type a password."$'\n'"     Run $RUN to try again."
+      fail "Homebrew stopped before it installed anything" "Its last lines above say why. Nothing shows while you type a password."$'\n'"     Run the same line to try again."
     elif ! xcode-select -p >/dev/null 2>&1; then
       SETUP_AT=HOMEBREW_APPLE_TOOLS
-      fail "Homebrew stopped: Apple's command line tools aren't on this Mac" "Run xcode-select --install and click Install in Apple's window. It needs"$'\n'"     about 19 GB free. When it's done, run $RUN again."
+      fail "Homebrew stopped: Apple's command line tools aren't on this Mac" "Run xcode-select --install and click Install in Apple's window. It needs"$'\n'"     about 19 GB free. When it's done, run the same line again."
     fi
     SETUP_AT=HOMEBREW_UNFINISHED
-    fail "Homebrew stopped partway" "Its last lines above say why."$'\n'"     Run $RUN again: it goes on from there."
+    fail "Homebrew stopped partway" "Its last lines above say why."$'\n'"     Run the same line again: it goes on from there."
   fi
   SETUP_AT=HOMEBREW_NOT_FOUND
-  find_brew >/dev/null || fail "Homebrew's installer finished, but Homebrew isn't on this Mac" "Install it from https://brew.sh, then run $RUN again."
+  find_brew >/dev/null || fail "Homebrew's installer finished, but Homebrew isn't on this Mac" "Install it from https://brew.sh, then run the same line again."
 }
 brew_begun() { local d; for d in $TOOL_DIRS; do [[ -d ${d:h}/Cellar ]] && return 0; done; return 1 }   # Homebrew has put its folders here
 get_node() {
@@ -402,7 +403,7 @@ foreign_command() {
 
 # Before anything is installed: an install from before the product was renamed would hold the same port and the same
 # WhatsApp link. Another program called $NAME is never replaced: the setup then leaves out our own command (an extra
-# nobody needs; everything goes through `npx <package>` and WhatsApp).
+# nobody needs; everything goes through the install line and WhatsApp).
 FOREIGN=
 name_check() {
   local former
@@ -410,7 +411,7 @@ name_check() {
   [[ -n $FOREIGN ]] && log "another program is called $NAME ($FOREIGN): our command is not linked"
   for former in $FORMER; do
     [[ -e $HOME/.$former/install-state.json || -L $HOME/.$former/current ]] && [[ -z ${(P)SANDBOX_VAR} || $HOME/.$former == ${(P)SANDBOX_VAR}/* ]] \
-      && fail "an earlier install, from when this was called $former, is on this Mac ($HOME/.$former)" "Remove it first: $former uninstall (or delete that folder), then run $RUN again."
+      && fail "an earlier install, from when this was called $former, is on this Mac ($HOME/.$former)" "Remove it first: $former uninstall (or delete that folder), then run the same line again."
   done
   return 0
 }
@@ -463,7 +464,7 @@ write_config() {  # this Mac's settings, kept across versions in $APP/config.env
   CLAUDE_WA_CONFIG=$CONF $NODE $APP/current/scripts/kit-config.ts files >>$LOG 2>&1
 }
 
-# The minute of each hour this Mac looks for a release: picked at random once and kept, so every Mac doesn't ask npm at
+# The minute of each hour this Mac looks for a release: picked at random once and kept, so every Mac doesn't ask at
 # the same moment (owner, 17 Dec 2026: 0.10.0 went out at 01:10 IST and most Macs only took it at 11:17).
 update_minute() {
   local m=$(istate_get update_minute)
@@ -554,7 +555,7 @@ cmd_install() {
   local t0=$EPOCHSECONDS
   [[ $(uname) == Darwin ]] || fail "$TITLE runs on a Mac only."
   # SB-4: too old a Mac is said first, before the welcome, and nothing is installed (Node 24 needs 13.5, Claude Code 13)
-  mac_ok || fail "This Mac has macOS ${(P)MACOS_VAR:-$(sw_vers -productVersion)}. $TITLE needs macOS $MIN_MACOS or newer." "Update macOS (System Settings > General > Software Update), then run $RUN again. Nothing was installed."
+  mac_ok || fail "This Mac has macOS ${(P)MACOS_VAR:-$(sw_vers -productVersion)}. $TITLE needs macOS $MIN_MACOS or newer." "Update macOS (System Settings > General > Software Update), then run the same line again. Nothing was installed."
   name_check || exit 1                    # before anything is written: the name and the folder must be ours to use
   mkdir -p $APP/versions $APP/logs $STATE && chmod 700 $APP $STATE
   # 1. Welcome
@@ -601,7 +602,7 @@ cmd_install() {
     SETUP_AT=ADMIN
     if ! is_admin; then
       fail "This Mac account isn't an administrator, and $TITLE needs one tool (tmux) that only an administrator can add." \
-        "Ask whoever manages this Mac to install Homebrew (brew.sh) and then run: brew install tmux. After that, run $RUN again: nothing else needs a password. Nothing was installed."
+        "Ask whoever manages this Mac to install Homebrew (brew.sh) and then run: brew install tmux. After that, run the same line again: nothing else needs a password. Nothing was installed."
     fi
     SETUP_AT=HOMEBREW
     if [[ -z $brew ]]; then
@@ -623,25 +624,25 @@ cmd_install() {
   NODE=$(find_node)
   if [[ -z $NODE ]]; then
     if [[ -n $brew ]] && brew_has_bottles && brew_writable $brew; then
-      step "Installing Node 24" $brew install node@24 || fail "Node 24 did not install" "Try: brew install node@24, then run $RUN again."
+      step "Installing Node 24" $brew install node@24 || fail "Node 24 did not install" "Try: brew install node@24, then run the same line again."
     else
       # Intel Macs and macOS 13.5-14 get no ready-made Node from Homebrew (it would build for an hour), and a Mac
       # without Homebrew needs none: Node's own build from nodejs.org, into this folder, no password
-      step "Getting Node 24 from nodejs.org" get_node || fail "Node 24 did not download" "Check the internet connection, then run $RUN again. Nothing else changed."
+      step "Getting Node 24 from nodejs.org" get_node || fail "Node 24 did not download" "Check the internet connection, then run the same line again. Nothing else changed."
     fi
     NODE=$(find_node) || fail "Node 24 did not install"
   fi
   ok "Node $($NODE -p process.versions.node)"
   SETUP_AT=TMUX
   if (( need_tmux )); then
-    step "Installing tmux" $brew install tmux || fail "tmux did not install" "Try: brew install tmux, then run $RUN again."
+    step "Installing tmux" $brew install tmux || fail "tmux did not install" "Try: brew install tmux, then run the same line again."
   fi
   ok "tmux"
   # Apple's command line tools are not offered here (12 Dec 2026): old chats' helper comes prebuilt and the session's git
   # and python3 have stand-ins; Apple's installer wants ~19 GB free (fresh-Mac run B, S-1). Homebrew's install.sh above
   # still installs them itself where it runs.
   SETUP_AT=CLAUDE_CODE
-  local claude; claude=$(find_claude) || fail "Claude Code is not on this Mac" "$TITLE runs on Claude Code. Install it and sign in once (https://claude.com/claude-code), then run $RUN again."
+  local claude; claude=$(find_claude) || fail "Claude Code is not on this Mac" "$TITLE runs on Claude Code. Install it and sign in once (https://claude.com/claude-code), then run the same line again."
   ok "Claude Code $($claude --version 2>/dev/null | head -1 | cut -d' ' -f1)" "uses the login you already have"
   # this version, its packages, this Mac's settings
   local here=${ROOT:t}
@@ -692,16 +693,16 @@ cmd_install() {
   # 3. WhatsApp
   local linked=1
   if wa_linked; then
-    done_add "$(okline 'WhatsApp is linked' "to link again: $RUN link")"
+    done_add "$(okline 'WhatsApp is linked' "to link again: $ME link")"
   # a bridge still running (a repair) is gone before the code shows, as in cmd_link: never two holders of the new login
   elif { launchctl bootout $DOMAIN/$LABEL_PREFIX.bridge 2>/dev/null; gone $LABEL_PREFIX.bridge; link_whatsapp }; then
     done_add "$(okline 'WhatsApp linked' 'this laptop is under Linked devices on your phone')"
   else
     linked=0
     case $LINK_WHY in
-      no_code) done_add "$(skipline 'WhatsApp not linked: it sent no code' "$RUN link tries again")" ;;
-      refused) done_add "$(skipline 'WhatsApp turned the link down' "$RUN link tries again")" ;;
-      *) done_add "$(skipline 'WhatsApp not linked yet' "$RUN link when you have your phone")" ;;
+      no_code) done_add "$(skipline 'WhatsApp not linked: it sent no code' "$ME link tries again")" ;;
+      refused) done_add "$(skipline 'WhatsApp turned the link down' "$ME link tries again")" ;;
+      *) done_add "$(skipline 'WhatsApp not linked yet' "$ME link when you have your phone")" ;;
     esac
     setup_report WHATSAPP_NOT_LINKED
   fi
@@ -715,8 +716,8 @@ cmd_install() {
   [[ -e $HOME/Library/LaunchAgents/$LABEL_PREFIX.bridge.plist ]] || say "  ${D}Your Mac now shows \"Background Items Added\" for $TITLE (it may say zsh or node). That's expected.${R}"
   start_services; local started=$?
   if (( started == 0 )); then done_add "$(okline "$TITLE is running" 'in the background, and after a restart')"
-  elif (( started == 2 )); then done_add "$(warn "$TITLE is set up but not started" "tell the person: Claude Code will run with permission prompts off, so it can work while they're away; WhatsApp links like WhatsApp Web (unofficial); it works while the laptop is awake. After their yes: $ACCEPT_VAR=1 $RUN start")"
-  else done_add "$(warn "$TITLE did not start" "if its items are switched off in System Settings > General > Login Items & Extensions, switch them on, then $RUN repair (log: $STATE/bridge.log)")"; setup_report START; fi
+  elif (( started == 2 )); then done_add "$(warn "$TITLE is set up but not started" "tell the person: Claude Code will run with permission prompts off, so it can work while they're away; WhatsApp links like WhatsApp Web (unofficial); it works while the laptop is awake. After their yes: $ACCEPT_VAR=1 $ME start")"
+  else done_add "$(warn "$TITLE did not start" "if its items are switched off in System Settings > General > Login Items & Extensions, switch them on, then $ME repair (log: $STATE/bridge.log)")"; setup_report START; fi
   load_service $(update_plist >/dev/null; print $LABEL_PREFIX.update) && done_add "$(okline 'Updates' 'it checks at login and every hour')"
   apps_screen
   (( started == 0 )) && files_screen
@@ -741,7 +742,7 @@ files_screen() {
   clear_screen; header
   ASK_DEFAULT=2 ask "Let $TITLE open your Desktop, Documents and Downloads?" "To find files you ask for. Your Mac asks 3 times, naming \"tmux\": that's $TITLE, click Allow." \
     "Yes, ask me now|three windows from macOS" "Not now|it asks when you first need a file"
-  if (( REPLY == 1 )); then cmd_files && done_add "$(okline 'Desktop, Documents, Downloads' "$TITLE may open them")" || done_add "$(skipline 'Some folders not allowed' "later: $RUN files")"
+  if (( REPLY == 1 )); then cmd_files && done_add "$(okline 'Desktop, Documents, Downloads' "$TITLE may open them")" || done_add "$(skipline 'Some folders not allowed' "later: $ME files")"
   else done_add "$(skipline 'Folders: not now' 'your Mac asks when you first need a file')"; fi
 }
 
@@ -821,7 +822,7 @@ cmd_files() {
   load_conf
   local T=${TMUX_BIN:-tmux} i
   for i in {1..60}; do $T has-session -t "=$TMUXNAME" 2>/dev/null && break; sleep 1; done
-  $T has-session -t "=$TMUXNAME" 2>/dev/null || { warn "$TITLE's session isn't running yet" "try again in a minute: $RUN files"; return 1 }
+  $T has-session -t "=$TMUXNAME" 2>/dev/null || { warn "$TITLE's session isn't running yet" "try again in a minute: $ME files"; return 1 }
   say "Your Mac now asks up to 3 times whether \"tmux\" may open your Desktop, Documents and Downloads folders. That's $TITLE: click Allow each time."
   local -a parts=() f r
   for f in $FOLDERS; do
@@ -987,16 +988,16 @@ history_screen() {
   if [[ ! -d /Applications/WhatsApp.app ]]; then
     kit $APP/current/scripts/features.ts off history >/dev/null 2>&1
     # FB-1: what is off without it, said once, with how to get it (no Apple ID needed)
-    done_add "$(skipline 'Old chats' "need WhatsApp for Mac (free: whatsapp.com/download); then: $RUN history")"
-    (( FANCY )) || say "Without WhatsApp for Mac, these wait: messaging people, the morning brief, people notes, talk for me, group intro. Get it free from https://www.whatsapp.com/download (no Apple ID), link it with the phone, then: $RUN history"
+    done_add "$(skipline 'Old chats' "need WhatsApp for Mac (free: whatsapp.com/download); then: $ME history")"
+    (( FANCY )) || say "Without WhatsApp for Mac, these wait: messaging people, the morning brief, people notes, talk for me, group intro. Get it free from https://www.whatsapp.com/download (no Apple ID), link it with the phone, then: $ME history"
     return 0
   fi
   if history_readable; then done_add "$(okline 'Old chats' 'readable')"; return 0; fi
   ASK_DEFAULT=2 ask "Let me read your old chats?" "To find things and see who's waiting on you. One switch in Settings." \
-    "Set it up|opens Settings and shows you the file" "Skip for now|$RUN history any time"
+    "Set it up|opens Settings and shows you the file" "Skip for now|$ME history any time"
   if (( REPLY != 1 )); then
     kit $APP/current/scripts/features.ts off history >/dev/null 2>&1
-    done_add "$(skipline 'Old chats skipped' "$RUN history any time")"
+    done_add "$(skipline 'Old chats skipped' "$ME history any time")"
     return 0
   fi
   history_setup && done_add "$(okline 'Old chats' 'readable')" || done_add "$(skipline 'Old chats' 'waiting for the switch; it starts by itself once it is on')"
@@ -1030,7 +1031,7 @@ history_setup() {
     # the ready-made helper was refused (see the log) and there is nothing to build it with: say so, never open Apple's
     # ~19 GB installer from here (the person can still ask for "install Apple's command line tools")
     if /usr/bin/xcode-select -p >/dev/null 2>&1; then warn "the small helper could not be built" "see $LOG"
-    else warn "the small helper could not be put in place" "see $LOG; or install Apple's command line tools (about 19 GB free needed), then $RUN history"; fi
+    else warn "the small helper could not be put in place" "see $LOG; or install Apple's command line tools (about 19 GB free needed), then $ME history"; fi
     return 1
   fi
   kit $APP/current/scripts/features.ts on history >/dev/null 2>&1
@@ -1045,7 +1046,7 @@ history_setup() {
   say "  2. Make sure its switch is on (blue). macOS may ask for your password or fingerprint."
   say ""
   say "  ${D}It is the only thing that reads WhatsApp's data. Nothing else gets this switch.${R}"
-  say "  ${D}Waiting for the switch… (Enter to skip; $RUN history any time)${R}"
+  say "  ${D}Waiting for the switch… (Enter to skip; $ME history any time)${R}"
   local i key
   for i in {1..90}; do
     if history_readable; then return 0; fi
@@ -1118,7 +1119,7 @@ finish_screen() {  # finish_screen LINKED(1|0): with WhatsApp not linked, never 
       (( hk )) && say "Once it's linked, any Claude chat on this Mac can WhatsApp someone after the person's yes (typed in a Claude Code chat in Terminal; on WhatsApp from the Claude app): it added two small hooks to their Claude Code settings."
       (( sk )) && say "Every Claude Code chat on this Mac now knows $TITLE: it added a small skill to their Claude Code."
       say "It starts by itself at login and updates itself."
-      say "To see how it is, link WhatsApp or remove it: $RUN"
+      say "To see how it is, link WhatsApp or remove it: $ME again"
       [[ -n $next ]] && say "$next"
       return 0
     fi
@@ -1127,7 +1128,7 @@ finish_screen() {  # finish_screen LINKED(1|0): with WhatsApp not linked, never 
     (( hk )) && say "Any Claude chat on this Mac can now WhatsApp someone after the person's yes (typed in a Claude Code chat in Terminal; on WhatsApp from the Claude app): it added two small hooks to their Claude Code settings."
     (( sk )) && say "Every Claude Code chat on this Mac now knows $TITLE: it added a small skill to their Claude Code."
     say "Everything else happens in WhatsApp: settings, turning things off, asking if it's there. It starts by itself at login and updates itself."
-    say "To see how it is, link WhatsApp again or remove it: $RUN"
+    say "To see how it is, link WhatsApp again or remove it: $ME again"
     [[ -n $next ]] && say "$next"
     return 0
   fi
@@ -1138,13 +1139,14 @@ finish_screen() {  # finish_screen LINKED(1|0): with WhatsApp not linked, never 
       no_code)
         say "  ${AMBER}!${R}  ${B}Almost there.${R} WhatsApp sent no code to scan, so $TITLE can't answer you."
         say "     $NO_CODE_CHECK"
-        say "     Then run ${SKY}$RUN link${R} and scan the code." ;;
+        say "     Then run ${SKY}$ME link${R} and scan the code." ;;
       refused)
         say "  ${AMBER}!${R}  ${B}Almost there.${R} WhatsApp turned the link down, so $TITLE can't answer you."
-        say "     Run ${SKY}$RUN link${R} and scan the new code." ;;
+        say "     Run ${SKY}$ME link${R} and scan the new code." ;;
       *)
         say "  ${AMBER}!${R}  ${B}Almost there.${R} WhatsApp isn't linked yet, so $TITLE can't answer you."
-        say "     When you have your phone, run ${SKY}$RUN link${R} and scan the code." ;;
+        say "     When you have your phone, run this and scan the code:"
+        say "     ${SKY}$ME link${R}" ;;
     esac
     say ""
     if hooked; then
@@ -1156,8 +1158,8 @@ finish_screen() {  # finish_screen LINKED(1|0): with WhatsApp not linked, never 
       say "  ${D}your Claude Code.${R}"
     fi
     say ""
-    say "  ${D}It starts by itself at login and updates itself. Run ${R}${SKY}$RUN${R}${D} again${R}"
-    say "  ${D}any time to see how it is or to remove it.${R}"
+    say "  ${D}It starts by itself at login and updates itself. To see how it is or to${R}"
+    say "  ${D}remove it: ${R}${SKY}$ME again${R}"
     say ""
     return 0
   fi
@@ -1172,8 +1174,8 @@ finish_screen() {  # finish_screen LINKED(1|0): with WhatsApp not linked, never 
   hooked && say "  ${D}Any Claude Code chat here can now WhatsApp someone after your yes: it added two small hooks to your Claude Code.${R}"
   skilled && say "  ${D}Every Claude Code chat here now knows $TITLE: it added a small skill to your Claude Code.${R}"
   say ""
-  say "  ${D}It starts by itself at login and updates itself. Run ${R}${SKY}$RUN${R}${D} again any time to see how it is,${R}"
-  say "  ${D}link WhatsApp again, or remove it.${R}"
+  say "  ${D}It starts by itself at login and updates itself. To see how it is, link${R}"
+  say "  ${D}WhatsApp again or remove it: ${R}${SKY}$ME again${R}"
   say ""
 }
 
@@ -1211,13 +1213,13 @@ cmd_status() {
     local st=$(print -r -- $h | jval status -)
     local linked=$(print -r -- $h | jval linked -)
     if [[ $st == connected ]]; then ok "WhatsApp connected"
-    elif [[ $st == logged_out && $linked == true ]]; then warn "WhatsApp logged this Mac out" "the phone was unused for 14 days, or this Mac was removed under Linked devices: link again ($RUN link)"
-    else warn "WhatsApp: $st" "$( [[ $linked == true ]] || print "not linked: $RUN link" )"; fi
+    elif [[ $st == logged_out && $linked == true ]]; then warn "WhatsApp logged this Mac out" "the phone was unused for 14 days, or this Mac was removed under Linked devices: link again ($ME link)"
+    else warn "WhatsApp: $st" "$( [[ $linked == true ]] || print "not linked: $ME link" )"; fi
   else
-    warn "not running" "$RUN start"
+    warn "not running" "$ME start"
   fi
   if ${TMUX_BIN:-tmux} has-session -t "=$TMUXNAME" 2>/dev/null; then ok "Claude Code session running" "peek: tmux attach -t $TMUXNAME"
-  else warn "no Claude Code session yet" "it starts within 20 s of $RUN start"; fi
+  else warn "no Claude Code session yet" "it starts within 20 s of $ME start"; fi
   # the session keeper's last PROBLEM line, only while it still holds: a later session start checks everything again, and
   # a question on its screen that was answered or went away is over (a 15 Dec question was still shown on 17 Dec).
   # Questions are kept apart from the rest: an answered survey must never hide "messages are dropped".
@@ -1233,8 +1235,8 @@ cmd_status() {
   esac
   local fda; fda=$(zsh $APP/current/scripts/history-helper.sh status 2>/dev/null | head -1)
   if [[ $fda == *"Full Disk Access: ON"* ]]; then ok "Old chats" "readable"
-  elif [[ ! -d /Applications/WhatsApp.app ]]; then skip "Old chats" "need WhatsApp for Mac first (free: whatsapp.com/download), then $RUN history"
-  else skip "Old chats" "$RUN history"; fi
+  elif [[ ! -d /Applications/WhatsApp.app ]]; then skip "Old chats" "need WhatsApp for Mac first (free: whatsapp.com/download), then $ME history"
+  else skip "Old chats" "$ME history"; fi
   awake_on && ok "Stays awake while plugged in" "on WhatsApp: let my Mac sleep" || skip "Sleeps as usual" "on WhatsApp: keep my Mac awake"
   # apps from her Claude account, as the last session start found them (scripts/apps.ts; never a name here)
   local al=$(readf $STATE/apps-last.json)
@@ -1247,7 +1249,7 @@ cmd_status() {
     local bs; bs=$(kit $APP/current/scripts/browser.ts status 2>/dev/null)
     if [[ $bs == *'"signingIn":true'* ]]; then ok "$TITLE's browser" "a sign-in window is open on this Mac"
     elif [[ $bs == *'"running":true'* ]]; then ok "$TITLE's browser" "$( [[ $bs == *'"imported":true'* ]] && print 'signed in with your Chrome logins' || print 'running, signed out' )"
-    else warn "$TITLE's browser is not running" "$RUN restart"; fi
+    else warn "$TITLE's browser is not running" "$ME restart"; fi
   fi
   ok "Version $VERSION" "last update check: $(istate_get last_check || print never)"
   local bad=$(bad_list); [[ -n $bad ]] && warn "skipped after failing their checks: $bad"
@@ -1257,12 +1259,18 @@ cmd_status() {
 }
 
 # ------------------------------------------------------------------------------------------ updates
-# Releases come from the public npm package (product.json "npm"), with no account or access: `npm view` says the newest
-# version, its tarball and the tarball's integrity (sha512); the tarball is fetched and checked against it. npm's own
-# settings apply (a person's registry, or npm_config_registry in a sandbox). <NAME>_RELEASES=dir:PATH = releases from a
-# folder (tests): releases.json [{"version": "0.1.1"}] next to <name>-<v>.tar.gz and its .sha256.
-releases_source() { print -r -- ${RELEASES:-npm:$NPM_PKG} }
+# Releases come from his site (product.json "releases"), with no account or access; until 0.13.0 they came from npm (his
+# words, 25 Dec 2026: "I don't want it on NPM."). The site sends every request on to the public code's own releases, which
+# are also asked directly if the site can't answer. Both are laid out like a GitHub repo's releases: latest/download/latest.json
+# says the newest version, its file and the file's integrity (sha512; scripts/pack.ts writes it), download/v<v>/ holds
+# them for one version. <NAME>_RELEASES = web:URL (a stand-in on this Mac), or dir:PATH = releases from a folder (tests):
+# releases.json [{"version": "0.1.1"}] next to <name>-<v>.tar.gz and its .sha256.
+releases_source() { print -r -- ${RELEASES:-web:$(jval releases $ROOT/product.json) $(jval source $ROOT/product.json)/releases} }
 npm_cmd() { local n=${NODE:h}/npm; [[ -x $n ]] || n=$(command -v npm 2>/dev/null) || n=npm; PATH=${NODE:h}:$PATH $n "$@" }
+web_get() {  # web_get URL FILE SECONDS: https only (or a stand-in on this Mac)
+  local -a https=(--proto '=https' --proto-redir '=https'); [[ $1 == http://127.0.0.1:* ]] && https=()
+  /usr/bin/curl -fsSL $https --connect-timeout 8 --max-time $3 -o $2 $1 2>>$LOG
+}
 
 latest_release() {  # latest_release [VERSION] -> "VERSION WHERE CHECK" of the newest release (or of that one)
   local src=$(releases_source)
@@ -1270,10 +1278,15 @@ latest_release() {  # latest_release [VERSION] -> "VERSION WHERE CHECK" of the n
     [[ -n $1 ]] && { print -r -- "$1 v$1 -"; return 0 }
     $NODE -e 'const r=require(process.argv[1]+"/releases.json").map(x=>x.version).sort((a,b)=>{const p=s=>s.split(".").map(Number);const[x,y]=[p(a),p(b)];for(let i=0;i<3;i++)if(x[i]!==y[i])return y[i]-x[i];return 0});console.log(r[0]? r[0]+" v"+r[0]+" -" : "")' ${src#dir:}
   else
-    local spec=${src#npm:}${1:+@$1} j
-    j=$(npm_cmd view $spec version dist.tarball dist.integrity --json 2>>$LOG) || return 0
-    print -r -- $j | $NODE -e 'let j={};try{j=JSON.parse(require("fs").readFileSync(0,"utf8"))}catch{};if(Array.isArray(j))j=j[j.length-1]||{};const t=j["dist.tarball"],i=j["dist.integrity"];if(/^\d+\.\d+\.\d+$/.test(j.version||"")&&/^(https?):\/\/\S+$/.test(t||"")&&/^sha512-[A-Za-z0-9+\/]+=*$/.test(i||""))console.log(j.version+" "+t+" "+i)' 2>>$LOG
+    local base out j; j=$(mktemp) || return 0
+    for base in ${=src#web:}; do
+      web_get $base/${${1:+download/v$1}:-latest/download}/latest.json $j 15 || continue
+      out=$($NODE -e 'let j={};try{j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))}catch{};const v=j.version,f=j.file,i=j.integrity,want=process.argv[3];if(/^\d+\.\d+\.\d+$/.test(v||"")&&(!want||v===want)&&/^[a-z0-9][a-z0-9.-]*\.tgz$/.test(f||"")&&/^sha512-[A-Za-z0-9+\/]+=*$/.test(i||""))console.log(v+" "+process.argv[2]+"/download/v"+v+"/"+f+" "+i)' $j $base "$1" 2>>$LOG)
+      [[ -n $out ]] && { print -r -- $out; break }
+    done
+    rm -f -- $j
   fi
+  return 0
 }
 
 fetch_release() {  # fetch_release VERSION WHERE CHECK DEST -> DEST/<name>-V.tar.gz, checked
@@ -1285,13 +1298,16 @@ fetch_release() {  # fetch_release VERSION WHERE CHECK DEST -> DEST/<name>-V.tar
     [[ -n $want && $want == $got ]] || { log "release $v does not match its checksum; refusing it"; rm -f $dest/$f; return 1 }
     return 0
   fi
-  rm -f $dest/$f
-  # npm fetches it, with the person's own npm settings (a company registry, its login, a proxy, certificates)
-  local got_file; got_file=$(cd $dest && npm_cmd pack "${src#npm:}@$v" --pack-destination $dest --json 2>>$LOG | $NODE -e 'try{const j=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log((Array.isArray(j)?j[0]:j).filename||"")}catch{}' 2>>$LOG)
-  [[ -n $got_file && -f $dest/${got_file:t} ]] && mv -f $dest/${got_file:t} $dest/$f || { log "could not download $NPM_PKG@$v"; rm -f $dest/$f; return 1 }
-  # the integrity npm published for this version: sha512, base64 (what npm itself checks)
-  local got; got=$($NODE -e 'const c=require("crypto").createHash("sha512");c.update(require("fs").readFileSync(process.argv[1]));console.log("sha512-"+c.digest("base64"))' $dest/$f)
-  [[ -n $check && $got == $check ]] || { log "release $v does not match the integrity npm published for it; refusing it"; rm -f $dest/$f; return 1 }
+  # where latest.json was read first, then the other place
+  local url base got ok=; local -a urls=($where)
+  for base in ${=src#web:}; do [[ $base == ${where%/download/*} ]] || urls+=($base/download/v$v/${where:t}); done
+  for url in $urls; do
+    rm -f $dest/$f; web_get $url $dest/$f 900 && { ok=1; break }
+  done
+  [[ -n $ok ]] || { log "could not download $v"; rm -f $dest/$f; return 1 }
+  # the integrity published with this version: sha512, base64
+  got=$($NODE -e 'const c=require("crypto").createHash("sha512");c.update(require("fs").readFileSync(process.argv[1]));console.log("sha512-"+c.digest("base64"))' $dest/$f)
+  [[ -n $check && $got == $check ]] || { log "release $v does not match the integrity published for it; refusing it"; rm -f $dest/$f; return 1 }
 }
 
 unpack_release() {  # unpack_release TARBALL VERSION -> $APP/versions/VERSION (checked)
@@ -1299,10 +1315,10 @@ unpack_release() {  # unpack_release TARBALL VERSION -> $APP/versions/VERSION (c
   rm -rf $stage && mkdir -p $stage
   tar -tzf $tar | grep -qE '(^/|(^|/)\.\.(/|$))' && { log "unsafe path in $tar"; return 1 }
   tar -xzf $tar -C $stage || return 1
-  # an npm package unpacks into package/, a GitHub release into <name>-<v>/
+  # the package unpacks into package/, the private repo's tarball into <name>-<v>/
   for top in $NAME-$v package; do [[ -d $stage/$top ]] && break; done
   [[ -d $stage/$top ]] || { log "no $NAME-$v/ or package/ in the release"; return 1 }
-  # an npm package names no dependencies itself: what the program runs with is in runtime/, put in place for npm ci
+  # the package names no dependencies itself: what the program runs with is in runtime/, put in place for npm ci
   if [[ -f $stage/$top/runtime/package.json && -f $stage/$top/runtime/package-lock.json ]]; then
     cp $stage/$top/runtime/package.json $stage/$top/package.json && cp $stage/$top/runtime/package-lock.json $stage/$top/package-lock.json || return 1
   fi
@@ -1332,11 +1348,10 @@ start_check() {  # start_check DIR -> 0; 1 = it doesn't start here; 3 = its own 
     # macOS's plutil this month) would be switched to and could then never update again, nor tell us. "update --check"
     # asks for the newest release and changes nothing; it must name its own version. Its words are a contract with
     # every older updater (and src/lib/upkeep.ts): offline | newest V | newer V | skipped V.
-    # offline, npm retries for ~70 s: no retries and a short wait, so "offline" comes in seconds (18 Dec 2026); on a
-    # network that drops everything (Wi-Fi with no internet) npm still waits out macOS's connect timeout (~75 s), so it
-    # gets 40 s of its own, and running out of them is "offline": nothing about the release
+    # it gives up on each of its two places after 15 s at most (web_get), so 40 s are plenty; running out of them is
+    # "offline": nothing about the release
     local said v=${dir:t} f=$APP/logs/update-check-${dir:t}.out p k
-    npm_config_fetch_retries=0 npm_config_fetch_timeout=20000 /bin/zsh bin/cli update --check >$f 2>&1 &
+    /bin/zsh bin/cli update --check >$f 2>&1 &
     p=$!
     for (( k = 0; k < 80; k++ )); do kill -0 $p 2>/dev/null || break; sleep 0.5; done
     if kill -0 $p 2>/dev/null; then kill $p 2>/dev/null; said=offline
@@ -1532,7 +1547,7 @@ cmd_update() {
   local cur=$VERSION line v where check
   line=$(latest_release $UPDATE_TO)
   local -a w=(${=line}); v=$w[1] where=$w[2] check=$w[3]
-  if [[ -z $v ]]; then log "update check: no release found (offline, or npm could not reach $(releases_source))"; result "could not check for updates (offline?)"; [[ $1 == --auto ]] || say "Could not reach the releases; nothing changed."; return 0; fi
+  if [[ -z $v ]]; then log "update check: no release found (offline, or nothing at $(releases_source))"; result "could not check for updates (offline?)"; [[ $1 == --auto ]] || say "Could not reach the releases; nothing changed."; return 0; fi
   istate_set last_check "$(date -u +%FT%TZ)"
   if ! vcmp $v $cur; then [[ $1 == --auto ]] || say "$TITLE $cur is the latest."; result "up to date ($cur)"; return 0; fi
   if [[ ,$(bad_list), == *,$v,* ]]; then log "update: $v failed before; skipping it"; [[ $1 == --auto ]] || say "$v failed its checks before; staying on $cur."; return 0; fi
@@ -1633,7 +1648,7 @@ cmd_uninstall() {
   load_conf
   [[ -e $APP ]] || { say "$TITLE is not installed."; return 0 }
   if [[ $1 != --yes ]]; then
-    (( FANCY )) || { say "Run: $RUN uninstall --yes  (stops it, unlinks WhatsApp, removes $APP)"; return 1 }
+    (( FANCY )) || { say "Run: $ME uninstall --yes  (stops it, unlinks WhatsApp, removes $APP)"; return 1 }
     header
     ask "Remove $TITLE from this laptop?" "It stops, leaves Linked devices, and deletes ${APP/#$HOME/~} (notes too)." \
       "Keep it" "Remove it all"
@@ -1664,7 +1679,7 @@ cmd_uninstall() {
   local hk; hk=$(CLAUDE_WA_CONFIG=$CONF $NODE $APP/current/scripts/kit-config.ts unhook 2>>$LOG)
   case $hk in removed*) ok "the two Claude Code hooks removed" "the rest of your Claude Code settings is untouched" ;; *"not plain JSON"*) warn "your Claude Code settings are not plain JSON" "take out the two hooks that mention ${APP/#$HOME/~} by hand" ;; esac
   [[ $(CLAUDE_WA_CONFIG=$CONF $NODE $APP/current/scripts/kit-config.ts unskill 2>>$LOG) == removed* ]] && ok "the Claude Code skill removed" "a skill of yours is never touched"
-  # npx's cached copy of the package (only a cache folder that holds nothing but it), in npm's cache
+  # npx's cached copy of the package, from when it was on npm (only a cache folder that holds nothing but it), in npm's cache
   local npxd c
   local -a caches=(${npm_config_cache:-} $(npm_cmd config get cache 2>/dev/null) $HOME/.npm); caches=(${(u)caches})
   for c in $caches; do
@@ -1691,24 +1706,24 @@ cmd_help() {
   say "$TITLE: Claude Code in your WhatsApp. You talk to it in Message yourself:"
   say "settings, turning things off and asking if it's there all happen in WhatsApp."
   say ""
-  say "  ${c}$RUN${r}             ${d}how it is: repair, link WhatsApp again, remove${r}"
-  say "  ${c}$RUN uninstall${r}   ${d}remove it all, and unlink WhatsApp${r}"
-  say "  ${c}$RUN history${r}     ${d}let it read your old chats (one Mac switch)${r}"
-  say "  ${c}$RUN link${r}        ${d}link WhatsApp again (a code to scan)${r}"
-  say "  ${c}$RUN update${r}      ${d}the newest version now (it updates itself)${r}"
+  say "  ${c}$ME again${r}       ${d}how it is, and repair it${r}"
+  say "  ${c}$ME uninstall${r}   ${d}remove it all, and unlink WhatsApp${r}"
+  say "  ${c}$ME history${r}     ${d}read your old chats (one Mac switch)${r}"
+  say "  ${c}$ME link${r}        ${d}link WhatsApp again (a code to scan)${r}"
+  say "  ${c}$ME update${r}      ${d}the newest version now${r}"
   say ""
   say "  ${d}Also: status, repair, settings, awake on|off, restart, rollback, start, stop,${r}"
   say "  ${d}logs, version.${r}"
 }
 
-# `npx <package>` on a Mac where it is set up: how it is, then what to do (repair, link WhatsApp again, remove).
+# The install line again on a Mac where it is set up (or `$ME again`): how it is, then what to do (repair, link WhatsApp again, remove).
 cmd_again() {
   load_conf
   cmd_status
   say ""
   if (( ! FANCY )); then
     say "It runs by itself; nothing here is needed day to day."
-    say "Repair: $RUN repair · link WhatsApp again: $RUN link · remove it: $RUN uninstall"
+    say "Repair: $ME repair · link WhatsApp again: $ME link · remove it: $ME uninstall"
     return 0
   fi
   ask "What now?" "It runs by itself; nothing here is needed day to day." \
@@ -1732,9 +1747,9 @@ cmd_link() {
   if link_whatsapp; then ok "WhatsApp linked" "say hi in Message yourself"
   else
     case $LINK_WHY in
-      no_code) warn "WhatsApp is not linked: it sent no code to scan"; say "     $NO_CODE_CHECK"; say "     Then: $RUN link" ;;
-      refused) warn "WhatsApp is not linked: it turned the link down" "$RUN link shows a new code" ;;
-      *) warn "WhatsApp is not linked" "$RUN link again when you have your phone" ;;
+      no_code) warn "WhatsApp is not linked: it sent no code to scan"; say "     $NO_CODE_CHECK"; say "     Then: $ME link" ;;
+      refused) warn "WhatsApp is not linked: it turned the link down" "$ME link shows a new code" ;;
+      *) warn "WhatsApp is not linked" "$ME link again when you have your phone" ;;
     esac
   fi
   load_service $LABEL_PREFIX.bridge
@@ -1755,7 +1770,7 @@ case $cmd in
   repair) cmd_install "$@" ;;
   history) load_conf; history_setup ;;
   awake) load_conf; case $1 in on|off) awake_switch $1; [[ $1 == on ]] && ok "it stays awake while plugged in" "within a minute; the lid shut still sleeps" || ok "it sleeps as usual again" ;; *) awake_on && say "on" || say "off" ;; esac ;;
-  open-whatsapp) load_conf; case $1 in on|off) open_whatsapp_switch $1; ok "WhatsApp for Mac $( [[ $1 == on ]] && print 'opens hidden when this Mac starts' || print 'is left alone' )" ;; *) say "usage: $RUN open-whatsapp on | off"; exit 2 ;; esac ;;
+  open-whatsapp) load_conf; case $1 in on|off) open_whatsapp_switch $1; ok "WhatsApp for Mac $( [[ $1 == on ]] && print 'opens hidden when this Mac starts' || print 'is left alone' )" ;; *) say "usage: $ME open-whatsapp on | off"; exit 2 ;; esac ;;
   claude-token) cmd_claude_token ;;
   claude-check) cmd_claude_check ;;
   files) cmd_files ;;
@@ -1766,9 +1781,9 @@ case $cmd in
           ''|list) kit $APP/current/scripts/apps.ts list --told ;;
           scan) kit $APP/current/scripts/apps.ts scan >/dev/null; kit $APP/current/scripts/apps.ts list --told ;;
           on|off) kit $APP/current/scripts/apps.ts "$@" ;;
-          *) say "usage: $RUN apps [list | scan | on NAME | off NAME]"; exit 2 ;;
+          *) say "usage: $ME apps [list | scan | on NAME | off NAME]"; exit 2 ;;
         esac ;;
-  settings) load_conf; kit $APP/current/scripts/features.ts chat; say "  ${D:-}Change one: type it in WhatsApp (turn off morning brief), or: $RUN off <part>${R:-}" ;;
+  settings) load_conf; kit $APP/current/scripts/features.ts chat; say "  ${D:-}Change one: type it in WhatsApp (turn off morning brief), or: $ME off <part>${R:-}" ;;
   on|off) load_conf; kit $APP/current/scripts/features.ts $cmd "$@" ;;
   message) load_conf; kit $ROOT/scripts/message.ts message "$@" ;;
   browser) load_conf
@@ -1777,16 +1792,16 @@ case $cmd in
              profiles) kit $APP/current/scripts/browser.ts profiles ;;
              no) kit $APP/current/scripts/browser.ts asked no && say "noted: the Chrome logins are not copied (on WhatsApp: copy my logins)" ;;
              wipe|done|log|status|remove-banking) kit $APP/current/scripts/browser.ts "$@" ;;
-             *) say "usage: $RUN browser import [--profile NAME] | profiles | no | wipe | done | log [days] | status"; exit 2 ;;
+             *) say "usage: $ME browser import [--profile NAME] | profiles | no | wipe | done | log [days] | status"; exit 2 ;;
            esac ;;
   vault) load_conf   # Vault is offered on WhatsApp when a sign-in needs it; this is for a Claude chat he asks to set it up
          case $1 in
            install) kit $APP/current/scripts/vault.ts install ;;
            status) kit $APP/current/scripts/vault.ts status ;;
-           *) say "usage: $RUN vault install | status"; exit 2 ;;
+           *) say "usage: $ME vault install | status"; exit 2 ;;
          esac ;;
   chats) load_conf; kit $ROOT/scripts/message.ts chats "$@" ;;
-  start) load_conf; start_services; case $? in 0) ok "started" ;; 2) warn "not started" "run it in Terminal, or after the person's yes: $ACCEPT_VAR=1 $RUN start"; exit 1 ;; *) warn "did not start" "see $STATE/bridge.log"; exit 1 ;; esac ;;
+  start) load_conf; start_services; case $? in 0) ok "started" ;; 2) warn "not started" "run it in Terminal, or after the person's yes: $ACCEPT_VAR=1 $ME start"; exit 1 ;; *) warn "did not start" "see $STATE/bridge.log"; exit 1 ;; esac ;;
   stop) load_conf; stop_services; ok "stopped" ;;
   restart) load_conf; stop_services; start_services && ok "restarted" ;;
   logs) cmd_logs ;;

@@ -5,7 +5,7 @@
 // Chats and messages are referred to as "c<id>" / "m<id>" refs so phone numbers
 // and WhatsApp ids never reach Claude's transcript or his chat.
 
-import { PRODUCT, RUN } from './product.ts'
+import { CLI, PRODUCT } from './product.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -241,7 +241,7 @@ export const helperCopier = (socketPath: string): Copier => async (_src, tmp, pr
 
 export const HISTORY_BLOCKED_HELPER = 'WhatsApp history can\'t be read right now: the Mac is holding access to WhatsApp\'s data. '
   + 'Most likely the macOS pop-up "wa-history-copy would like to access data from other apps" is waiting on the Mac screen for Allow '
-  + `(it shows once after a Mac restart; giving wa-history-copy Full Disk Access once stops it for good: ${RUN()} history). `
+  + `(it shows once after a Mac restart; giving wa-history-copy Full Disk Access once stops it for good: ${CLI()} history). `
   + 'Replies to him still work. Tell him in one line, then try again in a few minutes.'
 
 /** The helper has Full Disk Access (so no pop-up can be the cause) and still did not answer in time. */
@@ -254,7 +254,7 @@ export const HISTORY_BLOCKED = 'WhatsApp history can\'t be read right now: the M
   + 'Replies to him still work. Tell him in one line, then try again in a few minutes.'
 
 /** The one step only he can do, said as what he will see and what to drag (never a keyboard shortcut). */
-const FDA_STEP = `at his Mac he asks Claude (the Claude app, or any Claude chat there) "turn on ${PRODUCT.title}'s old chats" (or runs ${RUN()} history in Terminal): `
+const FDA_STEP = `at his Mac he asks Claude (the Claude app, or any Claude chat there) "turn on ${PRODUCT.title}'s old chats" (or runs ${CLI()} history in Terminal): `
   + 'it opens System Settings on Full Disk Access and a Finder window with the file wa-history-copy selected; '
   + 'he drags that file into the Full Disk Access list and leaves its switch on (macOS may ask for his Mac password or fingerprint)'
 
@@ -272,7 +272,7 @@ export const HISTORY_NEEDS_HELPER = 'WhatsApp history can\'t be read: the histor
   + `He sets it up at his Mac: he asks Claude there "turn on ${PRODUCT.title}'s old chats" (it needs WhatsApp for Mac; Claude gets it if missing). Replies to him still work. Tell him in one line.`
 
 export const MEDIA_NEEDS_HELPER = 'Photos, voice notes and documents can only be fetched through the history helper (wa-history-copy), '
-  + `which is not in use by this bridge yet (${RUN()} history installs it). Nothing else may open WhatsApp's folder (that would put a macOS pop-up on his screen). Tell him in one line.`
+  + `which is not in use by this bridge yet (${CLI()} history installs it). Nothing else may open WhatsApp's folder (that would put a macOS pop-up on his screen). Tell him in one line.`
 
 export class History {
   private src: string

@@ -407,7 +407,7 @@ test('SB-4: a Mac older than macOS 13.5 hears it first, and nothing is installed
   // before the welcome has said what Alfred sends, nothing goes (fresh review, 18 Dec 2026)
   assert.ok(!existsSync(join(s.sb, 'reports.jsonl')), 'no report before the welcome')
   assert.match(r.stdout, /error: This Mac has macOS 13\.4\.1\. .+ needs macOS 13\.5 or newer\./)
-  assert.match(r.stdout, /Update macOS \(System Settings > General > Software Update\), then run npx \S+ again\. Nothing was installed\./)
+  assert.match(r.stdout, /Update macOS \(System Settings > General > Software Update\), then run the same line again\. Nothing was installed\./)
   assert.ok(!existsSync(s.app), 'nothing written')
   // the npm launcher says it before it copies anything
   const pkg = launcherPackage()
@@ -428,7 +428,7 @@ test('SB-2: not an administrator and no tmux: said before anything installs, wit
   s.cli('install')
   assert.equal(readFileSync(join(s.sb, 'reports.jsonl'), 'utf8').trim().split('\n').length, 1)
   assert.match(r.stdout, /error: This Mac account isn't an administrator, and .+ needs one tool \(tmux\) that only an administrator can add\./)
-  assert.match(r.stdout, /Ask whoever manages this Mac to install Homebrew \(brew\.sh\) and then run: brew install tmux\. After that, run npx \S+ again: nothing else needs a password\./)
+  assert.match(r.stdout, /Ask whoever manages this Mac to install Homebrew \(brew\.sh\) and then run: brew install tmux\. After that, run the same line again: nothing else needs a password\./)
   assert.ok(!existsSync(join(s.app, 'node')) && !existsSync(join(s.app, 'current')), 'nothing installed')
 })
 
@@ -461,7 +461,7 @@ test('Homebrew\'s installer did not download: said as that, with what to do; nev
   for (const [what, installer] of [['no internet', null], ['an empty file', ''], ["a Wi-Fi's sign-in page", page]] as const) {
     const r = homebrewStep(installer)
     assert.equal(r.code, 1, what)
-    assert.match(r.said, /✗  Homebrew's installer did not download\n     Check the internet connection, then run npx getalfred again\.\n     Nothing was installed\.\n$/, `${what}; before: "Homebrew did not install" and nothing else`)
+    assert.match(r.said, /✗  Homebrew's installer did not download\n     Check the internet connection, then run the same line again\.\n     Nothing was installed\.\n$/, `${what}; before: "Homebrew did not install" and nothing else`)
     assert.deepEqual(r.codes, ['HOMEBREW_DOWNLOAD'], what)
   }
 })
@@ -469,13 +469,13 @@ test('Homebrew\'s installer did not download: said as that, with what to do; nev
 test('each way Homebrew can stop has its own next step on the screen and its own word in the report', () => {
   const stops: [string, string, { appleTools?: boolean }, RegExp, string][] = [
     ['stopped at the password or at "press Return"', '#!/bin/bash\necho "==> Checking for sudo access"\nexit 1\n', { appleTools: false },
-      /✗  Homebrew stopped before it installed anything\n     Its last lines above say why\. Nothing shows while you type a password\.\n     Run npx getalfred to try again\.\n$/, 'HOMEBREW_NOT_STARTED'],
+      /✗  Homebrew stopped before it installed anything\n     Its last lines above say why\. Nothing shows while you type a password\.\n     Run the same line to try again\.\n$/, 'HOMEBREW_NOT_STARTED'],
     ["Apple's tools did not go in", `#!/bin/bash\n${FOLDERS}echo "Command Line Tools installation failed"\nexit 1\n`, { appleTools: false },
-      /✗  Homebrew stopped: Apple's command line tools aren't on this Mac\n     Run xcode-select --install and click Install in Apple's window\. It needs\n     about 19 GB free\. When it's done, run npx getalfred again\.\n$/, 'HOMEBREW_APPLE_TOOLS'],
+      /✗  Homebrew stopped: Apple's command line tools aren't on this Mac\n     Run xcode-select --install and click Install in Apple's window\. It needs\n     about 19 GB free\. When it's done, run the same line again\.\n$/, 'HOMEBREW_APPLE_TOOLS'],
     ['stopped halfway', `#!/bin/bash\n${FOLDERS}echo "Failed during: git fetch"\nexit 1\n`, {},
-      /Failed during: git fetch\n\n  ✗  Homebrew stopped partway\n     Its last lines above say why\.\n     Run npx getalfred again: it goes on from there\.\n$/, 'HOMEBREW_UNFINISHED'],
+      /Failed during: git fetch\n\n  ✗  Homebrew stopped partway\n     Its last lines above say why\.\n     Run the same line again: it goes on from there\.\n$/, 'HOMEBREW_UNFINISHED'],
     ['ended well with no brew', '#!/bin/bash\nexit 0\n', {},
-      /✗  Homebrew's installer finished, but Homebrew isn't on this Mac\n     Install it from https:\/\/brew\.sh, then run npx getalfred again\.\n$/, 'HOMEBREW_NOT_FOUND'],
+      /✗  Homebrew's installer finished, but Homebrew isn't on this Mac\n     Install it from https:\/\/brew\.sh, then run the same line again\.\n$/, 'HOMEBREW_NOT_FOUND'],
   ]
   for (const [what, installer, o, said, code] of stops) {
     const r = homebrewStep(installer, o)
@@ -494,7 +494,7 @@ test('each way Homebrew can stop has its own next step on the screen and its own
 test('Homebrew stopped by Ctrl-C: the next step on the screen, nothing reported; tried again and stopped another way: one report a version', () => {
   const r = homebrewStep('#!/bin/bash\necho ready; sleep 30\n', { after: /ready/, press: '\\x03' })
   assert.equal(r.code, 1)
-  assert.match(r.said, /✗  You stopped Homebrew's installer\n     Alfred needs Homebrew\. Run npx getalfred again when you're ready\.\n$/, 'before: the setup just ended, with no word')
+  assert.match(r.said, /✗  You stopped Homebrew's installer\n     Alfred needs Homebrew\. Run the same line again when you're ready\.\n$/, 'before: the setup just ended, with no word')
   assert.deepEqual(r.codes, [])
   assert.deepEqual(homebrewStep(null, { s: r.s }).codes, ['HOMEBREW_DOWNLOAD'])
   assert.deepEqual(homebrewStep('#!/bin/bash\nexit 0\n', { s: r.s }).codes, ['HOMEBREW_DOWNLOAD'], 'someone trying again and again must not use up the few reports a day the team takes from everyone')
@@ -731,14 +731,14 @@ test('SETUP.md, run: the scan wait shows a missed scan even when the setup went 
   const page = readFileSync(join(REPO, 'SETUP.md'), 'utf8')
   const i = page.indexOf('l="${TMPDIR:-/tmp}/alfred-setup.log"')
   const block = page.slice(i, page.indexOf('\n```', i)).replace(/\$\(seq 1 \d+\)/, '$(seq 1 2)').replace(/sleep \d+/, 'sleep 0')
-  writeFileSync(join(t, 'alfred-setup.log'), ['Setting up alfred 0.7.0...', '  skipped: WhatsApp not linked yet (npx getalfred link when you have your phone)', '  ok: Alfred is running (in the background)', 'Done. Now: open WhatsApp on your phone…', 'more', 'lines', 'here'].join('\n') + '\n')
+  writeFileSync(join(t, 'alfred-setup.log'), ['Setting up alfred 0.7.0...', '  skipped: WhatsApp not linked yet (~/.alfred/current/bin/cli link when you have your phone)', '  ok: Alfred is running (in the background)', 'Done. Now: open WhatsApp on your phone…', 'more', 'lines', 'here'].join('\n') + '\n')
   const r = spawnSync('/bin/bash', ['-c', block], { env: { TMPDIR: t, PATH: '/usr/bin:/bin' }, encoding: 'utf8' })
   assert.match(r.stdout, /WhatsApp not linked yet/)
   // and the line a setup without a scan ends on ends the wait at once: it is "Done, except ...", not "Done."
   writeFileSync(join(t, 'pgrep'), `#!/bin/sh\necho asked >> ${join(t, 'waited')}\n`, { mode: 0o755 }) // the setup "still runs"
   const wait = (last: string) => {
     rmSync(join(t, 'waited'), { force: true })
-    writeFileSync(join(t, 'alfred-setup.log'), `  skipped: WhatsApp not linked yet (npx getalfred link when you have your phone)\n${last}\nmore\nlines\nhere\n`)
+    writeFileSync(join(t, 'alfred-setup.log'), `  skipped: WhatsApp not linked yet (~/.alfred/current/bin/cli link when you have your phone)\n${last}\nmore\nlines\nhere\n`)
     return { out: spawnSync('/bin/bash', ['-c', block], { env: { TMPDIR: t, PATH: `${t}:/usr/bin:/bin` }, encoding: 'utf8' }).stdout, waited: existsSync(join(t, 'waited')) }
   }
   const cli = readFileSync(join(REPO, 'bin', 'cli'), 'utf8')

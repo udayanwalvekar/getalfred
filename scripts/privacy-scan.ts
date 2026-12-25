@@ -10,7 +10,7 @@
 //  - an email address that is not a made-up or a library's one
 //  - on the build Mac (with the word list set): the id of any Claude Code chat on that Mac (the names of the chat
 //    records under its Claude Code folder), so a real session id never ends up in a story again
-// His links that are public on purpose are taken out first: the install link (product.json "setup", his own site, his
+// His links that are public on purpose are taken out first: the install links (product.json "setup", "install" and "releases", his own site, his
 // pick), and his GitHub repos for lfg (the keep-awake tool the setup offers), getalfred (the public code) and vault (the
 // password vault the setup offers), as a link
 // or as the bare owner/repo. So are the few exact lines that name him or his company on purpose (ALLOWED_LINES: the
@@ -27,6 +27,9 @@ const EMAIL_OK = /@(example\.(com|org)|s\.whatsapp\.net|g\.us|lid|anthropic\.com
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')
 /** His install link (product.json "setup") and his GitHub account: pinned by sha256, so a scanned folder can't widen them. */
 export const SETUP_SHA256 = '2b7e3f44dbaa8e087f962049fca17fe5c3b993a61883611607aa81172021c102'
+/** And the two links on his site that replaced npm (25 Dec 2026): product.json "install" and "releases". */
+export const INSTALL_SHA256 = '061effdb237c8abae539872f9d95900edec6ec0108b0b953aed42bd89c31ee7a'
+export const RELEASES_SHA256 = '169531b1792eb49e2bb3b42997476861da1b9b2dde14ba583ec740e07425febe'
 export const OWNER_SHA256 = '4660141992d02cc47470cdf546706ef9baf3bb46523d653ffe65c35eeb322e06'
 const sha = (s: string) => createHash('sha256').update(s).digest('hex')
 /**
@@ -89,15 +92,18 @@ export function scan(dir: string, o: { words?: Set<string>; sessions?: Set<strin
   const words = o.words ?? privateWords()
   // the chats on this Mac are looked at only where the word list is (the build Mac), never on a person's Mac
   const sessions = o.sessions ?? (words.size ? sessionIds() : new Set<string>())
-  let setup = ''
-  try { setup = String(JSON.parse(readFileSync(join(dir, 'product.json'), 'utf8')).setup ?? '') } catch {}
+  let links: string[] = []
+  try {
+    const j = JSON.parse(readFileSync(join(dir, 'product.json'), 'utf8'))
+    links = ([['setup', pinSetup], ['install', INSTALL_SHA256], ['releases', RELEASES_SHA256]] as const).filter(([k, pin]) => typeof j[k] === 'string' && sha(j[k]) === pin).map(([k]) => j[k])
+  } catch {}
   const problems: string[] = []
   for (const f of o.files ?? filesUnder(dir)) {
     const p = join(dir, f)
     if (!existsSync(p) || statSync(p).size > 20 * 1024 * 1024) continue
     let text = readFileSync(p, 'utf8')
-    // his install link, exactly (not a longer link that starts with it), is public on purpose: only the pinned one
-    if (setup && sha(setup) === pinSetup) text = text.replace(new RegExp(`${esc(setup)}(?![\\w/?#.%-])`, 'g'), '')
+    // his install links, exactly (not a longer link that starts with one), are public on purpose: only the pinned ones
+    for (const l of links) text = text.replace(new RegExp(`${esc(l)}(?![\\w/?#.%-])`, 'g'), '')
     // and the lines that name him or his company on purpose: each exact line, only in its own file
     const allowed = Object.hasOwn(ALLOWED_LINES, f) ? ALLOWED_LINES[f]! : []
     if (allowed.length) text = text.split('\n').filter(l => !allowed.includes(sha(l))).join('\n')

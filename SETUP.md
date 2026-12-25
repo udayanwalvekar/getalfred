@@ -10,13 +10,13 @@ In short:
 3. Tell them what will happen, and get one yes.
 4. Add what the Mac is missing: Homebrew (macOS asks the password in its own window), Node, Claude Code for Terminal
    and its sign-in. Not Apple's command line tools: Alfred doesn't need them.
-5. Start `npx -y getalfred@latest` in the background. A page with a code opens; they scan it with their phone.
+5. Start Alfred's installer in the background. A page with a code opens; they scan it with their phone.
 6. Check it works: `~/.alfred/current/bin/cli status`.
 7. Then ask, one question at a time, and wait for each answer: their folders, keeping the Mac awake, old chats (you
    get WhatsApp for Mac for them if it's missing), their Chrome logins (steps 8 to 10). These are questions you ask,
    not a list of "optional steps" to mention. The setup is done only when each was asked.
 
-Alfred's code is public, so anyone can read what runs on their Mac: it is the `getalfred` package on npm (https://www.npmjs.com/package/getalfred). Show them any command you run if they ask.
+Alfred's code is public, so anyone can read what runs on their Mac: https://github.com/udayanwalvekar/getalfred. Show them any command you run if they ask.
 
 ## What Alfred is
 Alfred is Claude Code in their WhatsApp.
@@ -193,19 +193,22 @@ plan that includes it (Pro or Max)." Then stop.
 
 ## 6. Start the setup, in the background
 Say it as you start it: "Starting Alfred now. In a minute or two the page with the code opens: scan it as I said."
-Then start it. It waits for their phone, longer than one command may run, so never run it in the foreground. Use these three lines, in one command:
+Then start it. It waits for their phone, longer than one command may run, so never run it in the foreground. Use these four lines, in one command:
 ```
 export PATH="/opt/homebrew/opt/node@24/bin:/usr/local/opt/node@24/bin:$HOME/.alfred/node/current/bin:$HOME/.local/bin:$PATH"
 export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
-ALFRED_ACCEPT_PROMPTS_OFF=1 nohup npx -y getalfred@latest > "${TMPDIR:-/tmp}/alfred-setup.log" 2>&1 &
+o="${TMPDIR:-/tmp}/alfred-setup.log"
+ALFRED_ACCEPT_PROMPTS_OFF=1 nohup bash -c 'curl -fsSL https://udayan.co/alfred/install | bash' > "$o" 2>&1 &
 ```
 Their yes from step 4 is what `ALFRED_ACCEPT_PROMPTS_OFF=1` stands for. Never set it without that yes.
+If this chat isn't allowed to run it, don't look for another way. Say: "This chat won't run Alfred's installer by itself.
+Allow it when it asks, or paste this line in Terminal yourself:" and show `curl -fsSL https://udayan.co/alfred/install | bash`.
 
 ## 7. Wait for the scan
 Wait inside one command (each waits up to about 2 minutes; run it again until it prints its last lines, up to
 15 minutes in all):
 ```
-l="${TMPDIR:-/tmp}/alfred-setup.log"; for i in $(seq 1 22); do grep -qE '^Done[.,]|error:' "$l" 2>/dev/null && break; pgrep -f '[g]etalfred|bin/cl[i] (link|repair)' >/dev/null || break; sleep 5; done
+l="${TMPDIR:-/tmp}/alfred-setup.log"; for i in $(seq 1 22); do grep -qE '^Done[.,]|error:' "$l" 2>/dev/null && break; pgrep -f '[g]etalfred|alfred/instal[l]|bin/cl[i] (link|repair)' >/dev/null || break; sleep 5; done
 grep -E 'WhatsApp (is )?(not )?linked|^Done,|error:' "$l"; tail -n 3 "$l"
 ```
 It is finished when a line of the log starts with "Done", a line has "error:", or the setup has ended. When the log first

@@ -4,7 +4,7 @@
 // asked, and for anything the bridge starts that process is the bridge: every bridge restart
 // brought the pop-up back (6 prompts in 3 days in the macOS privacy log, one per bridge pid).
 // These tests run the real helper program (test build: paths from argv, stand-in database).
-import { PRODUCT } from '../src/lib/product.ts'
+import { CLI, PRODUCT } from '../src/lib/product.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process'
@@ -250,7 +250,7 @@ test('no-pop-up mode: without Full Disk Access the helper never opens WhatsApp\'
     const t = Date.now()
     await assert.rejects(x.refresh(), (e: Error) => e.message === HISTORY_NEEDS_FDA)
     assert.ok(Date.now() - t < 500, 'answered at once: the helper did not touch the held file')
-    assert.match(HISTORY_NEEDS_FDA, new RegExp(`${PRODUCT.name} history[\\s\\S]*Full Disk Access[\\s\\S]*wa-history-copy[\\s\\S]*drags that file`))
+    assert.match(HISTORY_NEEDS_FDA, new RegExp(`${CLI()} history[\\s\\S]*Full Disk Access[\\s\\S]*wa-history-copy[\\s\\S]*drags that file`))
 
     // He turns Full Disk Access on (the probe becomes readable); the real database is in place.
     renameSync(src, join(dir, 'held'))

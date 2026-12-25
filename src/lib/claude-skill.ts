@@ -12,7 +12,7 @@
 
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { type Product, PRODUCT, RUN } from './product.ts'
+import { CLI, type Product, PRODUCT, RUN } from './product.ts'
 import { CHAT_LABELS, type Feature, type KitSettings, isOn, renderRules } from './features.ts'
 import { guard } from './claude-hooks.ts'
 
@@ -20,13 +20,15 @@ export const SKILL_FILE = 'SKILL.md'
 /** What we remember about the skill in the state folder: the folders we made for it (to take away when empty). */
 const RECORD = 'claude-skill.json'
 
-/** The names the skill may go under, in order: the product's own, then the npm package's (for a clash). */
+/** The names the skill may go under, in order: the product's own, then the package's (for a clash). */
 export function skillNames(p: Product = PRODUCT): string[] {
   return [...new Set([p.name, p.npm.replace(/^@[^/]+\//, '')])]
 }
 
 /** The line every file we write carries (and nobody else's does). */
-export const marker = (p: Product = PRODUCT) => `<!-- ${p.title} wrote this file. Every update of ${p.title} replaces it, and \`${RUN(p)} uninstall\` removes it. -->`
+export const marker = (p: Product = PRODUCT) => `<!-- ${p.title} wrote this file. Every update of ${p.title} replaces it, and \`${CLI(p)} uninstall\` removes it. -->`
+/** The same line as written up to 0.12.0, when it was on npm: those files are ours too, or an update would leave a second skill. */
+const MARKER_NPM = (p: Product) => `<!-- ${p.title} wrote this file. Every update of ${p.title} replaces it, and \`npx ${p.npm} uninstall\` removes it. -->`
 
 /**
  * A folder of ours: only SKILL.md in it (besides hidden files: Finder's .DS_Store, an editor's swap file, our own
@@ -36,7 +38,8 @@ export function isOurSkill(dir: string, p: Product = PRODUCT): boolean {
   try {
     const files = readdirSync(dir).filter(f => !f.startsWith('.'))
     if (files.length !== 1 || files[0] !== SKILL_FILE) return false
-    return readFileSync(join(dir, SKILL_FILE), 'utf8').includes(marker(p))
+    const text = readFileSync(join(dir, SKILL_FILE), 'utf8')
+    return text.includes(marker(p)) || text.includes(MARKER_NPM(p))
   } catch { return false }
 }
 
@@ -81,7 +84,7 @@ export function renderSkill(template: string, s: KitSettings, o: { cli: string; 
     .replaceAll('{{TITLE}}', p.title)
     .replaceAll('{{NAME}}', p.name)
     .replaceAll('{{RUN}}', RUN(p))
-    .replaceAll('{{SETUP}}', p.setup ?? `https://unpkg.com/${p.npm}/SETUP.md`)
+    .replaceAll('{{SETUP}}', p.setup ?? `${p.source}/blob/main/SETUP.md`)
     .replaceAll('{{CLI}}', o.cli)
     .replaceAll('{{APP}}', o.appDir)
     // the session's own folder (preferences.md and guides/ live there: "What they like")

@@ -11,7 +11,7 @@
 // is lost: messages wait on disk), and the session restarts by itself once it is idle (the watchdog sees its
 // stamp or model no longer matches). The watchdog itself is always on.
 
-import { RUN } from '../src/lib/product.ts'
+import { CLI } from '../src/lib/product.ts'
 import { appsStamp } from '../src/lib/apps.ts'
 import { execFileSync } from 'node:child_process'
 import { existsSync, rmSync } from 'node:fs'
@@ -121,7 +121,7 @@ try {
     // the daily task lives in the bridge: only while it runs (a stopped bridge ignores the task of a part that is off,
     // and starting the services sets it again)
     if (running && (f === 'headsUp' || f === 'reminders' || f === 'history')) await headsUp(isOn(s, 'headsUp'))
-    if (f === 'history' && mode === 'on' && !existsSync(join(STATE_DIR, 'history-helper.sock'))) say(`Chat history also needs the helper: ${RUN()} history`)
+    if (f === 'history' && mode === 'on' && !existsSync(join(STATE_DIR, 'history-helper.sock'))) say(`Chat history also needs the helper: ${CLI()} history`)
   } else if (mode === 'prefix') {
     if (a === undefined) throw new Error('usage: prefix "TEXT" (use "" for none)')
     s.replyPrefix = a === '' ? '' : a.endsWith(' ') ? a : a + ' '

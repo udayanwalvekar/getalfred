@@ -28,7 +28,7 @@
 import { readFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { APP_DIR, PORT, STATE_DIR } from '../src/lib/paths.ts'
-import { PRODUCT, RUN, cliPath } from '../src/lib/product.ts'
+import { CLI, PRODUCT, cliPath } from '../src/lib/product.ts'
 
 const N = PRODUCT.name
 const CMD = cliPath(APP_DIR)
@@ -45,7 +45,7 @@ async function bridge(method: string, path: string, body?: unknown, o: { quiet?:
       body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(240_000),
     })
     out = await r.json().catch(() => ({}))
-  } catch (e) { return die(`${PRODUCT.title} did not answer (${(e as Error).message}). Is it running? (${RUN()}) Nothing was put up or sent.`) }
+  } catch (e) { return die(`${PRODUCT.title} did not answer (${(e as Error).message}). Is it running? (${CLI()} status) Nothing was put up or sent.`) }
   if (!r.ok) {
     if (o.quiet) throw new Error(String(out.error ?? `${PRODUCT.title} answered ${r.status}`))
     return die(`${out.error ?? `${PRODUCT.title} answered ${r.status}`}. Nothing was put up or sent.`)

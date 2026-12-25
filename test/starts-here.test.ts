@@ -37,13 +37,10 @@ test('its own updater works on this Mac: it asks for the newest release and name
   try {
     mkdirSync(join(dir, 'app'))
     symlinkSync(ROOT, join(dir, 'app', 'current'))
-    // offline, npm gives up only after ~70 s of retries (fresh review, 18 Dec 2026): a Mac whose Wi-Fi dropped would fail
-    // this and skip the release. With no retries and a short wait it says "offline" in seconds.
     const r = spawnSync('/bin/zsh', [join(ROOT, 'bin/cli'), 'update', '--check'], {
       cwd: ROOT, encoding: 'utf8', timeout: 120_000,
       env: {
         ...process.env, [`${UP}_HOME`]: join(dir, 'app'), NODE_BIN: process.execPath, CLAUDE_WA_NO_CONFIG: '1',
-        npm_config_fetch_retries: '0', npm_config_fetch_timeout: '20000',
       },
     })
     assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`)

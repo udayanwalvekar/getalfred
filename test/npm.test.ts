@@ -1,14 +1,15 @@
-// Getting Alfred from npm (0.4.0), as stories. The first user's words, 28 Nov 2026: "I want to be available on NPM,
+// Getting Alfred (from npm 0.4.0-0.12.0, from his site since 0.13.0), as stories. The first user's words, 28 Nov 2026: "I want to be available on NPM,
 // NPX, whatever, but whatever is simplest, because I want to have a simple command. I don't want to give them anyone
 // a GitHub repo." Then: "no no npx do na".
 //
 //  - the package holds only what runs (and its tests), nothing of his, no install scripts and no dependencies of its own
-//  - `npx <package>` sets it up from the package itself; run again, it shows how it is and offers repair, relink,
-//    remove; `npx <package> uninstall` removes it all. His words: "cant it work without them typing alfred": nothing
-//    ever tells anyone to type the command
-//  - updates come from the npm registry: the newest version, its tarball, checked against the integrity npm published
+//  - one line from his site (installer/install.sh) downloads the package, checks it and sets it up; run again, it shows
+//    how it is and offers repair, relink, remove. His words: "cant it work without them typing alfred": nothing ever
+//    tells anyone to type the command
+//  - updates come from the same place: the newest version, its file, checked against the integrity published with it
+//  - since 0.13.0 none of it is on npm. His words, 25 Dec 2026: "I don't want it on NPM. Because bots come there"
 //
-// Everything runs in throwaway folders: a fake registry on 127.0.0.1 answers `npm view` (the real npm command), the
+// Everything runs in throwaway folders: a stand-in on 127.0.0.1 answers like his site and GitHub's releases, the
 // sandbox guard of the command is on, and no service is loaded.
 
 import { test } from 'node:test'
@@ -16,9 +17,9 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
-import { cpSync, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { SETUP_PROMPT, readProduct } from '../src/lib/product.ts'
+import { CLI, RUN, SETUP_PROMPT, readProduct } from '../src/lib/product.ts'
 import { FILES, pack, packageJson } from '../scripts/pack.ts'
 import { ALLOWED_LINES, COPYRIGHT_SHA256, scan } from '../scripts/privacy-scan.ts'
 import { tmp } from './helpers.ts'
@@ -129,7 +130,7 @@ test('the package can be made into a folder named relative to where it runs (the
   assert.ok(existsSync(join(here, 'out', `${P.npm.replace(/^@/, '').replace('/', '-')}-0.4.1.tgz`)), 'in <where it ran>/out')
 })
 
-test('the release workflow: only the job that installs no packages can ask for the npm token', { skip: !existsSync(join(REPO, '.github', 'workflows', 'release.yml')) && 'not in the npm package' }, () => {
+test('the release workflow: only the job that installs no packages can write the release or ask for the npm token', { skip: !existsSync(join(REPO, '.github', 'workflows', 'release.yml')) && 'not in the npm package' }, () => {
   const w = readFileSync(join(REPO, '.github', 'workflows', 'release.yml'), 'utf8')
   const top = w.slice(0, w.indexOf('\njobs:')), testJob = w.slice(w.indexOf('\n  test:'), w.indexOf('\n  publish:')), publish = w.slice(w.indexOf('\n  publish:'))
   assert.match(top, /permissions:\n  contents: read\n/, 'nothing by default')
@@ -139,6 +140,8 @@ test('the release workflow: only the job that installs no packages can ask for t
   assert.match(publish, /needs: test/); assert.match(publish, /id-token: write/)
   assert.doesNotMatch(publish, /npm ci|npm install(?! -g npm@)|actions\/checkout|npm test|node scripts/, 'the publishing job installs nothing but npm, runs nothing of the repo')
   assert.match(publish, /npm publish "\.\/release\/getalfred-\$V\.tgz" --provenance --access public/, 'the tested package (a ./ path: "release/x.tgz" is a GitHub repo to npm), by trusted publishing')
+  assert.match(publish, /gh release create "\$GITHUB_REF_NAME" "release\/getalfred-\$V\.tgz" release\/latest\.json /, 'installs and updates read both from this release')
+  assert.ok(publish.indexOf('gh release create') < publish.indexOf('npm publish'), 'there before npm offers the version: a Mac that takes it asks here from then on')
   assert.ok(w.includes(`if: github.repository == '${new URL(P.source!).pathname.slice(1)}'`), 'only in the public repo (product.json "source")')
 })
 
@@ -149,37 +152,36 @@ test('the release\'s own tests also run in UTC on the release Mac (12 Dec 2026: 
   assert.match(sh, /&& env \$\{3:\+TZ=\$3\} CLAUDE_WA_NO_CONFIG=1 /, 'the zone reaches the tests (and none is forced when none is given)')
 })
 
-test('the README names the package product.json names (the install line and every picture link)', () => {
+test('the README has the install line product.json names, its pictures are in the repo, and nothing in it is on npm', () => {
   const readme = readFileSync(join(REPO, 'README.md'), 'utf8')
-  const npx = [...readme.matchAll(/^npx (\S+)$/gm)].map(m => m[1])
-  assert.ok(npx.length >= 1)
-  for (const n of npx) assert.equal(n, P.npm)
-  for (const m of readme.matchAll(/cdn\.jsdelivr\.net\/npm\/([^/]+(?:\/[^/]+)?)\/docs\/([\w.-]+)/g)) {
-    assert.equal(m[1], P.npm)
-    assert.ok(FILES.includes(`docs/${m[2]}`), `docs/${m[2]} is in the package`)
-  }
+  assert.equal(RUN(P), 'curl -fsSL https://udayan.co/alfred/install | bash')
+  assert.deepEqual([...readme.matchAll(/^curl .*$/gm)].map(m => m[0]), [RUN(P)])
+  const pictures = [...readme.matchAll(/<img src="([^"]+)"/g)].map(m => m[1]!)
+  assert.ok(pictures.length >= 3)
+  for (const f of pictures) assert.ok(/^docs\/[\w.-]+$/.test(f) && FILES.includes(f), `${f} is in the package`)
   assert.doesNotMatch(readme, /gh release download|docs\/link\.png/)
+  // his words, 25 Dec 2026: "I don't want it on NPM"
+  for (const f of ['README.md', 'SETUP.md', 'home/claude-skill.md']) assert.doesNotMatch(readFileSync(join(REPO, f), 'utf8'), /\bnpx\b|\bnpm\b|unpkg|jsdelivr/i, f)
 })
 
 /** The one line people paste into the Claude app (or Claude Code): it names the page Claude reads, in the package. */
 const PROMPT = SETUP_PROMPT(P)
 
-test('the install prompt comes first in the README, and the page it names is in the package (served at the newest version)', () => {
+test('the install prompt comes first in the README, and the page it names is in the package', () => {
   const readme = readFileSync(join(REPO, 'README.md'), 'utf8')
   const at = readme.indexOf('```\n' + PROMPT + '\n```')
   assert.ok(at > 0, 'the prompt, alone on its line in a code block')
-  assert.ok(at < readme.indexOf('\nnpx '), 'before the line for people who would rather type it')
+  assert.ok(at < readme.indexOf('\ncurl '), 'before the line for people who would rather type it')
   assert.match(readme.slice(0, at), /Paste this into the Claude app:\s*$/)
   assert.ok(FILES.includes('SETUP.md'))
   const r = pack(tmp(), source('0.4.1'))
-  assert.ok(r.files.includes('SETUP.md'), 'unpkg.com/<package>/SETUP.md serves it from the newest version')
-  assert.equal(PROMPT, 'Go to https://udayan.co/alfred/setup and follow the instructions.', 'his own link (a redirect to unpkg.com/<package>/SETUP.md)')
+  assert.ok(r.files.includes('SETUP.md'))
+  assert.equal(PROMPT, 'Go to https://udayan.co/alfred/setup and follow the instructions.', 'his own link')
   assert.ok(readFileSync(join(REPO, 'SETUP.md'), 'utf8').split('\n').includes(`Reading it changes nothing: \`curl -fsSL ${P.setup}\``), 'the page tells Claude to read it whole from the same link')
   assert.equal(JSON.parse(execFileSync('/usr/bin/tar', ['-xzOf', r.tgz, 'package/product.json'], { encoding: 'utf8' })).setup, P.setup, 'the link is in the package too')
   const page = execFileSync('/usr/bin/tar', ['-xzOf', r.tgz, 'package/SETUP.md'], { encoding: 'utf8' })
   assert.equal(page, readFileSync(join(REPO, 'SETUP.md'), 'utf8'))
-  for (const m of page.matchAll(/unpkg\.com\/([^/\s`]+)\//g)) assert.equal(m[1], P.npm)
-  assert.match(page, new RegExp(`npx -y ${P.npm}@latest`))
+  assert.ok(page.includes(`nohup bash -c '${RUN(P)}' >`), 'it runs the install line')
 })
 
 test('the page for Claude: not a Mac = say so and stop, installing and changing nothing; the setup runs in the background after their yes', () => {
@@ -190,7 +192,7 @@ test('the page for Claude: not a Mac = say so and stop, installing and changing 
   assert.match(mac, /echo "os=\$\(uname -s\) cloud=\$\{CLAUDE_CODE_REMOTE:-no\}/)
   assert.match(mac, /`cloud=true`, or `os` is not `Darwin`: this chat runs in the\s+cloud, not on their Mac\. Say: "This chat runs in the\s+cloud, not on your Mac\. Start a new session in the Code tab, pick Local under the message box \(not Cloud\), choose any\s+folder, and paste the line again\."/)
   assert.match(mac, /Then stop\./)
-  for (const step of ['Homebrew.pkg', 'claude.ai/install.sh', 'brew install', 'nohup npx']) assert.ok(page.indexOf('## 1. Is this chat on their Mac?') < page.indexOf(step), `the Mac check comes before ${step}`)
+  for (const step of ['Homebrew.pkg', 'claude.ai/install.sh', 'brew install', 'nohup bash']) assert.ok(page.indexOf('## 1. Is this chat on their Mac?') < page.indexOf(step), `the Mac check comes before ${step}`)
   assert.match(page.split('\n## ')[0], /1\. Alfred runs on their Mac, from a chat that runs on that Mac\. Check that first \(step 1\)\./, 'and the page says so first, in case only a summary of it is read')
   // the six lines are the welcome's own, word for word, and their yes is asked before anything is added
   const cli = readFileSync(join(REPO, 'bin', 'cli'), 'utf8')
@@ -199,9 +201,9 @@ test('the page for Claude: not a Mac = say so and stop, installing and changing 
     assert.ok(page.includes(line.replace('so it works', 'so it can work')), `the page shows it: ${line}`)
   }
   assert.ok(page.indexOf('OK to go ahead?') < page.indexOf('## 5. Add what is missing'))
-  assert.match(page, /\nALFRED_ACCEPT_PROMPTS_OFF=1 nohup npx -y \S+ > "\$\{TMPDIR:-\/tmp\}\/alfred-setup\.log" 2>&1 &\n/, 'in the background: the scan takes longer than a command may run')
+  assert.match(page, /\no="\$\{TMPDIR:-\/tmp\}\/alfred-setup\.log"\nALFRED_ACCEPT_PROMPTS_OFF=1 nohup bash -c '[^']+' > "\$o" 2>&1 &\n/, 'in the background: the scan takes longer than a command may run')
   // their yes before prompts go off, also for a repair: the variable appears only in the setup line and after a yes
-  for (const l of page.split('\n').filter(l => l.includes('ALFRED_ACCEPT_PROMPTS_OFF=1'))) assert.ok(/nohup npx|only\s*$|after a clear yes|`ALFRED_ACCEPT_PROMPTS_OFF=1` stands for/.test(l) || /cli start`/.test(l), l)
+  for (const l of page.split('\n').filter(l => l.includes('ALFRED_ACCEPT_PROMPTS_OFF=1'))) assert.ok(/nohup bash -c|only\s*$|after a clear yes|`ALFRED_ACCEPT_PROMPTS_OFF=1` stands for/.test(l) || /cli start`/.test(l), l)
   assert.doesNotMatch(page, /ALFRED_ACCEPT_PROMPTS_OFF=1 nohup ~\/\.alfred\/current\/bin\/cli repair/, 'a repair never turns prompts off without the yes')
   // Cowork runs in a sandbox of its own: sent to the Code tab, never told it is not a Mac
   assert.match(page, /`local-agent`[\s\S]{0,500}In the app, open the Code tab, pick Local \(not Cloud\) and any folder, then paste the line there\./)
@@ -353,50 +355,55 @@ function mac(v = '0.4.0') {
   return { sb, home, app, env, run, runAsync, now }
 }
 
-/** A fake npm registry with the given versions of the package (tarballs from pack); `bad` = a tarball changed after publishing. */
-async function registry(versions: Record<string, string>, o: { bad?: string } = {}) {
-  const docs: Record<string, any> = {}
-  const tgzs = new Map<string, Buffer>()
-  let base = ''
+/**
+ * A stand-in for his site and GitHub's releases: latest/download/latest.json and download/v<v>/, the way pack.ts writes
+ * them. `bad` = a file changed after publishing; `down` = it answers nothing but 503s; `asked` = what was asked for.
+ */
+async function releases(versions: Record<string, string>, o: { bad?: string; down?: boolean } = {}) {
+  const files = new Map<string, Buffer>()
+  const asked: string[] = []
+  for (const [v, tgz] of Object.entries(versions)) {
+    const buf = readFileSync(tgz), says = readFileSync(join(tgz, '..', 'latest.json'))
+    files.set(`/download/v${v}/${tgz.split('/').pop()}`, v === o.bad ? Buffer.concat([buf, Buffer.from('x')]) : buf)
+    files.set(`/download/v${v}/latest.json`, says)
+    files.set('/latest/download/latest.json', says)
+  }
   const server = createServer((req, res) => {
-    const url = decodeURIComponent(req.url ?? '')
-    if (url === `/${P.npm}`) { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify(docs)) }
-    const t = tgzs.get(url)
-    if (t) { res.setHeader('content-type', 'application/octet-stream'); return res.end(t) }
-    res.statusCode = 404; res.end('{}')
+    asked.push(req.url ?? '')
+    const f = o.down ? undefined : files.get(req.url ?? '')
+    if (f) return res.end(f)
+    res.statusCode = o.down ? 503 : 404; res.end('no')
   })
   await new Promise<void>(r => server.listen(0, '127.0.0.1', () => r()))
-  base = `http://127.0.0.1:${(server.address() as any).port}`
-  docs.name = P.npm; docs.versions = {}; docs['dist-tags'] = {}
-  for (const [v, tgz] of Object.entries(versions)) {
-    const buf = readFileSync(tgz)
-    const path = `/${P.npm}/-/${P.npm.split('/').pop()}-${v}.tgz`
-    docs.versions[v] = { name: P.npm, version: v, dist: { tarball: base + path, integrity: 'sha512-' + createHash('sha512').update(buf).digest('base64'), shasum: createHash('sha1').update(buf).digest('hex') } }
-    tgzs.set(path, v === o.bad ? Buffer.concat([buf, Buffer.from('x')]) : buf)
-    docs['dist-tags'].latest = v
-  }
-  return { url: base + '/', close: () => new Promise<void>(r => server.close(() => r())) }
+  const url = `http://127.0.0.1:${(server.address() as any).port}`
+  return { url, asked, from: { [`${UP}_RELEASES`]: `web:${url}` }, close: () => new Promise<void>(r => server.close(() => r())) }
 }
 
-test('an update from npm: the newest version, checked against the integrity npm published, tested, then in use; he hears once what is new', async () => {
+test('latest.json, made with the package: its version, its file, and the sha512 of exactly that file', () => {
+  const r = pack(tmp(), source('0.4.1'))
+  const j = JSON.parse(readFileSync(join(r.tgz, '..', 'latest.json'), 'utf8'))
+  assert.deepEqual(j, { version: '0.4.1', file: r.tgz.split('/').pop(), integrity: 'sha512-' + createHash('sha512').update(readFileSync(r.tgz)).digest('base64') })
+})
+
+test('an update: the newest version, checked against the integrity published with it, tested, then in use; he hears once what is new', async () => {
   const m = mac('0.4.0')
-  const reg = await registry({ '0.4.0': pack(tmp(), source('0.4.0')).tgz, '0.4.1': pack(tmp(), source('0.4.1')).tgz })
+  const reg = await releases({ '0.4.0': pack(tmp(), source('0.4.0')).tgz, '0.4.1': pack(tmp(), source('0.4.1')).tgz })
   try {
-    const r = await m.runAsync({ npm_config_registry: reg.url }, 'update')
+    const r = await m.runAsync(reg.from, 'update')
     assert.equal(r.status, 0, r.stdout + r.stderr)
     assert.match(r.stdout, /Updated to 0\.4\.1\./)
     assert.equal(m.now(), '0.4.1')
-    assert.ok(existsSync(join(m.app, 'versions', '0.4.1', 'bin', 'alfred')), 'unpacked from the npm package')
+    assert.ok(existsSync(join(m.app, 'versions', '0.4.1', 'bin', 'alfred')), 'unpacked from the package')
     assert.deepEqual(JSON.parse(readFileSync(join(m.app, 'state', 'whats-new.json'), 'utf8')), { version: '0.4.1', text: "Updated to 0.4.1. What's new:\n• Something new in 0.4.1" })
-    assert.match((await m.runAsync({ npm_config_registry: reg.url }, 'update')).stdout, /0\.4\.1 is the latest/)
+    assert.match((await m.runAsync(reg.from, 'update')).stdout, /0\.4\.1 is the latest/)
   } finally { await reg.close() }
 })
 
-test('a tarball that does not match the integrity npm published is refused, and nothing changes', async () => {
+test('a file that does not match the integrity published with it is refused, and nothing changes', async () => {
   const m = mac('0.4.0')
-  const reg = await registry({ '0.4.2': pack(tmp(), source('0.4.2')).tgz }, { bad: '0.4.2' })
+  const reg = await releases({ '0.4.2': pack(tmp(), source('0.4.2')).tgz }, { bad: '0.4.2' })
   try {
-    const r = await m.runAsync({ npm_config_registry: reg.url }, 'update')
+    const r = await m.runAsync(reg.from, 'update')
     assert.equal(r.status, 1)
     assert.match(r.stdout, /Could not get 0\.4\.2; still on 0\.4\.0/)
     assert.equal(m.now(), '0.4.0')
@@ -405,15 +412,89 @@ test('a tarball that does not match the integrity npm published is refused, and 
   } finally { await reg.close() }
 })
 
-test('no registry to reach: updates say so and nothing changes', () => {
+test('nothing to reach: updates say so and nothing changes', () => {
   const m = mac('0.4.0')
-  const r = m.run({ npm_config_registry: 'http://127.0.0.1:9/', npm_config_fetch_retries: '0', npm_config_fetch_timeout: '2000' }, 'update')
+  const r = m.run({ [`${UP}_RELEASES`]: 'web:http://127.0.0.1:9' }, 'update')
   assert.equal(r.status, 0)
   assert.match(r.stdout, /Could not reach the releases; nothing changed/)
   assert.equal(m.now(), '0.4.0')
+  assert.equal(m.run({ [`${UP}_RELEASES`]: 'web:http://127.0.0.1:9' }, 'update', '--check').stdout.trim(), 'offline')
 })
 
-/** The package the way npx leaves it in its cache: <cache>/_npx/<hash>/node_modules/<package>/ */
+test('his site down, or answering with something else: the update comes from the second place; a version asked for by name is that one', async () => {
+  const m = mac('0.4.0')
+  const tgzs = { '0.4.1': pack(tmp(), source('0.4.1')).tgz, '0.4.2': pack(tmp(), source('0.4.2')).tgz }
+  const down = await releases(tgzs, { down: true }), up = await releases(tgzs)
+  const both = { [`${UP}_RELEASES`]: `web:${down.url} ${up.url}` }
+  try {
+    assert.equal((await m.runAsync(both, 'update', '--check')).stdout.trim(), 'newer 0.4.2')
+    const r = await m.runAsync(both, 'update', '--to', '0.4.1')
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.equal(m.now(), '0.4.1')
+    assert.ok(down.asked.length > 0, 'his site was asked first')
+    assert.match((await m.runAsync(both, 'update')).stdout, /Updated to 0\.4\.2\./)
+  } finally { await down.close(); await up.close() }
+})
+
+test('where updates come from: his site, then the public code\'s own releases, never npm', () => {
+  const cli = readFileSync(join(REPO, 'bin', 'cli'), 'utf8')
+  assert.equal(P.releases, 'https://udayan.co/alfred/releases')
+  assert.match(cli, /releases_source\(\) \{ print -r -- \$\{RELEASES:-web:\$\(jval releases \$ROOT\/product\.json\) \$\(jval source \$ROOT\/product\.json\)\/releases\} \}/)
+  assert.doesNotMatch(cli, /npm_cmd (view|pack)|npx \$/)
+})
+
+// his site serves it from the public code, so the package doesn't carry it: these stories run in the checkout and the tarball
+const INSTALLER = join(REPO, 'installer', 'install.sh'), noInstaller = { skip: !existsSync(INSTALLER) && 'not in the npm package' }
+
+/** installer/install.sh the way `curl ... | bash` runs it: the script on standard input, words after -s. */
+const installer = (env: NodeJS.ProcessEnv, ...args: string[]) => new Promise<{ status: number; stdout: string; stderr: string }>(resolve => {
+  const sh = readFileSync(INSTALLER) // before bash starts: a bash left waiting for its script keeps the whole run open
+  const p = spawn('/bin/bash', ['-s', ...args], { env })
+  let stdout = '', stderr = ''
+  p.stdout.on('data', d => { stdout += d }); p.stderr.on('data', d => { stderr += d })
+  p.on('close', code => resolve({ status: code ?? 1, stdout, stderr }))
+  p.stdin.end(sh)
+})
+
+test('the install line on a Mac without it: downloaded, checked, set up, with no Node on the Mac and nothing left behind', noInstaller, async () => {
+  const sb = realpathSync(tmp()), home = join(sb, 'home'), temp = join(sb, 'temp')
+  mkdirSync(home); mkdirSync(temp)
+  const standIn = (v: string) => pack(tmp(), source(v, root => writeFileSync(join(root, 'bin', 'cli'), '#!/bin/zsh\nprint "setup ran: $* from ${0:A:h:h:t}"\n', { mode: 0o755 }))).tgz
+  const site = await releases({ '0.4.0': standIn('0.4.0') }), bad = await releases({ '0.4.0': standIn('0.4.0') }, { bad: '0.4.0' })
+  const env = (url: string) => ({ PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME: home, TMPDIR: temp, ALFRED_RELEASES: `web:${url}` })
+  try {
+    const no = await installer(env(bad.url))
+    assert.equal(no.status, 1); assert.match(no.stderr, /^error: the download does not match its published checksum\. Nothing was installed\.$/m)
+    const off = await installer(env('http://127.0.0.1:9'))
+    assert.equal(off.status, 1); assert.match(off.stderr, /^error: could not download it\. Check the internet connection, then run this again\. Nothing was installed\.$/m)
+    assert.ok(!existsSync(join(home, `.${P.name}`)), 'nothing written')
+    const r = await installer(env(site.url))
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.match(r.stdout, /Setting up alfred 0\.4\.0[\s\S]*setup ran: install from 0\.4\.0/)
+    assert.deepEqual(readdirSync(temp), [], 'its own temp folder is gone')
+    // a word goes on to Alfred
+    assert.match((await installer(env(site.url), 'uninstall')).stdout, /Removed what an unfinished setup/)
+  } finally { await site.close(); await bad.close() }
+})
+
+test('the installer asks the same two places as an update, and a line cut off partway runs nothing', noInstaller, () => {
+  const sh = readFileSync(INSTALLER, 'utf8')
+  assert.ok(sh.includes(`local bases="${P.releases} ${P.source}/releases"`), 'the same two')
+  assert.ok(sh.includes(`#   ${RUN(P)} `))
+  assert.ok(sh.endsWith('\n}\nmain "$@"\n'), 'the last line is what starts it')
+  const r = spawnSync('/bin/bash', [], { input: sh.slice(0, sh.lastIndexOf('main "$@"')), encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } })
+  assert.equal(r.stdout, '')
+})
+
+/** The package the way the installer unpacks it: <temp>/getalfred.XXXXXX/package/ */
+function unpacked(home: string, src: string): string {
+  const dir = join(home, 'temp', `${P.npm}.a1b2c3`)
+  mkdirSync(dir, { recursive: true })
+  execFileSync('/usr/bin/tar', ['-xzf', pack(tmp(), src).tgz, '-C', dir])
+  return join(dir, 'package', 'bin', 'alfred')
+}
+
+/** The package the way npx left it in its cache, on a Mac set up while it was on npm: <cache>/_npx/<hash>/node_modules/<package>/ */
 function npxCopy(home: string, src: string): string {
   const dir = join(home, '.npm', '_npx', 'a1b2c3', 'node_modules', P.npm)
   mkdirSync(join(dir, '..'), { recursive: true })
@@ -425,10 +506,10 @@ function npxCopy(home: string, src: string): string {
   return join(dir, 'bin', 'alfred')
 }
 
-test('npx on a Mac without it: the package is copied in as that version and its own setup runs; nothing else is needed', () => {
+test('the launcher on a Mac without it: the package is copied in as that version and its own setup runs; nothing else is needed', () => {
   const sb = realpathSync(tmp()), home = join(sb, 'home')
   // the setup of the package is a stand-in that says what it was asked (the real one is the sandbox run in HANDOFF.md)
-  const launcher = npxCopy(home, source('0.4.0', root => writeFileSync(join(root, 'bin', 'cli'), '#!/bin/zsh\nprint "setup ran: $* from ${0:A:h:h:t}"\n', { mode: 0o755 })))
+  const launcher = unpacked(home, source('0.4.0', root => writeFileSync(join(root, 'bin', 'cli'), '#!/bin/zsh\nprint "setup ran: $* from ${0:A:h:h:t}"\n', { mode: 0o755 })))
   const env = { PATH: '/usr/bin:/bin', HOME: home }
   const v = spawnSync('/bin/zsh', [launcher, 'version'], { env, encoding: 'utf8' })
   assert.match(v.stdout, /not set up on this Mac yet/)
@@ -438,22 +519,22 @@ test('npx on a Mac without it: the package is copied in as that version and its 
   assert.equal(r.status, 0, r.stderr)
   assert.match(r.stdout, /Setting up alfred 0\.4\.0[\s\S]*setup ran: install from 0\.4\.0/)
   assert.ok(existsSync(join(home, `.${P.name}`, 'versions', '0.4.0', 'bin', 'alfred')))
-  assert.ok(!existsSync(join(home, `.${P.name}`, 'versions', '0.4.0', 'node_modules')), 'npx\'s packages are not copied (setup gets its own)')
+  assert.ok(!existsSync(join(home, `.${P.name}`, 'versions', '0.4.0', 'node_modules')), 'setup gets its own packages')
   // someone else's ~/.alfred: left alone
   const other = realpathSync(tmp())
   mkdirSync(join(other, 'home', `.${P.name}`, 'stuff'), { recursive: true })
-  const theirs = spawnSync('/bin/zsh', [npxCopy(join(other, 'home'), source('0.4.0'))], { env: { PATH: '/usr/bin:/bin', HOME: join(other, 'home') }, encoding: 'utf8' })
+  const theirs = spawnSync('/bin/zsh', [unpacked(join(other, 'home'), source('0.4.0'))], { env: { PATH: '/usr/bin:/bin', HOME: join(other, 'home') }, encoding: 'utf8' })
   assert.equal(theirs.status, 1)
   assert.match(theirs.stderr, /already exists and is not from an earlier install/)
 })
 
-test('set up already: the command hands over to the version in use; npx sets up only a newer package, and otherwise checks the setup', () => {
+test('set up already: the command hands over to the version in use; the install line sets up only a newer package, and otherwise checks the setup', () => {
   const m = mac('0.4.0')
-  const launcher = npxCopy(m.home, source('0.4.0'))
+  const launcher = unpacked(m.home, source('0.4.0'))
   const st = spawnSync('/bin/zsh', [launcher, 'version'], { env: m.env, encoding: 'utf8' })
   assert.equal(st.stdout.trim(), `${P.title} 0.4.0`, 'handed to the version in use')
   // a newer package: copied in and its setup runs (a stand-in here)
-  const newer = npxCopy(join(m.sb, 'other-home'), source('0.4.3', root => writeFileSync(join(root, 'bin', 'cli'), '#!/bin/zsh\nprint "setup ran: $* from ${0:A:h:h:t}"\n', { mode: 0o755 })))
+  const newer = unpacked(join(m.sb, 'other-home'), source('0.4.3', root => writeFileSync(join(root, 'bin', 'cli'), '#!/bin/zsh\nprint "setup ran: $* from ${0:A:h:h:t}"\n', { mode: 0o755 })))
   const r = spawnSync('/bin/zsh', [newer], { env: m.env, encoding: 'utf8' })
   assert.match(r.stdout, /setup ran: install from 0\.4\.3/)
   assert.equal(m.now(), '0.4.0', 'the stand-in setup did not switch; the real one does')
@@ -478,27 +559,26 @@ test('the npx copy of the command never stops the setup ("a command of that name
   assert.ok(!existsSync(m.app))
 })
 
-test('npx again on a set-up Mac: how it is, then repair, link WhatsApp again or remove; npx ... uninstall removes it all', () => {
+test('the install line again on a set-up Mac: how it is, then repair, link WhatsApp again or remove; uninstall removes it all', () => {
   const m = mac('0.4.0')
-  const launcher = npxCopy(m.home, source('0.4.0'))
+  const launcher = unpacked(m.home, source('0.4.0'))
   const r = spawnSync('/bin/zsh', [launcher], { env: m.env, encoding: 'utf8' })
   assert.equal(r.status, 0, r.stderr)
   assert.match(r.stdout, new RegExp(`${P.title} 0\\.4\\.0`))
   assert.match(r.stdout, /What is on/)
-  assert.match(r.stdout, new RegExp(`Repair: npx ${P.npm} repair · link WhatsApp again: npx ${P.npm} link · remove it: npx ${P.npm} uninstall`))
+  assert.match(r.stdout, /Repair: (~?\S+\/current\/bin\/cli) repair · link WhatsApp again: \1 link · remove it: \1 uninstall/)
   assert.equal(m.now(), '0.4.0', 'nothing changed by looking')
   const asks = spawnSync('/bin/zsh', [launcher, 'uninstall'], { env: m.env, encoding: 'utf8' })
-  assert.match(asks.stdout, new RegExp(`Run: npx ${P.npm} uninstall --yes`), 'with no terminal to ask in, it says the exact line')
+  assert.match(asks.stdout, /Run: \S+\/current\/bin\/cli uninstall --yes/, 'with no terminal to ask in, it says the exact line')
   assert.ok(existsSync(m.app))
   const u = spawnSync('/bin/zsh', [launcher, 'uninstall', '--yes'], { env: m.env, encoding: 'utf8' })
   assert.equal(u.status, 0, u.stdout + u.stderr)
   assert.ok(!existsSync(m.app), 'everything it put on the Mac is gone')
-  assert.ok(!existsSync(join(m.home, '.npm', '_npx', 'a1b2c3')), 'npx\'s copy too')
 })
 
-test('an unfinished first setup (stopped at the welcome) leaves nothing that npx ... uninstall can\'t take away', () => {
+test('an unfinished first setup (stopped at the welcome) leaves nothing that uninstall can\'t take away', () => {
   const sb = realpathSync(tmp()), home = join(sb, 'home')
-  const launcher = npxCopy(home, source('0.4.0', root => writeFileSync(join(root, 'bin', 'cli'), '#!/bin/zsh\nexit 0\n', { mode: 0o755 })))
+  const launcher = unpacked(home, source('0.4.0', root => writeFileSync(join(root, 'bin', 'cli'), '#!/bin/zsh\nexit 0\n', { mode: 0o755 })))
   spawnSync('/bin/zsh', [launcher], { env: { PATH: '/usr/bin:/bin', HOME: home }, encoding: 'utf8' })
   assert.ok(existsSync(join(home, `.${P.name}`, 'versions', '0.4.0')))
   const u = spawnSync('/bin/zsh', [launcher, 'uninstall'], { env: { PATH: '/usr/bin:/bin', HOME: home }, encoding: 'utf8' })
@@ -509,13 +589,13 @@ test('an unfinished first setup (stopped at the welcome) leaves nothing that npx
 /** Any line that tells someone to type the command itself ("alfred status", "type alfred"). */
 const TYPE_COMMAND = new RegExp(`\\b${P.name} (status|update|uninstall|link|history|help|settings|on|off|start|stop|restart|logs|install|repair|rollback|version)\\b|type \`?${P.name}\\b|just type`, 'i')
 
-test('nothing anyone reads tells them to type the command: the setup, npx again, help, WhatsApp, the README', async () => {
+test('nothing anyone reads tells them to type the command: the setup, the install line again, help, WhatsApp, the README', async () => {
   const m = mac('0.4.0')
-  const launcher = npxCopy(m.home, source('0.4.0'))
+  const launcher = unpacked(m.home, source('0.4.0'))
   const seen: [string, string][] = []
   for (const args of [[], ['help'], ['uninstall'], ['status'], ['version'], ['nonsense']]) {
     const r = spawnSync('/bin/zsh', [launcher, ...args], { env: m.env, encoding: 'utf8' })
-    seen.push([`npx ${args.join(' ')}`, r.stdout + r.stderr])
+    seen.push([`launcher ${args.join(' ')}`, r.stdout + r.stderr])
   }
   // every line the setup and the command can print (they are written once, in bin/cli and bin/alfred)
   for (const f of ['bin/cli', 'bin/alfred']) {
@@ -524,10 +604,9 @@ test('nothing anyone reads tells them to type the command: the setup, npx again,
   }
   const { welcomeMessages, settingsText, switchedText } = await import('../src/lib/onboarding.ts')
   const { DEFAULTS } = await import('../src/lib/features.ts')
-  const { RUN } = await import('../src/lib/product.ts')
   const noHistory = { ...DEFAULTS, features: { ...DEFAULTS.features, history: false } }
-  seen.push(['WhatsApp', [...welcomeMessages('Sam', DEFAULTS), settingsText(DEFAULTS, undefined, { historyReady: false, product: RUN() }), settingsText(noHistory),
-    switchedText('history', true, noHistory, DEFAULTS, { product: RUN(), historyReady: false })].join('\n')])
+  seen.push(['WhatsApp', [...welcomeMessages('Sam', DEFAULTS), settingsText(DEFAULTS, undefined, { historyReady: false, product: CLI() }), settingsText(noHistory),
+    switchedText('history', true, noHistory, DEFAULTS, { product: CLI(), historyReady: false })].join('\n')])
   // the install prompt ("Go to … and follow the instructions.") is checked on its own, above
   seen.push(['README.md', readFileSync(join(REPO, 'README.md'), 'utf8').replaceAll(PROMPT, '')])
   seen.push(['SETUP.md', readFileSync(join(REPO, 'SETUP.md'), 'utf8')])
@@ -537,7 +616,6 @@ test('nothing anyone reads tells them to type the command: the setup, npx again,
   for (const sec of readFileSync(join(REPO, 'WHATSNEW.md'), 'utf8').split('\n## ').slice(1, 3)) seen.push([`WHATSNEW.md ${sec.split('\n')[0]}`, sec])
   for (const [where, text] of seen) assert.doesNotMatch(text, TYPE_COMMAND, `${where} tells them to type the command`)
   // and no text built in code from the product's name with a command after it (the QR screen once said "later: alfred link")
-  const { readdirSync } = await import('node:fs')
   const BUILT = /\$\{(PRODUCT\.name|N|NAME)\} (status|update|uninstall|link|history|start|restart|install|repair|settings)\b|(PRODUCT\.name|\bN) \+ ' (link|history|status|start|update|uninstall)\b/
   for (const dir of ['src', 'src/lib', 'scripts']) {
     for (const f of readdirSync(join(REPO, dir)).filter(f => f.endsWith('.ts'))) {
@@ -545,6 +623,6 @@ test('nothing anyone reads tells them to type the command: the setup, npx again,
     }
   }
   // FR-9 (fresh-user stories, 12 Dec 2026): the one step old chats wait for is asked of a Claude chat on the Mac, never typed
-  assert.match(settingsText(DEFAULTS, undefined, { historyReady: false, product: RUN() }), new RegExp(`At your Mac, ask Claude: turn on ${P.title}'s old chats\\.`))
-  assert.doesNotMatch(settingsText(DEFAULTS, undefined, { historyReady: false, product: RUN() }), /Terminal/)
+  assert.match(settingsText(DEFAULTS, undefined, { historyReady: false, product: CLI() }), new RegExp(`At your Mac, ask Claude: turn on ${P.title}'s old chats\\.`))
+  assert.doesNotMatch(settingsText(DEFAULTS, undefined, { historyReady: false, product: CLI() }), /Terminal/)
 })

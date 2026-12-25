@@ -13,7 +13,7 @@
 // Nothing here is fixed to one person: paths come from where the kit was unzipped and from $HOME;
 // programs from `command -v`; launchd labels are local.<product name>.* unless changed.
 
-import { PRODUCT, RUN } from '../src/lib/product.ts'
+import { CLI, PRODUCT } from '../src/lib/product.ts'
 import { denyEntries } from '../src/lib/apps.ts'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -149,7 +149,7 @@ const quote = (v: string) => `"${v.replace(/(["\\$`])/g, '\\$1')}"`
 
 export function renderConfig(c: KitConfig): string {
   return [
-    `# Made by setup for this Mac. Change a value, then run: ${RUN()} restart`,
+    `# Made by setup for this Mac. Change a value, then run: ${CLI()} restart`,
     ...KEYS.map(k => `${k}=${quote(c[k] ?? '')}`),
     '',
   ].join('\n')

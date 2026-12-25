@@ -2,7 +2,7 @@
 // from `claude setup-token` if one is saved, otherwise his normal Claude Code login. Proves the account
 // works before anything is switched on. Prints the time, the emoji and the line; never a token.
 //   node scripts/try-talker.ts ["message"]
-import { PRODUCT, RUN } from '../src/lib/product.ts'
+import { CLI, PRODUCT } from '../src/lib/product.ts'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -26,7 +26,7 @@ if (!out) {
   if (said) console.log(`    Claude Code says: ${said.replace(/sk-ant-[A-Za-z0-9_-]+/g, '[token]').slice(0, 300)}`)
   if (said && /organization has disabled/i.test(said)) console.log('    This account belongs to an organization that does not allow Claude Code on its plan: use a personal Pro/Max account (claude setup-token while signed in to it), or ask the organization\'s admin.')
   console.log(auth.source === 'token file'
-    ? `    The saved token may be wrong or expired: run claude setup-token again, then ${RUN()} again.`
+    ? `    The saved token may be wrong or expired: run claude setup-token again, then ${CLI()} repair.`
     : '    Is Claude Code signed in? Open Terminal, run claude, and sign in if it asks (a paid plan is needed).')
   process.exit(1)
 }

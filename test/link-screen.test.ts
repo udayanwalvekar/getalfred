@@ -107,7 +107,7 @@ test('no code from WhatsApp: the page says it is getting one, then that none has
     const heads = r.pages.map(p => /<h1>(.*?)<\/h1>/.exec(p)?.[1])
     assert.deepEqual(heads.filter((h, i) => h !== heads[i - 1]), ['Getting a code from WhatsApp…', 'No code from WhatsApp yet', 'WhatsApp sent no code'], why)
     assert.ok(r.pages.slice(1).filter(p => /No code|sent no code/.test(p)).every(p => p.includes(CHECK) && KEEPS_UP.test(p)), 'what to check; and it keeps refreshing, so a new link shows its code there')
-    assert.match(r.pages.at(-1)!, /Then ask Claude to link WhatsApp again, or run npx getalfred link in Terminal\. The code shows here\./)
+    assert.match(r.pages.at(-1)!, /Then ask Claude to link WhatsApp again, or run ~\/\.alfred\/current\/bin\/cli link in Terminal\. The code shows here\./)
     assert.match(r.out, /^PAIR_PAGE .*\nNO_CODE_YET\nNO_CODE\n$/, 'for bin/cli, which waits on these')
     assert.equal(await reports(state), 'whatsapp NEVER_LINKED_NO_CODE', 'before: NEVER_LINKED, the same as a code nobody scanned')
   }
@@ -182,7 +182,7 @@ function setupScript(state: string, fancy: boolean): string {
   const last = /^  # 7\. What to do now\n(  finish_screen.*\n)/m.exec(cli)?.[1]
   const check = /^NO_CODE_CHECK=.*$/m.exec(cli)?.[0] ?? ''
   assert.ok(step && last)
-  return `RUN='npx getalfred' TITLE=Alfred NAME=alfred FANCY=${fancy ? 1 : 0} DOMAIN=gui/0 LABEL_PREFIX=test.alfred STANDIN_VAR=NO_BROWSER NO_BROWSER=1 DONE=()\n` +
+  return `RUN='curl -fsSL https://udayan.co/alfred/install | bash' ME='~/.alfred/current/bin/cli' TITLE=Alfred NAME=alfred FANCY=${fancy ? 1 : 0} DOMAIN=gui/0 LABEL_PREFIX=test.alfred STANDIN_VAR=NO_BROWSER NO_BROWSER=1 DONE=()\n` +
     `NODE=${shq(process.execPath)} STATE=${shq(state)} APP=${shq(app)} LOG=${shq(join(app, 'log'))} CONF=/dev/null\nLINK_WHY=\n` +
     `wa_linked() { return 1 }\nlaunchctl() { : }\ngone() { : }\nload_conf() { : }\nload_service() { : }\nsetup_report() { print -r -- $1 >> ${shq(join(app, 'report'))} }\n` +
     `clear_screen() { (( FANCY )) && print -n "\\e[2J\\e[H" }\nrule() { : }\nhooked() { return 1 }\nskilled() { return 1 }\nsetup_asks() { : }\nsay() { print -r -- "$*" }\n` +
@@ -199,15 +199,15 @@ test('in Terminal: never an empty screen; no code is said while it waits, and th
   const seen = screens(r.out)
   assert.match(seen[0]!, /^  Link WhatsApp\n\n  Getting a code from WhatsApp…\n/, 'before: nothing at all until a code came')
   assert.match(seen[1]!, /^  Link WhatsApp\n\n  No code from WhatsApp yet\. Still trying…\n/)
-  assert.ok(seen[1]!.includes(CHECK) && seen[1]!.includes('(Ctrl-C to skip; later: npx getalfred link)'))
+  assert.ok(seen[1]!.includes(CHECK) && seen[1]!.includes('(Ctrl-C to skip; later: ~/.alfred/current/bin/cli link)'))
   const last = flat(seen.at(-1)!)
-  assert.ok(last.includes(`Almost there. WhatsApp sent no code to scan, so Alfred can't answer you. ${CHECK} Then run npx getalfred link and scan the code.`), last)
-  assert.doesNotMatch(last, /When you have your phone|You're set up|Say hi/, 'before: "When you have your phone, run npx getalfred link and scan the code"')
-  assert.match(seen.at(-2)!, /WhatsApp not linked: it sent no code \(npx getalfred link tries again\)/)
+  assert.ok(last.includes(`Almost there. WhatsApp sent no code to scan, so Alfred can't answer you. ${CHECK} Then run ~/.alfred/current/bin/cli link and scan the code.`), last)
+  assert.doesNotMatch(last, /When you have your phone|You're set up|Say hi/, 'before: "When you have your phone, run ~\/\.alfred\/current\/bin\/cli link and scan the code"')
+  assert.match(seen.at(-2)!, /WhatsApp not linked: it sent no code \(~\/\.alfred\/current\/bin\/cli link tries again\)/)
   assert.deepEqual(seen.flatMap(s => s.split('\n')).filter(l => l.length > 80 && !/^(ok|skipped):/.test(l)), [], 'each line fits an 80-column window')
   // `link`, the same
   const again = onTerminal(`${setupScript(state, true)}cmd_link\n`, env(state, whatsApp([405])))
-  assert.ok(flat(screens(again.out).at(-1)!).includes(`note: WhatsApp is not linked: it sent no code to scan ${CHECK} Then: npx getalfred link`), again.out)
+  assert.ok(flat(screens(again.out).at(-1)!).includes(`note: WhatsApp is not linked: it sent no code to scan ${CHECK} Then: ~/.alfred/current/bin/cli link`), again.out)
 })
 
 test('in Terminal: a code that comes replaces the waiting screen; a dead one leaves it; Ctrl-C and a link turned down each end on their own words', () => {
@@ -217,19 +217,19 @@ test('in Terminal: a code that comes replaces the waiting screen; a dead one lea
   let r = onTerminal(`${setupScript(state, true)}setup\n`, env(state, whatsApp(['code', 408], ['code']), wait), { after: /Waiting for the scan[\s\S]*Getting a code[\s\S]*Waiting for the scan/, press: '\x03' })
   let seen = screens(r.out)
   assert.deepEqual(seen.slice(0, 4).map(s => (/Point it at this code/.test(s) ? 'code' : /Getting a code/.test(s) ? 'getting one' : s)), ['getting one', 'code', 'getting one', 'code'])
-  assert.match(flat(seen.at(-1)!), /Almost there\. WhatsApp isn't linked yet, so Alfred can't answer you\. When you have your phone, run npx getalfred link and scan the code\./, 'a code was there: as before')
+  assert.match(flat(seen.at(-1)!), /Almost there\. WhatsApp isn't linked yet, so Alfred can't answer you\. When you have your phone, run this and scan the code: ~\/\.alfred\/current\/bin\/cli link/, 'a code was there: as before')
   // scanned, turned down, scanned again, turned down
   state = tmp()
   r = onTerminal(`${setupScript(state, true)}setup\n`, env(state, whatsApp(['code', 'scan', 515], [401], ['code', 'scan', 515], [401]), wait))
   seen = screens(r.out)
   assert.ok(seen.some(s => s.includes('Scanned. Finishing the link with WhatsApp…')))
-  assert.match(flat(seen.at(-1)!), /Almost there\. WhatsApp turned the link down, so Alfred can't answer you\. Run npx getalfred link and scan the new code\./)
+  assert.match(flat(seen.at(-1)!), /Almost there\. WhatsApp turned the link down, so Alfred can't answer you\. Run ~\/\.alfred\/current\/bin\/cli link and scan the new code\./)
 })
 
 test('set up from the Claude app: the log says none has come yet, and ends on what really happened, with "Done" still its first word', () => {
   for (const [wa, last, link] of [
     [whatsApp([405]), `Done, except WhatsApp isn't linked: it sent no code to scan, so Alfred can't answer. ${CHECK} Then ask Claude to link Alfred's WhatsApp.`, 'note: WhatsApp is not linked: it sent no code to scan'],
-    [whatsApp(['code', 'scan', 515], [401], ['code', 'scan', 515], [401]), "Done, except WhatsApp isn't linked: it turned the link down, so Alfred can't answer. Ask Claude to link Alfred's WhatsApp: that shows a new code.", 'note: WhatsApp is not linked: it turned the link down (npx getalfred link shows a new code)'],
+    [whatsApp(['code', 'scan', 515], [401], ['code', 'scan', 515], [401]), "Done, except WhatsApp isn't linked: it turned the link down, so Alfred can't answer. Ask Claude to link Alfred's WhatsApp: that shows a new code.", 'note: WhatsApp is not linked: it turned the link down (~/.alfred/current/bin/cli link shows a new code)'],
   ] as const) {
     const run = (what: string) => { const state = tmp(); return spawnSync('/bin/zsh', ['-c', `${setupScript(state, false)}${what}\n`], { env: env(state, wa), encoding: 'utf8', timeout: 60_000 }).stdout }
     const log = run('setup')

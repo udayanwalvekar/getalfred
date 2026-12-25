@@ -191,7 +191,7 @@ test('4: SETUP.md: the questions come one at a time, in order, and are never "op
   // and the setup's last line names the questions still to ask (no terminal: the chat reads it in step 7)
   assert.match(cli, /setup_asks\(\) \{[\s\S]*Next, for the chat setting this up \(SETUP\.md steps 8 to 10\): ask each, one question at a time/)
   const fin = cli.slice(cli.indexOf('finish_screen() {'), cli.indexOf('\n}\n', cli.indexOf('finish_screen() {')))
-  assert.match(fin, /say "To see how it is, link WhatsApp again or remove it: \$RUN"\n    \[\[ -n \$next \]\] && say "\$next"\n    return 0/, 'last, so the chat\'s tail of the log shows it')
+  assert.match(fin, /say "To see how it is, link WhatsApp again or remove it: \$ME again"\n    \[\[ -n \$next \]\] && say "\$next"\n    return 0/, 'last, so the chat\'s tail of the log shows it')
 })
 
 // ---------------------------------------------------------------------------------------------------- the stand-in itself

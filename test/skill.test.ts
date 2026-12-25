@@ -186,6 +186,11 @@ test('a skill of theirs called the same is never touched: ours goes under the se
   assert.equal(readFileSync(m.skill(FIRST), 'utf8'), theirs, 'theirs, byte for byte')
   assert.ok(isOurSkill(join(m.claude, 'skills', SECOND)), 'ours under the second name')
   assert.match(readFileSync(m.skill(SECOND), 'utf8'), new RegExp(`^---\\nname: ${SECOND}\\n`))
+  // a file written while Alfred was on npm (up to 0.12.0) is ours too: an update replaces it, never adds a second skill
+  mkdirSync(join(m.claude, 'skills', 'old'), { recursive: true })
+  writeFileSync(join(m.claude, 'skills', 'old', 'SKILL.md'), `<!-- ${P.title} wrote this file. Every update of ${P.title} replaces it, and \`npx ${P.npm} uninstall\` removes it. -->\n`)
+  assert.ok(isOurSkill(join(m.claude, 'skills', 'old')))
+  rmSync(join(m.claude, 'skills', 'old'), { recursive: true })
   // their own file beside SKILL.md makes a folder theirs even with our marker in it
   mkdirSync(join(m.claude, 'skills', 'x'), { recursive: true })
   writeFileSync(join(m.claude, 'skills', 'x', 'SKILL.md'), marker(P)); writeFileSync(join(m.claude, 'skills', 'x', 'notes.md'), 'mine')

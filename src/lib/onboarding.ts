@@ -5,7 +5,7 @@
 
 import { CHAT_LABELS, type Feature, type KitSettings, NEEDS, isOn, needsAll } from './features.ts'
 import { TALK } from './talk-budget.ts'
-import { PRODUCT } from './product.ts'
+import { CLI, PRODUCT } from './product.ts'
 import { ALWAYS_LINE } from './gap-reports.ts'
 
 /** "Sam Rivera" -> "Sam"; anything that is not a plain name -> null (then: "Hi!"). */
@@ -113,7 +113,7 @@ export function labelOf(f: Feature): string {
 /** What "turn on EA mode" leads to: the part is ready; EA mode itself starts on his "EA mode for N hours". */
 export const EA_START = "Say 'EA mode for 3 hours' to start it."
 
-export function switchedText(f: Feature, on: boolean, before: KitSettings, after: KitSettings, o: { product: string; historyReady?: boolean; whatsappApp?: boolean; blocked?: Partial<Record<Feature, string>> } = { product: 'npx getalfred' }): string {
+export function switchedText(f: Feature, on: boolean, before: KitSettings, after: KitSettings, o: { product: string; historyReady?: boolean; whatsappApp?: boolean; blocked?: Partial<Record<Feature, string>> } = { product: CLI() }): string {
   const name = labelOf(f)
   // on, but it can't work on this Mac: said with the one thing that would make it work (fresh-Mac run B)
   if (on && isOn(after, f) && o.blocked?.[f]) return `${name} is on. ${o.blocked[f]}`

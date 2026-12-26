@@ -427,6 +427,7 @@ test('[12] an answer he has already dealt with at his Mac never comes (his words
     await a.look()
     web.finishes('OLD: the signup page is fixed.\n\nShould I do the login page too?'); docs.finishes('NEW: the setup page is rewritten.\n\nIt is half as long.')
     await a.look()
+    await tick(5) // he answers after it spoke
     web.asks('yes do it'); web.status('busy') // he read it there and answered it there
     a.says("I'm on my phone")
     await until(() => a.phone().some(t => /come here until/.test(t)))
@@ -746,6 +747,7 @@ test('[27] two chats with one name, and one of them renamed while he was away: e
     await a.look()
     one.finishes('ONE is finished.\n\nFrom the web folder.'); two.finishes('TWO is finished.\n\nFrom the shop folder.')
     await a.look()
+    await tick(5) // he answers after it spoke
     two.asks('thanks, now the cart'); two.status('busy') // he dealt with the second one at his Mac
     one.renamed('signup'); one.status('idle')
     a.says("I'm on my phone")

@@ -422,7 +422,10 @@ test('CLAUDE.md as setup writes it, every part on, stays under Claude Code\'s 40
   writeFiles(c)
   const home = join(app, 'home')
   const md = readFileSync(join(home, 'CLAUDE.md'), 'utf8')
-  assert.ok(md.length < 40_000, `CLAUDE.md is ${md.length} characters with every part on: keep it under 40,000 (move a long how-to into a file it names, scripts/kit-config.ts SIDE_RULES)`)
+  // measured with one folder length on every Mac: the temporary folder is 44 characters longer on GitHub's than on the
+  // build Mac, so 0.13.2 passed here (39,976) and stopped there (40,020)
+  const size = md.replaceAll(sb, '/Users/'.padEnd(80, 'x')).length
+  assert.ok(size < 40_000, `CLAUDE.md is ${size} characters with every part on: keep it under 40,000 (move a long how-to into a file it names, scripts/kit-config.ts SIDE_RULES)`)
   assert.doesNotMatch(md, /\{\{[A-Z_]+\}\}/, 'no placeholder left')
   for (const [part, file] of SIDE_RULES) {
     assert.ok(md.includes(`\`${file}\``), `CLAUDE.md names ${file} (${part})`)

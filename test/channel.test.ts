@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
@@ -18,13 +19,13 @@ test('relay: burst merged, quote shown, voice transcript, draft results immediat
   const out: any[] = []
   let typing = 0
   const relay = new Relay(async n => { out.push(n) }, { delayMs: 30, onTyping: () => typing++, pendingDraft: async () => ({ code: 'K7P2', waiting: [{ code: 'K7P2' }], hint: 'still waiting for his yes, NOT sent: To Nora: "hi" (ref K7P2, shown 2 min ago).' }) })
-  relay.ingest({ seq: 1, kind: 'message', payload: { id: 'a', ts: 1, text: 'help me reply', quoted: { text: 'her message' } } })
-  relay.ingest({ seq: 2, kind: 'message', payload: { id: 'b', ts: 2, text: '', mediaType: 'ptt', transcript: 'nice and short', attachmentPath: '/x/ptt_b.ogg' } })
+  relay.ingest({ seq: 1, kind: 'message', payload: { id: 'a', ts: 1, text: 'help me reply', own: true, quoted: { text: 'her message' } } })
+  relay.ingest({ seq: 2, kind: 'message', payload: { id: 'b', ts: 2, text: '', own: true, mediaType: 'ptt', transcript: 'nice and short', attachmentPath: '/x/ptt_b.ogg' } })
   await tick(80)
   assert.equal(out.length, 1)
   const n = out[0]
   assert.equal(n.method, 'notifications/claude/channel')
-  assert.match(n.params.content, /^\[Replying to: "her message"\]\n\nhelp me reply\nnice and short/)
+  assert.match(n.params.content, /^\[Replying to: "her message"\]\n\nHere is his exact message:\nhelp me reply\n\nHere is his exact message:\nnice and short\n\n/)
   assert.match(n.params.content, /\n\n\[bridge: still waiting for his yes, NOT sent: To Nora: "hi" \(ref K7P2, shown 2 min ago\)\.\]$/)
   assert.equal(n.params.meta.message_id, 'b')
   assert.equal(n.params.meta.voice_note, 'true')
@@ -210,7 +211,7 @@ test('end to end over MCP stdio: the real channel process, as Claude Code runs i
     for (let i = 0; i < 60 && !notes.length; i++) await tick(100)
     assert.equal(notes.length, 1)
     assert.equal(notes[0].method, 'notifications/claude/channel')
-    assert.equal(notes[0].params.content, 'has anyone discussed ORM agencies?')
+    assert.equal(notes[0].params.content, 'Here is his exact message:\nhas anyone discussed ORM agencies?')
     assert.equal(notes[0].params.meta.message_id, 'IN1')
 
     const s = await client.callTool({ name: 'search_messages', arguments: { query: 'ORM' } })
@@ -243,9 +244,23 @@ test('relay lock: one relaying channel at a time; a dead holder is replaced', ()
   assert.ok(takeRelayLock(p, process.pid))
   assert.ok(takeRelayLock(p, process.pid), 're-entrant for the same process')
   writeFileSync(p, String(process.pid))
-  assert.equal(takeRelayLock(p, 4242), false, 'live holder keeps it')
+  assert.equal(takeRelayLock(p, 4242, () => true), false, 'live holder keeps it')
   writeFileSync(p, '999999') // a pid that is not running
   assert.equal(takeRelayLock(p, 4242), true)
+})
+
+test('relay lock: after a restart its number is another program\'s, which holds nothing; a real channel does', async () => {
+  const dir = tmp(), p = join(dir, 'relay.lock')
+  mkdirSync(join(dir, 'src')); writeFileSync(join(dir, 'src', 'channel.ts'), 'setTimeout(() => {}, 60_000)\n')
+  const other = spawn('/bin/sleep', ['60']), channel = spawn(process.execPath, [join(dir, 'src', 'channel.ts')])
+  try {
+    await Promise.all([other, channel].map(c => new Promise(r => c.once('spawn', r))))
+    writeFileSync(p, String(channel.pid))
+    assert.equal(takeRelayLock(p), false, 'another channel is relaying')
+    writeFileSync(p, String(other.pid))
+    assert.equal(takeRelayLock(p), true, 'that program is not a channel')
+    assert.equal(Number(readFileSync(p, 'utf8')), process.pid)
+  } finally { other.kill(); channel.kill() }
 })
 
 test('scheduled tasks reach the live session, marked as not typed by him', async () => {

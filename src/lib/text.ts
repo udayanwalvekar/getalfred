@@ -13,6 +13,8 @@ export type Extracted = {
    * carries the file's download keys: a quoted voice note can be fetched and transcribed from it) */
   quoted?: { id?: string; text: string; mediaType?: MediaType; message?: any }
   forwarded: boolean
+  /** a place, a contact card, a poll ...: `body` is our description of it, not words of his */
+  described?: boolean
   /** reactions, deletes, edits, key-distribution etc: not something to answer */
   nonContent: boolean
 }
@@ -64,18 +66,19 @@ export function extract(message: any): Extracted {
     out.mediaType = 'document'; out.body = m.documentMessage.caption ?? ''
     out.fileName = m.documentMessage.fileName; out.mime = m.documentMessage.mimetype
   } else if (m.stickerMessage) {
-    out.mediaType = 'sticker'; out.body = '[Sticker]'
+    out.mediaType = 'sticker'; out.described = true; out.body = '[Sticker]'
   } else if (m.locationMessage || m.liveLocationMessage) {
     const l = m.locationMessage ?? m.liveLocationMessage
-    out.mediaType = 'location'
-    out.body = `[Location: ${l.name ? l.name + ' ' : ''}${l.degreesLatitude},${l.degreesLongitude}]`
+    out.mediaType = 'location'; out.described = true
+    out.body = `[Location: ${l.name ? l.name + ' ' : ''}${l.degreesLatitude},${l.degreesLongitude}]${l.caption ? `\n${l.caption}` : ''}`
   } else if (m.contactMessage) {
-    out.mediaType = 'contact'; out.body = `[Contact: ${m.contactMessage.displayName ?? 'unknown'}]`
+    out.mediaType = 'contact'; out.described = true; out.body = `[Contact: ${m.contactMessage.displayName ?? 'unknown'}]`
   } else if (m.contactsArrayMessage) {
-    out.mediaType = 'contact'
+    out.mediaType = 'contact'; out.described = true
     out.body = `[Contacts: ${(m.contactsArrayMessage.contacts ?? []).map((c: any) => c.displayName).join(', ')}]`
   } else if (m.pollCreationMessage || m.pollCreationMessageV3) {
     const p = m.pollCreationMessage ?? m.pollCreationMessageV3
+    out.described = true
     out.body = `[Poll: ${p.name} Options: ${(p.options ?? []).map((o: any) => o.optionName).join(' | ')}]`
   } else {
     return { ...out, nonContent: true }

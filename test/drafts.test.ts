@@ -413,7 +413,7 @@ test('execute: sends exact text once, in order; failures are reported, never ret
   assert.deepEqual([rep.ok, rep.failed], [2, 1])
   assert.equal(store.getDraft(d.code)!.status, 'partial')
   assert.deepEqual(store.receipts(d.code).map(r => r.status), ['sent', 'failed', 'not_attempted', 'sent', 'sent'])
-  assert.equal(renderReport(rep), "📤 Not everything went. I won't retry on my own.\n✗ NOT sent to Lena Ortiz\n✓ sent to Felix\n✓ 👍 for the group Book Club")
+  assert.equal(renderReport(rep), "📤 Not everything went. I won't retry on my own.\n✗ only 1 of 3 messages went to Lena Ortiz; the rest did NOT go\n✓ sent to Felix\n✓ 👍 for the group Book Club")
   await assert.rejects(executeDraft(store, store.getDraft(d.code)!, sender), /not approved/, 'cannot run twice')
 })
 
@@ -448,6 +448,28 @@ test('a group named "Sam <> Lena" shows as given in the check and the report; a 
   const lines = renderPreview(fake).split('\n')
   assert.equal(lines[0], '📤 *New group: I resign*')
   assert.deepEqual(lines.filter(l => l.startsWith('>')), ['> hi'], 'the only quote line is the real first message')
+})
+
+test('several messages to one person that stop part way: what went is said, so they are not sent twice', async () => {
+  const line = async (messages: string[], stopAt: number, how: 'Error' | 'SendTimeout') => {
+    const { store, history } = await setup()
+    const d = shown(store, [{ to: 'c1', messages }], history)
+    says(store, 'go', d)
+    let calls = 0
+    const rep = await executeDraft(store, store.getDraft(d.code)!, {
+      sendText: async () => { if (++calls === stopAt) { const e = new Error('x'); e.name = how; throw e } return 'ok' },
+      react: async () => 'r', markRead: async () => null,
+    })
+    assert.equal(calls, stopAt, 'nothing after it is tried')
+    return renderReport(rep).split('\n').slice(1).join('\n')
+  }
+  assert.equal(await line(['a', 'b'], 2, 'Error'), '✗ only 1 of 2 messages went to Lena Ortiz; the last one did NOT go')
+  assert.equal(await line(['a', 'b', 'c'], 1, 'Error'), '✗ NOT sent to Lena Ortiz')
+  assert.equal(await line(['a'], 1, 'Error'), '✗ NOT sent to Lena Ortiz')
+  assert.equal(await line(['a', 'b', 'c'], 2, 'SendTimeout'), '? 1 of 3 messages went to Lena Ortiz, and message 2 may have arrived; the rest did NOT go')
+  assert.equal(await line(['a', 'b'], 2, 'SendTimeout'), '? 1 of 2 messages went to Lena Ortiz, and message 2 may have arrived')
+  assert.equal(await line(['a', 'b'], 1, 'SendTimeout'), '? not sure about Lena Ortiz: message 1 may have arrived; the rest did NOT go')
+  assert.equal(await line(['a'], 1, 'SendTimeout'), '? not sure about Lena Ortiz (it may have arrived)')
 })
 
 test('a timed-out send is "may have arrived", not failed, and not retried', async () => {

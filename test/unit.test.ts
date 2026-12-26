@@ -103,6 +103,6 @@ test('debounce: a burst becomes one message; a long paste waits longer', () => {
   assert.equal(flushed.length, 1)
   assert.equal(flushed[0].text, `help me reply\nto lena\n${'x'.repeat(60)}`)
   assert.equal(flushed[0].lastId, '3')
-  assert.match(renderForClaude(flushed[0]), /^\[Replying to: "her msg"\]\n\nhelp me reply/)
+  assert.match(renderForClaude(flushed[0]), /^help me reply\n\n\[Replying to: "her msg"\]\n\nto lena\n\nx+$/, 'each keeps what it answers')
   assert.equal(renderForClaude(merge([{ id: 'a', ts: 1, text: 't', quoted: { text: 'q'.repeat(600) } }])).indexOf('…'), 515)
 })

@@ -23,6 +23,7 @@
 
 import type { DatabaseSync } from 'node:sqlite'
 import type { Decision } from './idle.ts'
+import { notHis } from './debounce.ts'
 
 export const HEALTH_FAILS_TO_RESTART = 2
 export const LINK_DOWN_MS = 3 * 60_000
@@ -56,7 +57,7 @@ export const FALLBACK_QUIET_MS = 90_000
 // Readers of the bridge's own tables (bridge.sqlite3). Work on a read-only handle and on
 // a database from before the sent_ids.kind column (then every sent id counts as a reply).
 
-export type Unanswered = { seq: number; at: number; id: string; text: string; handedOver?: boolean }
+export type Unanswered = { seq: number; at: number; id: string; text: string; handedOver?: boolean; own?: boolean }
 export type QueueState = {
   queued: number
   /** his newest message that wants an answer (stickers don't) */
@@ -81,9 +82,10 @@ export function queueState(db: DatabaseSync, channelCursor: number | null): Queu
   const parse = (r: any) => { try { return JSON.parse(r.payload) } catch { return {} } }
   const unanswered = (db.prepare("SELECT seq, at, payload FROM inbox WHERE kind='message' AND at > ? ORDER BY seq LIMIT 50")
     .all(lastReplyAt ?? 0) as any[]).map(r => ({ r, p: parse(r) })).filter(x => wantsAnswer(x.p)).slice(0, 20).map(({ r, p }) => {
-    const text = String(p.text || p.transcript || (p.mediaType ? `[${p.mediaType}]` : '')).slice(0, 500)
+    const words = String(p.text || p.transcript || (p.mediaType ? `[${p.mediaType}]` : '')), text = p.own ? words : notHis(words)
     const u: Unanswered = { seq: Number(r.seq), at: Number(r.at), id: String(p.id ?? ''), text }
     if (handed.has(u.seq)) u.handedOver = true
+    if (p.own && (p.text || p.transcript)) u.own = true
     return u
   })
   const newestHis = (db.prepare("SELECT at, payload FROM inbox WHERE kind='message' ORDER BY seq DESC LIMIT 50").all() as any[])

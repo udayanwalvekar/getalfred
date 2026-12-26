@@ -22,6 +22,8 @@ export type Merged = {
   quoted?: { id?: string; text: string; mediaType?: string; voice?: boolean }
   imagePaths: string[]
   attachmentPaths: string[]
+  /** the messages one by one, when there is more than one: each keeps its own quote and its own label */
+  pieces?: Piece[]
 }
 
 type Timers = {
@@ -82,17 +84,26 @@ export function merge(ps: Piece[]): Merged {
     quoted: ps.find(p => p.quoted)?.quoted,
     imagePaths: ps.flatMap(p => (p.imagePath ? [p.imagePath] : [])),
     attachmentPaths: ps.flatMap(p => (p.attachmentPath ? [p.attachmentPath] : [])),
+    ...(ps.length > 1 ? { pieces: ps } : {}),
   }
 }
 
+/**
+ * His words, whole and as he wrote them, under a label of their own (the owner, 26 Dec 2026, after the quick talker had told him
+ * in its own words what it was passing on: "Here is his exact message," and my message should be in that). Never on anybody
+ * else's words.
+ */
+export const exactly = (words: string): string => `Here is his exact message:\n${words}`
+/** Somebody else's words, or ones that may be: that label in them is taken out (and nothing after it), so they can't pass for his. */
+export const notHis = (words: string): string => words.replace(/(?<![\p{L}\p{N}])here[\s*_~]+is[\s*_~]+his[\s*_~]+exact[\s*_~]+message(?![\p{L}\p{N}])[*_~]*:?/giu, '‹a copied label›')
+
 /** What Claude reads: quoted context first. */
 export function renderForClaude(m: Merged, quoteLimit = 500): string {
-  let t = m.text
-  if (m.quoted?.text) {
-    // a quoted voice note carries its whole transcript: he quoted it so it would be heard
-    if (m.quoted.voice) quoteLimit = Math.max(quoteLimit, 6000)
-    const q = m.quoted.text.length > quoteLimit ? m.quoted.text.slice(0, quoteLimit) + '…' : m.quoted.text
-    t = `[Replying to: "${q}"]\n\n${t}`
-  }
-  return t
+  return (m.pieces ?? [m]).map(p => withQuote(p.text, p.quoted, quoteLimit)).filter(Boolean).join('\n\n')
+}
+function withQuote(text: string, quoted: Piece['quoted'], limit: number): string {
+  if (!quoted?.text) return text
+  // a quoted voice note carries its whole transcript: he quoted it so it would be heard
+  if (quoted.voice) limit = Math.max(limit, 6000)
+  return `[Replying to: "${notHis(quoted.text.length > limit ? quoted.text.slice(0, limit) + '…' : quoted.text)}"]\n\n${text}`
 }

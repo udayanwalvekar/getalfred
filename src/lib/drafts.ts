@@ -1727,7 +1727,8 @@ export type SendResult = {
   told?: string
   /**
    * group only: the people WhatsApp left out, who was asked for, how its first messages went (`went` of `total`; the
-   * one after the last that went is the one that failed or may not have arrived), and why making it failed
+   * one after the last that went is the one that failed or may not have arrived), and why making it failed.
+   * `went` and `total` also on several messages to one person that stopped part way.
    */
   missing?: string[]; members?: string[]; messages?: 'ok' | 'failed' | 'unknown' | 'none'; went?: number; total?: number; checked?: boolean; error?: string
   /** a group change only: which change, and per person what was done, not done (and why) or not answered */
@@ -1783,6 +1784,7 @@ export async function executeDraft(store: Store, d: Draft, sender: Sender, gapMs
     }
     if (item.kind === 'text') {
       let state: SendResult['state'] = 'ok'
+      let stopped: number | null = null
       for (const [part, text] of item.messages.entries()) {
         try {
           if (part > 0 && gapMs > 0) await sleep(gapMs)
@@ -1796,11 +1798,12 @@ export async function executeDraft(store: Store, d: Draft, sender: Sender, gapMs
           state = unknown ? 'unknown' : 'failed'
           // Stop this person's burst so later messages don't arrive without the earlier ones.
           for (let p = part + 1; p < item.messages.length; p++) store.addReceipt(d.code, idx, p, 'not_attempted', null, null)
+          stopped = part
           break
         }
       }
       state === 'ok' ? ok++ : failed++
-      results.push({ ...base, kind: 'text', state })
+      results.push({ ...base, kind: 'text', state, ...(stopped != null && item.messages.length > 1 ? { went: stopped, total: item.messages.length } : {}) })
     } else if (item.kind === 'file' || item.kind === 'forward') {
       try {
         if (idx > 0 && gapMs > 0 && d.items[idx - 1]!.chatRef === item.chatRef) await sleep(gapMs) // after a message to the same person: keep the order
@@ -1965,6 +1968,17 @@ function groupReport(x: SendResult): string {
 }
 
 /**
+ * Several messages to one person that stopped part way: what went and what didn't, so nobody sends the first ones
+ * again. Null when there is nothing to add to "NOT sent" or "not sure".
+ */
+function partWay(x: SendResult, who: (x: SendResult) => string): string | null {
+  if (x.kind !== 'text' || x.went == null || !x.total) return null
+  const last = x.went + 1 === x.total
+  if (x.state === 'failed') return x.went ? `✗ only ${x.went} of ${x.total} messages went to ${who(x)}; ${last ? 'the last one' : 'the rest'} did NOT go` : null
+  return `? ${x.went ? `${x.went} of ${x.total} messages went to` : 'not sure about'} ${who(x)}${x.went ? ', and' : ':'} message ${x.went + 1} may have arrived${last ? '' : '; the rest did NOT go'}`
+}
+
+/**
  * The one line he gets when it has gone. `setFor`: it was approved earlier for this time.
  * `words`: it went on a yes he gave before it was put up as a check, so this line is where he sees who and what.
  */
@@ -2009,7 +2023,7 @@ export function renderReport(r: SendReport, setFor?: string, words?: string[]): 
   const bad = r.results.filter(x => x.state !== 'ok')
   const good = r.results.filter(x => x.state === 'ok')
   const lines = [
-    ...bad.map(x => (x.state === 'unknown' ? `? not sure about ${who(x)} (it may have arrived)` : `✗ NOT ${what(x)}`)),
+    ...bad.map(x => partWay(x, who) ?? (x.state === 'unknown' ? `? not sure about ${who(x)} (it may have arrived)` : `✗ NOT ${what(x)}`)),
     ...(good.length <= 8 ? good.map(x => `✓ ${what(x)}`) : [`✓ ${good.length} others went fine`]),
   ]
   return `${SEND_MARK} Not everything went. I won't retry on my own.\n${lines.join('\n')}`

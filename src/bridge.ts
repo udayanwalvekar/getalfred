@@ -47,6 +47,7 @@ import { FORCE_AFTER_MS as UPKEEP_FORCE_MS, FRESH_MS as UPKEEP_FRESH_MS, LOOSE_A
 import { countWords } from './lib/live-count.ts'
 import { TMUX_BIN } from './lib/paths.ts'
 import { handedOverSeqs, queueState } from './lib/watchdog.ts'
+import { exactly, notHis } from './lib/debounce.ts'
 import { type NoAnswerState, decideNoAnswer, nudgeNote, stillWorkingLine } from './lib/no-answer.ts'
 import { BIG_TAIL_BYTES, type LostAction, type LostTarget, MAX_TODO, REPLY_SLACK_MS, TAIL_BYTES, TOO_OLD_MS as LOST_TOO_OLD_MS, decideLost, handoverMark, liveChatFile, messageMark, nudgeMark, nudgeNote as lostNudgeNote, parseRows, readTurn, readyToRead, sentNote } from './lib/lost-reply.ts'
 import { transcriptTail } from './lib/claude-blocked.ts'
@@ -3240,6 +3241,8 @@ export class Bridge {
     const payload: any = {
       id: ev.id, ts: ev.ts || nowS, text: ev.text,
       quoted: quotedForPayload(ev.extracted.quoted), forwarded: ev.extracted.forwarded, mediaType: ev.extracted.mediaType,
+      // surely his own words: not forwarded, not our description of a card or a place, not an audio file (which may be anybody's voice)
+      own: !ev.extracted.forwarded && !ev.extracted.described && ev.extracted.mediaType !== 'audio',
     }
     // He replied to a voice note (1 Dec 2026, on the owner's own assistant: he quoted two failed notes from earlier
     // days to have them heard; the session read only "[ptt]", took it for a new note that never arrived, and said
@@ -3547,7 +3550,7 @@ export class Bridge {
     return {
       now, turn,
       // only a recent unanswered message says what the running turn is about
-      workingOn: q.unanswered.filter(u => now - u.at < 10 * 60_000).map(u => ({ at: u.at, text: u.text })),
+      workingOn: q.unanswered.filter(u => now - u.at < 10 * 60_000).map(u => ({ at: u.at, text: u.text.slice(0, 500) })),
       jobs: this.board.open(),
       closed: this.board.recentlyClosed(now),
       queued: this.store.heldRows().filter(h => h.kind === 'message' && !o.excludeHeld?.includes(h.id)).map(h => ({ at: wall(h, this.now()), text: textOf(h.payload) })),
@@ -3641,7 +3644,7 @@ export class Bridge {
     // thinker just asked him something ("ok" / "yes" is then an answer), and only if he was really told.
     if (waiting && out?.route === 'chat' && out.say && !quiet && !pointsBack && !this.assistantAsked && await this.sayTalk(out.say)) {
       this.store.closeHeld(id, 'consumed')
-      this.addNote(`he sent "${textOf(b.pieces[0]).slice(0, 200)}"; the quick talker replied: "${out.say}". No reply needed.`)
+      this.addNote(`he sent "${asSaid(b.pieces[0])}"; the quick talker replied: "${out.say}". No reply needed.`)
       this.freeWait.delete(id); this.routing.delete(id)
       await this.pump()
       return
@@ -3677,7 +3680,7 @@ export class Bridge {
     // "done?" / a repeat is answered from the board and never becomes a turn, but only if he was really told.
     if ((route === 'status' || route === 'duplicate') && !(told && answered)) route = 'new'
     if (route === 'status' || route === 'duplicate') {
-      const what = b.pieces.map(p => textOf(p)).join(' / ').slice(0, 300)
+      const what = b.pieces.map(asSaid).join(' / ')
       for (const id of open) this.store.closeHeld(id, 'consumed')
       this.addNote(`while you were mid-turn he sent "${what}"; the quick talker answered from the job board: "${say}". No reply needed unless that was wrong.`)
     } else {
@@ -3699,7 +3702,7 @@ export class Bridge {
       this.greetedAt = Date.now()
       this.store.closeHeld(id, 'consumed')
       this.routing.delete(id)
-      this.addNote(`he sent "${his.slice(0, 200)}"; the quick talker replied: "${line}". No reply needed.`)
+      this.addNote(`he sent "${his}"; the quick talker replied: "${line}". No reply needed.`)
     } else {
       this.routing.delete(id); this.waited.add(id) // could not say it: the thinker answers after all
     }
@@ -4072,16 +4075,17 @@ export class Bridge {
     }
     if (!cmd) return false
     this.consume(ev, 'talk_for_me')
-    await this.onTalkCommand(cmd, raw)
+    await this.onTalkCommand(cmd, raw, text)
     return true
   }
 
-  private async onTalkCommand(cmd: TalkCommand, raw: any): Promise<void> {
+  private async onTalkCommand(cmd: TalkCommand, raw: any, words: string): Promise<void> {
     const r = await this.applyTalkCommand(cmd)
     if (r.ok && (cmd.kind === 'start' || cmd.kind === 'extend')) this.reactSelf(raw.key, '🗣️').catch(() => {})
     await this.sendSelf(r.text, undefined, 'msg', true, 'notice').catch(err => log('talk_for_me_notice_failed', { error: String(err) }))
     if (r.ended) await this.mirrorTalk(r.ended.id, true)
-    if (r.note) { this.store.enqueue('bridge_note', { summary: r.note }); this.wake() }
+    // (the topic in the note is cut out of his words: all he said stands under it)
+    if (r.note) { this.store.enqueue('bridge_note', { summary: r.note + (cmd.kind === 'start' ? `\n\n${exactly(words)}` : '') }); this.wake() }
   }
 
   /**
@@ -5093,8 +5097,9 @@ export class Bridge {
       if (!(await this.sayTalk(stillWorkingLine(action.ageMs)))) return // not sent: tried again next minute (state not saved)
       log('no_answer_line', { ageMin: Math.round(action.ageMs / 60_000), n: state?.lines })
     } else if (action.do === 'nudge') {
+      // (nobody found a turn of the session on it, so all of it goes along)
       // marked like the lost-reply guard's note, so the guard takes it as its nudge (one more look at its turn, no second one)
-      this.store.enqueue('bridge_note', { summary: `${u.id ? `${nudgeMark(u.id)} ` : ''}${nudgeNote(action.ageMs, u.text)}` })
+      this.store.enqueue('bridge_note', { summary: `${u.id ? `${nudgeMark(u.id)} ` : ''}${nudgeNote(action.ageMs, u.text)}\n\n${u.own ? exactly(u.text) : u.text}` })
       this.wake()
       log('no_answer_nudge', { ageMin: Math.round(action.ageMs / 60_000) })
     }
@@ -7332,7 +7337,7 @@ export class Bridge {
     const nudged = o.upToSeq == null && unanswered.length > 0
     const tell = o.tell && this.now() - Number(this.store.getMeta('last_back_now_at') ?? 0) > NOTICE_GAP_MS
     if (waiting.length || nudged) {
-      this.store.enqueue('recovered', { reason, told: tell, nudge: nudged, messages: waiting.map(({ handedOver, ...u }) => u) })
+      this.store.enqueue('recovered', { reason, told: tell, nudge: nudged, messages: waiting.map(({ handedOver, own, ...u }) => u) })
       const handed = [...handedOverSeqs(this.store.db), ...waiting.map(u => u.seq)].slice(-200)
       this.store.setMeta('handed_over', JSON.stringify(handed))
       this.wake()
@@ -7943,6 +7948,10 @@ const sent = (n: number) => `${n} message${n === 1 ? '' : 's'}`
 /** his message as one line of text (what the board, the notes and the stop notice show) */
 function textOf(p: any): string {
   return String(p?.text || p?.transcript || (p?.mediaType ? `[${p.mediaType}]` : '')).trim()
+}
+/** the same, whole, for a note to the session: words that may be somebody else's can't carry the label of his */
+function asSaid(p: any): string {
+  return p?.own ? textOf(p) : notHis(textOf(p))
 }
 /** when a held row arrived, on the wall clock (rows are stamped with the bridge clock) */
 function wall(h: HeldRow, bridgeNow: number): number {
